@@ -275,14 +275,14 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
       'verify-lint',
       'verify-migrations',
       'wrangler-whoami',
-      'inspect-secrets',
       'build-bundle',
+      'inspect-secrets',
       'wrangler-dry-run',
       'apply-d1-migrations',
       'deploy-worker',
     ]);
     const deployStep = prodPlan.find((s) => s.id === 'deploy-worker')!;
-    expect(deployStep.command).toEqual(['bunx', '--no-install', 'wrangler', 'deploy', '--env', '']);
+    expect(deployStep.command).toEqual(['bunx', '--no-install', 'wrangler', 'deploy']);
 
     const stagingOpts = parseDeployArgs(['--mode=upgrade', '--env=staging', '--skip-build']);
     expect(stagingOpts.databaseName).toBe('clareos-db-staging');
