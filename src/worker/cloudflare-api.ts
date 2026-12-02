@@ -117,8 +117,23 @@ export class CloudflareApiClient {
 
     while (true) {
       attempt++;
+      const externalSignal = init.signal ?? undefined;
+      if (externalSignal?.aborted) {
+        const abortReason = externalSignal.reason instanceof Error
+          ? externalSignal.reason
+          : new Error('Cloudflare API request aborted');
+        if (abortReason instanceof CloudflareApiException) throw abortReason;
+        throw new CloudflareApiException(abortReason.message, 499);
+      }
+
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const onExternalAbort = () => {
+        controller.abort(externalSignal?.reason);
+      };
+      if (externalSignal) {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+      const timer = setTimeout(() => controller.abort(new Error(`Request timed out after ${timeoutMs}ms`)), timeoutMs);
 
       try {
         const headers = new Headers(init.headers);
@@ -174,10 +189,16 @@ export class CloudflareApiClient {
         if (err instanceof CloudflareApiException) {
           throw err;
         }
+        if (externalSignal?.aborted && externalSignal.reason instanceof Error) {
+          throw externalSignal.reason;
+        }
         const message = err instanceof Error ? err.message : 'Network error calling Cloudflare API';
         throw new CloudflareApiException(message, 502);
       } finally {
         clearTimeout(timer);
+        if (externalSignal) {
+          externalSignal.removeEventListener('abort', onExternalAbort);
+        }
       }
     }
   }
@@ -268,10 +289,15 @@ export class CloudflareApiClient {
     };
   }
 
-  async listWorkerScripts(token: string, accountId: string): Promise<CfScriptSummary[]> {
+  async listWorkerScripts(
+    token: string,
+    accountId: string,
+    options?: { signal?: AbortSignal }
+  ): Promise<CfScriptSummary[]> {
     const res = await this.request<CfScriptSummary[]>(
       `/accounts/${encodeURIComponent(accountId)}/workers/scripts`,
-      token
+      token,
+      { signal: options?.signal }
     );
     return res.data.result || [];
   }
@@ -291,11 +317,17 @@ export class CloudflareApiClient {
     }
   }
 
-  async getWorkerVersions(token: string, accountId: string, scriptName: string): Promise<CfVersionItem[]> {
+  async getWorkerVersions(
+    token: string,
+    accountId: string,
+    scriptName: string,
+    options?: { signal?: AbortSignal }
+  ): Promise<CfVersionItem[]> {
     try {
       const res = await this.request<{ items?: CfVersionItem[] } | CfVersionItem[]>(
         `/accounts/${encodeURIComponent(accountId)}/workers/scripts/${encodeURIComponent(scriptName)}/versions`,
-        token
+        token,
+        { signal: options?.signal }
       );
       if (Array.isArray(res.data.result)) {
         return res.data.result;
@@ -309,11 +341,17 @@ export class CloudflareApiClient {
     }
   }
 
-  async getWorkerDeployments(token: string, accountId: string, scriptName: string): Promise<CfDeploymentItem[]> {
+  async getWorkerDeployments(
+    token: string,
+    accountId: string,
+    scriptName: string,
+    options?: { signal?: AbortSignal }
+  ): Promise<CfDeploymentItem[]> {
     try {
       const res = await this.request<{ deployments?: CfDeploymentItem[] } | CfDeploymentItem[]>(
         `/accounts/${encodeURIComponent(accountId)}/workers/scripts/${encodeURIComponent(scriptName)}/deployments`,
-        token
+        token,
+        { signal: options?.signal }
       );
       if (Array.isArray(res.data.result)) {
         return res.data.result;
@@ -327,8 +365,13 @@ export class CloudflareApiClient {
     }
   }
 
-  async scriptExists(token: string, accountId: string, scriptName: string): Promise<boolean> {
-    const scripts = await this.listWorkerScripts(token, accountId);
+  async scriptExists(
+    token: string,
+    accountId: string,
+    scriptName: string,
+    options?: { signal?: AbortSignal }
+  ): Promise<boolean> {
+    const scripts = await this.listWorkerScripts(token, accountId, options);
     return scripts.some((s) => s.id === scriptName);
   }
 
@@ -337,7 +380,8 @@ export class CloudflareApiClient {
     accountId: string,
     scriptName: string,
     metadata: WorkerMetadataPayload,
-    files: WorkerUploadFile[]
+    files: WorkerUploadFile[],
+    options?: { signal?: AbortSignal }
   ): Promise<{ id: string; etag?: string; rayId?: string; status: number }> {
     const form = new FormData();
     form.append(
@@ -364,6 +408,7 @@ export class CloudflareApiClient {
       {
         method: 'PUT',
         body: form,
+        signal: options?.signal,
       },
       30000
     );
@@ -381,7 +426,8 @@ export class CloudflareApiClient {
     accountId: string,
     scriptName: string,
     secretName: string,
-    secretValue: string
+    secretValue: string,
+    options?: { signal?: AbortSignal }
   ): Promise<void> {
     try {
       await this.request(
@@ -389,6 +435,7 @@ export class CloudflareApiClient {
         token,
         {
           method: 'PUT',
+          signal: options?.signal,
           body: JSON.stringify({
             name: secretName,
             text: secretValue,
@@ -405,6 +452,9 @@ export class CloudflareApiClient {
           rayId: err.rayId,
           retryAfterSeconds: err.retryAfterSeconds,
         });
+      }
+      if (err instanceof Error && err.name === 'DeploymentLeaseLostError') {
+        throw err;
       }
       throw new CloudflareApiException(safeMsg, 502);
     }
@@ -568,11 +618,16 @@ export class CloudflareApiClient {
 
   // --- Workers Subdomain (workers.dev) Endpoints ---
 
-  async getAccountWorkersSubdomain(token: string, accountId: string): Promise<string | null> {
+  async getAccountWorkersSubdomain(
+    token: string,
+    accountId: string,
+    options?: { signal?: AbortSignal }
+  ): Promise<string | null> {
     try {
       const res = await this.request<{ subdomain?: string }>(
         `/accounts/${encodeURIComponent(accountId)}/workers/subdomain`,
-        token
+        token,
+        { signal: options?.signal }
       );
       return res.data.result?.subdomain || null;
     } catch (err) {
@@ -586,12 +641,14 @@ export class CloudflareApiClient {
   async getScriptSubdomain(
     token: string,
     accountId: string,
-    scriptName: string
+    scriptName: string,
+    options?: { signal?: AbortSignal }
   ): Promise<{ enabled: boolean; previews_enabled?: boolean }> {
     try {
       const res = await this.request<{ enabled?: boolean; previews_enabled?: boolean }>(
         `/accounts/${encodeURIComponent(accountId)}/workers/scripts/${encodeURIComponent(scriptName)}/subdomain`,
-        token
+        token,
+        { signal: options?.signal }
       );
       return {
         enabled: Boolean(res.data.result?.enabled),

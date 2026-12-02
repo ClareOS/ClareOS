@@ -1,8 +1,12 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { InvalidKvTtlError, validateKvExpirationTtl } from '../proxy-worker/kv-ttl';
 import type { KVNamespaceLike } from '../worker/types';
+import {
+  checkpointAndCloseSqliteDb,
+  enforcePrivateSqliteFilePermissions,
+  ensurePrivateDirectory,
+} from './sqlite-security';
 
 export interface LocalKVNamespaceOptions {
   dbPath?: string;
@@ -23,6 +27,7 @@ function escapeLikePrefix(prefix: string): string {
 
 export class LocalKVNamespace implements KVNamespaceLike {
   private readonly db: DatabaseSync;
+  private readonly dbPath: string | null;
   private readonly ownsDb: boolean;
   private readonly nowFn: () => number;
   private readonly pruneIntervalWrites: number;
@@ -39,11 +44,13 @@ export class LocalKVNamespace implements KVNamespaceLike {
 
     if (opts.db) {
       this.db = opts.db;
+      this.dbPath = opts.dbPath ?? null;
       this.ownsDb = false;
     } else {
       const dbPath = opts.dbPath || ':memory:';
+      this.dbPath = dbPath;
       if (dbPath !== ':memory:') {
-        fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+        ensurePrivateDirectory(path.dirname(dbPath));
       }
       this.db = new DatabaseSync(dbPath);
       this.ownsDb = true;
@@ -63,6 +70,10 @@ export class LocalKVNamespace implements KVNamespaceLike {
       );
       CREATE INDEX IF NOT EXISTS idx_local_kv_expires_at ON local_kv (expires_at);`
     );
+
+    if (this.dbPath && this.dbPath !== ':memory:') {
+      enforcePrivateSqliteFilePermissions(this.dbPath);
+    }
   }
 
   private enqueueWrite<T>(fn: () => T): Promise<T> {
@@ -245,14 +256,14 @@ export class LocalKVNamespace implements KVNamespaceLike {
 
   async close(): Promise<void> {
     if (this.closed) return;
-    await this.writeQueue;
+    await this.writeQueue.catch(() => undefined);
+    if (this.closed) return;
     this.closed = true;
     if (this.ownsDb) {
-      try {
-        this.db.close();
-      } catch {
-        // Ignore already-closed handle
-      }
+      checkpointAndCloseSqliteDb(this.db, {
+        dbPath: this.dbPath,
+        label: 'LocalKVNamespace',
+      });
     }
   }
 }

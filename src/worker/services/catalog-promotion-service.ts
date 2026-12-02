@@ -2680,9 +2680,14 @@ export async function submitPromotionReviewAction(
   const validationJson = JSON.stringify(revalidation);
   const extDepsJson = JSON.stringify(state.latestEvaluation.externalServices || []);
 
-  // Partial-failure recovery detection: inspect if an interrupted/non-atomic earlier attempt
-  // already committed template and/or version rows linked specifically to this candidateId.
-  const [partialVersionRow, partialTemplateRow] = await Promise.all([
+  // Partial-failure recovery detection: inspect live candidate status and whether an interrupted/non-atomic
+  // earlier attempt already committed template and/or version rows linked specifically to this candidateId.
+  const [liveCandidateRow, partialVersionRow, partialTemplateRow] = await Promise.all([
+    env.DB.prepare(
+      `SELECT * FROM catalog_template_promotion_candidates WHERE id = ?`
+    )
+      .bind(candidateId)
+      .first<PromotionCandidateRow>(),
     env.DB.prepare(
       `SELECT id, template_id, version_number, checksum_sha256
        FROM application_template_versions
@@ -2712,6 +2717,21 @@ export async function submitPromotionReviewAction(
         promotion_candidate_id: string | null;
       }>(),
   ]);
+
+  if (liveCandidateRow?.lifecycle_status === 'published') {
+    if (
+      cleanIdempotencyKey &&
+      liveCandidateRow.publish_idempotency_key &&
+      liveCandidateRow.publish_idempotency_key === cleanIdempotencyKey
+    ) {
+      return buildPublishedReviewResponse(env, liveCandidateRow, true);
+    }
+    throw new CatalogPromotionError(
+      `Promotion candidate "${existingRow.id}" has already been published (v${liveCandidateRow.published_version_number ?? 1}).`,
+      409,
+      { code: 'ALREADY_PUBLISHED' }
+    );
+  }
 
   let publishedTemplateId = '';
   let publishedVersionId = '';
@@ -3043,7 +3063,16 @@ export async function submitPromotionReviewAction(
          id, candidate_id, catalog_repository_id, event_type,
          from_status, to_status, actor_user_id, actor_snapshot_json,
          summary, details_json, created_at
-       ) VALUES (?, ?, ?, 'candidate_published', 'ready_for_review', 'published', ?, ?, ?, ?, ?)`
+       )
+       SELECT ?, ?, ?, 'candidate_published', 'ready_for_review', 'published', ?, ?, ?, ?, ?
+       WHERE EXISTS (
+         SELECT 1 FROM catalog_template_promotion_candidates
+         WHERE id = ? AND lifecycle_status = 'published'
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM catalog_template_promotion_events
+         WHERE candidate_id = ? AND event_type = 'candidate_published'
+       )`
     ).bind(
       generateUuid(),
       candidateId,
@@ -3058,7 +3087,9 @@ export async function submitPromotionReviewAction(
         commitSha: existingRow.source_commit_sha,
         buildClassification: existingRow.build_classification,
       }),
-      now
+      now,
+      candidateId,
+      candidateId
     )
   );
 

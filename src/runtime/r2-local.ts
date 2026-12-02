@@ -1,13 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { R2BucketLike, R2ObjectBodyLike } from '../worker/types';
+import { ensurePrivateDirectory } from './sqlite-security';
 
 export class LocalR2Bucket implements R2BucketLike {
   private readonly baseDir: string;
 
   constructor(baseDir: string) {
     this.baseDir = path.resolve(baseDir);
-    fs.mkdirSync(this.baseDir, { recursive: true });
+    ensurePrivateDirectory(this.baseDir);
   }
 
   private resolveSafePath(key: string): string {

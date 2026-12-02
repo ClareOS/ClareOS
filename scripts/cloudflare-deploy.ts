@@ -202,6 +202,56 @@ export function isR2NotEnabledError(output?: string): boolean {
   return /enable r2|r2.*not enabled|10042|r2 subscription|activate r2/i.test(output);
 }
 
+export function parseWranglerKvNamespaceListOutput(output: string): CloudflareKvRecord[] {
+  const trimmed = output.trim();
+  if (!trimmed) {
+    throw new Error(
+      'Wrangler returned empty output for KV namespace list; refusing to continue without verified KV inventory.'
+    );
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    const isAuthHint = /not authenticated|wrangler login|CLOUDFLARE_API_TOKEN|authentication error|10000/i.test(
+      trimmed
+    );
+    throw new Error(
+      isAuthHint
+        ? `Wrangler KV namespace list failed authentication or authorization (${trimmed.slice(0, 240)}).`
+        : 'Wrangler returned malformed or non-JSON KV namespace list output; refusing to continue with unverified Cloudflare resource state.'
+    );
+  }
+
+  if (!Array.isArray(parsed)) {
+    throw new Error(
+      'Wrangler KV namespace list returned non-array JSON; refusing to continue with unverified Cloudflare resource state.'
+    );
+  }
+
+  const records: CloudflareKvRecord[] = [];
+  for (const item of parsed) {
+    if (
+      !item ||
+      typeof item !== 'object' ||
+      typeof (item as { id?: unknown }).id !== 'string' ||
+      (item as { id: string }).id.trim().length === 0 ||
+      typeof (item as { title?: unknown }).title !== 'string'
+    ) {
+      throw new Error(
+        'Wrangler KV namespace list contained a malformed namespace record (expected string id and title).'
+      );
+    }
+    records.push({
+      id: (item as { id: string }).id.trim(),
+      title: (item as { title: string }).title.trim(),
+    });
+  }
+
+  return records;
+}
+
 export function parseWranglerR2BucketListOutput(output: string): CloudflareR2Record[] {
   const trimmed = output.trim();
   if (!trimmed) return [];
@@ -983,12 +1033,33 @@ export function resolveCliInvocation(command: string, args: string[]): { cmd: st
   return { cmd: command, args };
 }
 
-function runJsonCommand<T>(command: string, args: string[]): { ok: boolean; data?: T; stderr?: string } {
+export interface CliExecutionResult {
+  status: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+export type CliRunnerFn = (command: string, args: string[]) => CliExecutionResult;
+
+function defaultRunCli(command: string, args: string[]): CliExecutionResult {
   const resolved = resolveCliInvocation(command, args);
   const res = spawnSync(resolved.cmd, resolved.args, {
     encoding: 'utf8',
     shell: false,
   });
+  return {
+    status: res.status,
+    stdout: res.stdout || '',
+    stderr: res.stderr || '',
+  };
+}
+
+function runJsonCommand<T>(
+  command: string,
+  args: string[],
+  runCli: CliRunnerFn = defaultRunCli
+): { ok: boolean; data?: T; stderr?: string } {
+  const res = runCli(command, args);
   if (res.status !== 0) {
     return { ok: false, stderr: (res.stderr || res.stdout || '').trim() };
   }
@@ -999,38 +1070,51 @@ function runJsonCommand<T>(command: string, args: string[]): { ok: boolean; data
   try {
     return { ok: true, data: JSON.parse(stdout) as T };
   } catch {
-    return { ok: false, stderr: 'Wrangler returned malformed JSON; refusing to continue with unverified Cloudflare resource or secret state.' };
+    return {
+      ok: false,
+      stderr: 'Wrangler returned malformed JSON; refusing to continue with unverified Cloudflare resource or secret state.',
+    };
   }
 }
 
-function fetchRemoteCloudflareInventory(): {
+export function fetchRemoteCloudflareInventory(options?: {
+  runCli?: CliRunnerFn;
+}): {
   d1Databases: CloudflareD1Record[];
   kvNamespaces: CloudflareKvRecord[];
 } {
-  const d1ListRes = runJsonCommand<CloudflareD1Record[]>('bunx', ['--no-install', 'wrangler', 'd1', 'list', '--json']);
+  const runCli = options?.runCli ?? defaultRunCli;
+
+  const d1ListRes = runJsonCommand<CloudflareD1Record[]>(
+    'bunx',
+    ['--no-install', 'wrangler', 'd1', 'list', '--json'],
+    runCli
+  );
   if (!d1ListRes.ok) {
     throw new Error(
       `Failed to query Cloudflare D1 databases via Wrangler (${d1ListRes.stderr || 'authentication required'}).`
     );
   }
-
-  const kvListRes = runJsonCommand<CloudflareKvRecord[]>('bunx', [
-    '--no-install',
-    'wrangler',
-    'kv',
-    'namespace',
-    'list',
-    '--json',
-  ]);
-  if (!kvListRes.ok) {
+  if (!Array.isArray(d1ListRes.data)) {
     throw new Error(
-      `Failed to query Cloudflare KV namespaces via Wrangler (${kvListRes.stderr || 'authentication required'}).`
+      'Wrangler returned non-array JSON for Cloudflare D1 databases; refusing to continue with unverified resource state.'
     );
   }
 
+  // Wrangler 4.x `kv namespace list` writes JSON directly to stdout without a `--json` flag.
+  const kvRawRes = runCli('bunx', ['--no-install', 'wrangler', 'kv', 'namespace', 'list']);
+  if (kvRawRes.status !== 0) {
+    const errDetail = (kvRawRes.stderr || kvRawRes.stdout || '').trim();
+    throw new Error(
+      `Failed to query Cloudflare KV namespaces via Wrangler (${errDetail || 'authentication required'}).`
+    );
+  }
+
+  const kvNamespaces = parseWranglerKvNamespaceListOutput(kvRawRes.stdout || '');
+
   return {
-    d1Databases: Array.isArray(d1ListRes.data) ? d1ListRes.data : [],
-    kvNamespaces: Array.isArray(kvListRes.data) ? kvListRes.data : [],
+    d1Databases: d1ListRes.data,
+    kvNamespaces,
   };
 }
 

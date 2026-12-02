@@ -12,6 +12,7 @@ import {
 } from './src/runtime/local-secrets';
 import { LocalQueue } from './src/runtime/queue-local';
 import { LocalR2Bucket } from './src/runtime/r2-local';
+import { ensurePrivateDirectory } from './src/runtime/sqlite-security';
 import { createWorkerApp, handleQueueBatch, handleScheduledSync } from './src/worker/index';
 import { redactSecrets } from './src/worker/crypto';
 import { logWorkerEvent } from './src/worker/logger';
@@ -36,6 +37,8 @@ async function bootstrap() {
   const dataDir = process.env.CLAREOS_DATA_DIR
     ? path.resolve(process.env.CLAREOS_DATA_DIR)
     : path.resolve(process.cwd(), '.data');
+  ensurePrivateDirectory(dataDir);
+
   const db = new LocalD1Database(path.join(dataDir, 'worker-manager.db'));
   db.applyMigrations(path.resolve(process.cwd(), 'migrations'));
 
@@ -45,6 +48,22 @@ async function bootstrap() {
     dbPath: path.join(dataDir, 'local-queue.db'),
     maxDeliveryAttempts: Number(process.env.DEPLOY_MAX_RETRIES || '3') || 3,
     reclaimOrphanedLocks: true,
+    resolvePersistedJobAvailability: async (job) => {
+      const row = await db
+        .prepare(`SELECT status, lease_expires_at FROM deployments WHERE id = ? AND organization_id = ?`)
+        .bind(job.deploymentId, job.organizationId)
+        .first<{ status: string; lease_expires_at: string | null }>();
+      if (!row || row.status === 'Success' || row.status === 'Cancelled' || row.status === 'Failed') {
+        return { action: 'drop' };
+      }
+      if ((row.status === 'Validating' || row.status === 'Running') && row.lease_expires_at) {
+        const leaseExpiresMs = Date.parse(row.lease_expires_at);
+        if (Number.isFinite(leaseExpiresMs) && leaseExpiresMs > Date.now()) {
+          return { action: 'defer', availableAtMs: leaseExpiresMs + 250 };
+        }
+      }
+      return { action: 'ready' };
+    },
   });
 
   const env: WorkerEnv = {
@@ -126,18 +145,28 @@ async function bootstrap() {
   // Fail closed on startup if encryption key cannot be validated/initialized
   await ensureAutoEncryptionKey(env);
 
-  queue.setConsumer(async (messages) => {
-    await handleQueueBatch(
-      {
-        messages: messages.map((body) => ({ body })),
-      },
-      env
-    );
-  });
+  queue.setConsumer(
+    async (messages, controls) => {
+      await handleQueueBatch(
+        {
+          messages: messages.map((body) => ({
+            body,
+            ack: () => controls.ack(body),
+            retry: (opts) => controls.retry(body, opts),
+            defer: (opts) => controls.defer(body, opts),
+          })),
+        },
+        env
+      );
+    },
+    { autoRecover: false }
+  );
 
+  // Deterministic startup recovery: evaluate D1 lease eligibility and outbox FIRST,
+  // then arm persisted LocalQueue jobs while respecting active lease_expires_at timestamps.
   try {
-    await queue.recoverPersistedJobs();
     await recoverSelfHostedDeploymentState(env);
+    await queue.recoverPersistedJobs();
   } catch (err) {
     logWorkerEvent(
       {
@@ -360,26 +389,65 @@ async function bootstrap() {
     if (shutdownStarted) return;
     shutdownStarted = true;
     clearInterval(syncTimer);
-    const closeServer = new Promise<void>((resolve) => {
-      httpServer.close(() => resolve());
+
+    const forceTimer = setTimeout(() => {
+      console.error('[Shutdown] Forced exit after timeout before all databases checkpointed.');
+      process.exit(1);
+    }, 6000);
+    forceTimer.unref?.();
+
+    const closeHttpServer = new Promise<void>((resolve, reject) => {
+      httpServer.close((err) => {
+        if (err) reject(err);
+        else resolve();
+      });
       httpServer.closeIdleConnections?.();
     });
-    Promise.allSettled([
-      closeServer,
-      queue.shutdown({ drainTimeoutMs: 3000 }),
-      viteServer ? Promise.resolve(viteServer.close()) : Promise.resolve(),
-    ])
-      .then(() => kv.close())
-      .catch(() => undefined)
-      .finally(() => {
+
+    (async () => {
+      const failures: Array<{ step: string; error: unknown }> = [];
+
+      try {
+        await closeHttpServer;
+      } catch (err) {
+        failures.push({ step: 'httpServer.close', error: err });
+      }
+
+      if (viteServer) {
         try {
-          db.raw.close();
-        } catch {
-          // ignore
+          await viteServer.close();
+        } catch (err) {
+          failures.push({ step: 'viteServer.close', error: err });
         }
-        process.exit(0);
-      });
-    setTimeout(() => process.exit(0), 4500).unref();
+      }
+
+      try {
+        await queue.shutdown({ drainTimeoutMs: 3000 });
+      } catch (err) {
+        failures.push({ step: 'queue.shutdown', error: err });
+      }
+
+      try {
+        await kv.close();
+      } catch (err) {
+        failures.push({ step: 'kv.close', error: err });
+      }
+
+      try {
+        await db.close();
+      } catch (err) {
+        failures.push({ step: 'db.close', error: err });
+      }
+
+      clearTimeout(forceTimer);
+      if (failures.length > 0) {
+        for (const f of failures) {
+          console.error(`[Shutdown Error] ${f.step}:`, f.error);
+        }
+        process.exit(1);
+      }
+      process.exit(0);
+    })();
   };
 
   process.on('SIGTERM', shutdown);

@@ -3,20 +3,66 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { D1DatabaseLike, D1PreparedStatementLike } from '../worker/types';
+import {
+  checkpointAndCloseSqliteDb,
+  enforcePrivateSqliteFilePermissions,
+  ensurePrivateDirectory,
+} from './sqlite-security';
+
+function stripLeadingSqlComments(sql: string): string {
+  let s = sql.trimStart();
+  while (s.length > 0) {
+    if (s.startsWith('--')) {
+      const nl = s.indexOf('\n');
+      s = nl === -1 ? '' : s.slice(nl + 1).trimStart();
+    } else if (s.startsWith('/*')) {
+      const end = s.indexOf('*/');
+      s = end === -1 ? '' : s.slice(end + 2).trimStart();
+    } else {
+      break;
+    }
+  }
+  return s;
+}
+
+export function isMutatingSqlStatement(sql: string): boolean {
+  const cleaned = stripLeadingSqlComments(sql);
+  if (!cleaned) return false;
+  if (/^(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|ALTER|DROP|VACUUM|REINDEX|ATTACH|DETACH|BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)\b/i.test(cleaned)) {
+    return true;
+  }
+  if (/^WITH\b/i.test(cleaned)) {
+    return /\b(?:INSERT|UPDATE|DELETE|REPLACE)\b/i.test(cleaned);
+  }
+  if (/^PRAGMA\s+[A-Za-z0-9_.]+\s*=/i.test(cleaned) || /^PRAGMA\s+wal_checkpoint\b/i.test(cleaned)) {
+    return true;
+  }
+  return false;
+}
 
 class SqlitePreparedStatement implements D1PreparedStatementLike {
   private readonly db: DatabaseSync;
   private readonly query: string;
   private readonly params: unknown[];
+  private readonly enqueueWrite: <T>(fn: () => T | Promise<T>) => Promise<T>;
+  private readonly assertOpen: () => void;
 
-  constructor(db: DatabaseSync, query: string, params: unknown[] = []) {
+  constructor(
+    db: DatabaseSync,
+    query: string,
+    params: unknown[] = [],
+    enqueueWrite: <T>(fn: () => T | Promise<T>) => Promise<T>,
+    assertOpen: () => void
+  ) {
     this.db = db;
     this.query = query;
     this.params = params;
+    this.enqueueWrite = enqueueWrite;
+    this.assertOpen = assertOpen;
   }
 
   bind(...values: unknown[]): D1PreparedStatementLike {
-    return new SqlitePreparedStatement(this.db, this.query, values);
+    return new SqlitePreparedStatement(this.db, this.query, values, this.enqueueWrite, this.assertOpen);
   }
 
   private normalizeParams(): Array<string | number | Uint8Array | null> {
@@ -28,7 +74,8 @@ class SqlitePreparedStatement implements D1PreparedStatementLike {
     });
   }
 
-  async first<T = Record<string, unknown>>(colName?: string): Promise<T | null> {
+  execDirectFirst<T = Record<string, unknown>>(colName?: string): T | null {
+    this.assertOpen();
     const stmt = this.db.prepare(this.query);
     const row = stmt.get(...this.normalizeParams()) as Record<string, unknown> | undefined;
     if (!row) return null;
@@ -38,11 +85,12 @@ class SqlitePreparedStatement implements D1PreparedStatementLike {
     return row as T;
   }
 
-  async all<T = Record<string, unknown>>(): Promise<{
+  execDirectAll<T = Record<string, unknown>>(): {
     results: T[];
     success: boolean;
     meta?: Record<string, unknown>;
-  }> {
+  } {
+    this.assertOpen();
     const stmt = this.db.prepare(this.query);
     if (stmt.columns().length === 0) {
       const res = stmt.run(...this.normalizeParams());
@@ -59,7 +107,8 @@ class SqlitePreparedStatement implements D1PreparedStatementLike {
     return { results, success: true, meta: { changes: results.length } };
   }
 
-  async run(): Promise<{ success: boolean; meta?: { changes?: number; last_row_id?: number } }> {
+  execDirectRun(): { success: boolean; meta?: { changes?: number; last_row_id?: number } } {
+    this.assertOpen();
     const stmt = this.db.prepare(this.query);
     const res = stmt.run(...this.normalizeParams());
     return {
@@ -70,31 +119,87 @@ class SqlitePreparedStatement implements D1PreparedStatementLike {
       },
     };
   }
+
+  async first<T = Record<string, unknown>>(colName?: string): Promise<T | null> {
+    if (isMutatingSqlStatement(this.query)) {
+      return this.enqueueWrite(() => this.execDirectFirst<T>(colName));
+    }
+    return this.execDirectFirst<T>(colName);
+  }
+
+  async all<T = Record<string, unknown>>(): Promise<{
+    results: T[];
+    success: boolean;
+    meta?: Record<string, unknown>;
+  }> {
+    if (isMutatingSqlStatement(this.query)) {
+      return this.enqueueWrite(() => this.execDirectAll<T>());
+    }
+    return this.execDirectAll<T>();
+  }
+
+  async run(): Promise<{ success: boolean; meta?: { changes?: number; last_row_id?: number } }> {
+    return this.enqueueWrite(() => this.execDirectRun());
+  }
 }
 
 export class LocalD1Database implements D1DatabaseLike {
   public readonly raw: DatabaseSync;
-  private batchQueue: Promise<unknown> = Promise.resolve();
+  private readonly dbPath: string;
+  private writeQueue: Promise<unknown> = Promise.resolve();
+  private closed = false;
 
   constructor(dbPath: string) {
+    this.dbPath = dbPath;
     if (dbPath !== ':memory:') {
-      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+      ensurePrivateDirectory(path.dirname(dbPath));
     }
     this.raw = new DatabaseSync(dbPath);
-    this.raw.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+    if (dbPath !== ':memory:') {
+      this.raw.exec(
+        'PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;'
+      );
+      enforcePrivateSqliteFilePermissions(dbPath);
+    } else {
+      this.raw.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
+    }
   }
 
+  private assertOpen = (): void => {
+    if (this.closed) {
+      throw new Error('LocalD1Database is closed');
+    }
+  };
+
+  private enqueueWrite = <T>(fn: () => T | Promise<T>): Promise<T> => {
+    const run = async (): Promise<T> => {
+      this.assertOpen();
+      return await fn();
+    };
+    const next = this.writeQueue.then(run, run);
+    this.writeQueue = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  };
+
   prepare(query: string): D1PreparedStatementLike {
-    return new SqlitePreparedStatement(this.raw, query);
+    this.assertOpen();
+    return new SqlitePreparedStatement(this.raw, query, [], this.enqueueWrite, this.assertOpen);
   }
 
   async batch<T = unknown>(statements: D1PreparedStatementLike[]): Promise<T[]> {
-    const runBatch = async (): Promise<T[]> => {
+    return this.enqueueWrite(async (): Promise<T[]> => {
       const results: T[] = [];
-      this.raw.exec('BEGIN');
+      this.raw.exec('BEGIN IMMEDIATE');
       try {
         for (const stmt of statements) {
-          results.push((await stmt.all()) as T);
+          if (stmt instanceof SqlitePreparedStatement) {
+            results.push(stmt.execDirectAll() as T);
+          } else {
+            results.push((await stmt.all()) as T);
+          }
         }
         this.raw.exec('COMMIT');
         return results;
@@ -106,22 +211,23 @@ export class LocalD1Database implements D1DatabaseLike {
         }
         throw err;
       }
-    };
-
-    const next = this.batchQueue.then(runBatch, runBatch);
-    this.batchQueue = next.then(
-      () => undefined,
-      () => undefined
-    );
-    return next;
+    });
   }
 
   async exec(query: string): Promise<unknown> {
+    if (isMutatingSqlStatement(query) || query.includes(';')) {
+      return this.enqueueWrite(() => {
+        this.raw.exec(query);
+        return { success: true };
+      });
+    }
+    this.assertOpen();
     this.raw.exec(query);
     return { success: true };
   }
 
   applyMigrations(migrationsDir: string): void {
+    this.assertOpen();
     if (!fs.existsSync(migrationsDir)) return;
     this.raw.exec(
       `CREATE TABLE IF NOT EXISTS _wm_migrations (
@@ -243,5 +349,18 @@ export class LocalD1Database implements D1DatabaseLike {
         throw err;
       }
     }
+
+    enforcePrivateSqliteFilePermissions(this.dbPath);
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    await this.writeQueue.catch(() => undefined);
+    if (this.closed) return;
+    this.closed = true;
+    checkpointAndCloseSqliteDb(this.raw, {
+      dbPath: this.dbPath,
+      label: 'LocalD1Database',
+    });
   }
 }

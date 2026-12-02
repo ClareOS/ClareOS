@@ -320,7 +320,14 @@ export function createWorkerApp() {
 }
 
 export async function handleQueueBatch(
-  batch: { messages: Array<{ body: DeployQueueMessage; ack?: () => void; retry?: () => void }> },
+  batch: {
+    messages: Array<{
+      body: DeployQueueMessage;
+      ack?: () => void;
+      retry?: (options?: { delaySeconds?: number }) => void;
+      defer?: (options?: { delaySeconds?: number; availableAtMs?: number }) => void;
+    }>;
+  },
   env: WorkerEnv
 ): Promise<void> {
   await ensureAutoEncryptionKey(env);
@@ -341,7 +348,22 @@ export async function handleQueueBatch(
           return;
         }
         try {
-          await processDeploymentJob(env, msg.body);
+          const outcome = await processDeploymentJob(env, msg.body);
+          if (outcome.leaseActiveHeld) {
+            const expiresMs = outcome.leaseExpiresAt ? Date.parse(outcome.leaseExpiresAt) : NaN;
+            const delaySeconds = Number.isFinite(expiresMs)
+              ? Math.max(1, Math.ceil((expiresMs - Date.now()) / 1000))
+              : 5;
+            if (msg.defer) {
+              msg.defer({
+                delaySeconds,
+                ...(Number.isFinite(expiresMs) ? { availableAtMs: expiresMs + 250 } : {}),
+              });
+            } else if (msg.retry) {
+              msg.retry({ delaySeconds });
+            }
+            return;
+          }
           await syncPreviewAfterQueueJob(env, msg.body.organizationId, msg.body.deploymentId).catch(() => undefined);
           msg.ack?.();
         } catch (err) {

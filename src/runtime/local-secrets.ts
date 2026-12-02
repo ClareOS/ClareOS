@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { validateEncryptionKeyMaterial } from '../worker/crypto';
+import { enforcePrivateFilePermissions, ensurePrivateDirectory } from './sqlite-security';
 
 export interface LocalSecretResolution {
   value: string;
@@ -11,7 +12,7 @@ export interface LocalSecretResolution {
 
 function writeNewSecretFile(filePath: string, value: string): void {
   const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  ensurePrivateDirectory(dir);
   try {
     fs.writeFileSync(filePath, `${value}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
   } catch (err) {
@@ -19,10 +20,14 @@ function writeNewSecretFile(filePath: string, value: string): void {
     if (code === 'EEXIST') {
       // Another process created it first; verify it's non-empty rather than overwriting.
       const existing = fs.readFileSync(filePath, 'utf8').trim();
-      if (existing.length > 0) return;
+      if (existing.length > 0) {
+        enforcePrivateFilePermissions(filePath);
+        return;
+      }
     }
     fs.writeFileSync(filePath, `${value}\n`, { encoding: 'utf8', mode: 0o600 });
   }
+  enforcePrivateFilePermissions(filePath);
 }
 
 export function resolveOrInitializeLocalEncryptionKey(params: {
@@ -49,6 +54,8 @@ export function resolveOrInitializeLocalEncryptionKey(params: {
           `Existing local encryption key at ${keyPath} is invalid or corrupted (${check.error || 'invalid format'}). Refusing to overwrite existing key file to protect existing encrypted records.`
         );
       }
+      ensurePrivateDirectory(params.dataDir);
+      enforcePrivateFilePermissions(keyPath);
       return { value: existing, source: 'file', filePath: keyPath };
     }
   }
@@ -84,6 +91,8 @@ export function resolveOrInitializeLocalSessionSecret(params: {
           `Existing local session secret at ${secretPath} is shorter than 32 characters. Refusing to overwrite existing secret file.`
         );
       }
+      ensurePrivateDirectory(params.dataDir);
+      enforcePrivateFilePermissions(secretPath);
       return { value: existing, source: 'file', filePath: secretPath };
     }
   }

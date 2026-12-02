@@ -8,7 +8,8 @@ import { dispatchAlertEvent } from './alerts';
 import { resolveAccountToken, type CloudflareAccountRow } from './credentials';
 import { createProjectRevisionSnapshot, validateProjectSource, type SnapshotPackage } from './projects';
 
-const DEPLOYMENT_LEASE_DURATION_MS = 120_000;
+export const DEPLOYMENT_LEASE_DURATION_MS = 120_000;
+export const DEFAULT_DEPLOYMENT_LEASE_HEARTBEAT_INTERVAL_MS = 30_000;
 
 const IDEMPOTENCY_KEY_RE = /^[a-zA-Z0-9._:-]{1,120}$/;
 
@@ -17,6 +18,168 @@ export class DeploymentConflictError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'DeploymentConflictError';
+  }
+}
+
+export class DeploymentLeaseLostError extends Error {
+  public readonly status = 409;
+  constructor(message = 'Deployment lease ownership was lost during execution') {
+    super(message);
+    this.name = 'DeploymentLeaseLostError';
+  }
+}
+
+export interface ProcessDeploymentJobOptions {
+  leaseDurationMs?: number;
+  leaseHeartbeatIntervalMs?: number;
+  nowFn?: () => number;
+}
+
+export interface ProcessDeploymentJobResult {
+  finalStatus: DeploymentStatus;
+  leaseActiveHeld?: boolean;
+  leaseExpiresAt?: string | null;
+  leaseLost?: boolean;
+}
+
+class DeploymentLeaseHeartbeat {
+  private readonly env: WorkerEnv;
+  private readonly deploymentId: string;
+  private readonly organizationId: string;
+  private readonly leaseOwner: string;
+  private readonly leaseDurationMs: number;
+  private readonly heartbeatIntervalMs: number;
+  private readonly nowFn: () => number;
+  private readonly abortController = new AbortController();
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private inFlightRenewal: Promise<boolean> | null = null;
+  private lastRenewedAtMs: number;
+  private lost = false;
+  private lossReason: string | null = null;
+  private stopped = false;
+
+  constructor(params: {
+    env: WorkerEnv;
+    deploymentId: string;
+    organizationId: string;
+    leaseOwner: string;
+    leaseDurationMs: number;
+    heartbeatIntervalMs: number;
+    nowFn: () => number;
+  }) {
+    this.env = params.env;
+    this.deploymentId = params.deploymentId;
+    this.organizationId = params.organizationId;
+    this.leaseOwner = params.leaseOwner;
+    this.leaseDurationMs = Math.max(50, params.leaseDurationMs);
+    this.heartbeatIntervalMs = Math.max(10, params.heartbeatIntervalMs);
+    this.nowFn = params.nowFn;
+    this.lastRenewedAtMs = this.nowFn();
+  }
+
+  get signal(): AbortSignal {
+    return this.abortController.signal;
+  }
+
+  get isLost(): boolean {
+    return this.lost;
+  }
+
+  markBaselineRenewed(): void {
+    this.lastRenewedAtMs = this.nowFn();
+  }
+
+  private markLost(reason: string): void {
+    if (this.lost) return;
+    this.lost = true;
+    this.lossReason = reason;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    this.abortController.abort(new DeploymentLeaseLostError(reason));
+  }
+
+  start(): void {
+    if (this.stopped || this.lost || this.timer) return;
+    this.timer = setInterval(() => {
+      void this.renew();
+    }, this.heartbeatIntervalMs);
+    this.timer.unref?.();
+  }
+
+  stop(): void {
+    this.stopped = true;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  async waitForPendingRenewal(): Promise<void> {
+    if (this.inFlightRenewal) {
+      await this.inFlightRenewal.catch(() => false);
+    }
+  }
+
+  assertOwned(): void {
+    if (this.lost) {
+      throw new DeploymentLeaseLostError(this.lossReason ?? undefined);
+    }
+  }
+
+  async renew(): Promise<boolean> {
+    if (this.stopped || this.lost) return false;
+    if (this.inFlightRenewal) return this.inFlightRenewal;
+
+    const run = async (): Promise<boolean> => {
+      try {
+        const nowMs = this.nowFn();
+        const nowIso = new Date(nowMs).toISOString();
+        const nextExpiresIso = new Date(nowMs + this.leaseDurationMs).toISOString();
+        const res = await this.env.DB.prepare(
+          `UPDATE deployments
+           SET lease_expires_at = ?, updated_at = ?
+           WHERE id = ? AND organization_id = ? AND lease_owner = ?
+             AND status IN ('Validating', 'Running')`
+        )
+          .bind(nextExpiresIso, nowIso, this.deploymentId, this.organizationId, this.leaseOwner)
+          .run();
+
+        if (Number(res.meta?.changes ?? 0) !== 1) {
+          this.markLost(
+            `Lease renewal fenced out for deployment ${this.deploymentId} (owner ${this.leaseOwner}); deployment was reclaimed, cancelled, or completed.`
+          );
+          return false;
+        }
+        this.lastRenewedAtMs = nowMs;
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.markLost(`Lease heartbeat renewal failed for deployment ${this.deploymentId}: ${redactSecrets(msg)}`);
+        return false;
+      } finally {
+        this.inFlightRenewal = null;
+      }
+    };
+
+    this.inFlightRenewal = run();
+    return this.inFlightRenewal;
+  }
+
+  async ensureFreshOrThrow(): Promise<void> {
+    this.assertOwned();
+    if (this.inFlightRenewal) {
+      await this.inFlightRenewal;
+      this.assertOwned();
+    }
+    const elapsed = this.nowFn() - this.lastRenewedAtMs;
+    if (elapsed >= this.heartbeatIntervalMs) {
+      const ok = await this.renew();
+      if (!ok) {
+        this.assertOwned();
+      }
+    }
   }
 }
 
@@ -253,6 +416,7 @@ export async function dispatchDeploymentJob(
 }
 
 const inFlightOutboxRecovery = new WeakMap<object, Promise<{ processed: number; dispatched: number; failed: number }>>();
+const inFlightSelfHostedRecovery = new WeakMap<object, Promise<SelfHostedRecoverySummary>>();
 
 async function dispatchOutboxEntry(
   env: WorkerEnv,
@@ -407,77 +571,93 @@ export async function recoverSelfHostedDeploymentState(
   env: WorkerEnv,
   options?: { batchLimit?: number; maxBatches?: number }
 ): Promise<SelfHostedRecoverySummary> {
-  const batchLimit = Math.max(1, Math.min(100, options?.batchLimit ?? 50));
-  const maxBatches = Math.max(1, Math.min(20, options?.maxBatches ?? 10));
+  const lockKey = env.DB as unknown as object;
+  const existing = inFlightSelfHostedRecovery.get(lockKey);
+  if (existing) {
+    return existing;
+  }
 
-  const summary: SelfHostedRecoverySummary = {
-    expiredLeasesChecked: 0,
-    expiredLeasesRequeued: 0,
-    expiredLeasesDeadLettered: 0,
-    outboxProcessed: 0,
-    outboxDispatched: 0,
-    outboxFailed: 0,
-    strandedRequeued: 0,
+  const run = async (): Promise<SelfHostedRecoverySummary> => {
+    const batchLimit = Math.max(1, Math.min(100, options?.batchLimit ?? 50));
+    const maxBatches = Math.max(1, Math.min(20, options?.maxBatches ?? 10));
+
+    const summary: SelfHostedRecoverySummary = {
+      expiredLeasesChecked: 0,
+      expiredLeasesRequeued: 0,
+      expiredLeasesDeadLettered: 0,
+      outboxProcessed: 0,
+      outboxDispatched: 0,
+      outboxFailed: 0,
+      strandedRequeued: 0,
+    };
+
+    // Snapshot Queued/Retrying deployments that have no lease and no pending outbox entry
+    // BEFORE Steps 1 & 2 run so newly-requeued leases and newly-dispatched outbox rows are not double-dispatched.
+    const stranded = await env.DB.prepare(
+      `SELECT d.id, d.organization_id, d.attempt_count, d.max_attempts, d.next_retry_at
+       FROM deployments d
+       WHERE d.status IN ('Queued', 'Retrying')
+         AND d.lease_owner IS NULL
+         AND d.attempt_count < d.max_attempts
+         AND NOT EXISTS (
+           SELECT 1 FROM deployment_outbox o
+           WHERE o.deployment_id = d.id AND o.status = 'pending'
+         )
+       ORDER BY d.created_at ASC
+       LIMIT ?`
+    )
+      .bind(batchLimit)
+      .all<{
+        id: string;
+        organization_id: string;
+        attempt_count: number;
+        max_attempts: number;
+        next_retry_at: string | null;
+      }>();
+
+    for (let i = 0; i < maxBatches; i++) {
+      const leaseRes = await recoverExpiredDeploymentLeases(env, { limit: batchLimit });
+      summary.expiredLeasesChecked += leaseRes.checked;
+      summary.expiredLeasesRequeued += leaseRes.requeued;
+      summary.expiredLeasesDeadLettered += leaseRes.deadLettered;
+      if (leaseRes.checked < batchLimit) break;
+    }
+
+    for (let i = 0; i < maxBatches; i++) {
+      const outboxRes = await recoverPendingDeploymentOutbox(env, { limit: batchLimit });
+      summary.outboxProcessed += outboxRes.processed;
+      summary.outboxDispatched += outboxRes.dispatched;
+      summary.outboxFailed += outboxRes.failed;
+      if (outboxRes.processed < batchLimit || (outboxRes.dispatched === 0 && outboxRes.failed === 0)) break;
+    }
+
+    const nowMs = Date.now();
+    for (const row of stranded.results) {
+      const retryMs = row.next_retry_at ? new Date(row.next_retry_at).getTime() : 0;
+      const delaySeconds = Number.isFinite(retryMs) && retryMs > nowMs ? Math.ceil((retryMs - nowMs) / 1000) : 0;
+      await dispatchDeploymentJob(
+        env,
+        {
+          type: 'deploy_worker',
+          deploymentId: row.id,
+          organizationId: row.organization_id,
+          attempt: Math.max(1, row.attempt_count + 1),
+        },
+        delaySeconds > 0 ? delaySeconds : undefined
+      ).catch(() => undefined);
+      summary.strandedRequeued += 1;
+    }
+
+    return summary;
   };
 
-  // Snapshot Queued/Retrying deployments that have no lease and no pending outbox entry
-  // BEFORE Steps 1 & 2 run so newly-requeued leases and newly-dispatched outbox rows are not double-dispatched.
-  const stranded = await env.DB.prepare(
-    `SELECT d.id, d.organization_id, d.attempt_count, d.max_attempts, d.next_retry_at
-     FROM deployments d
-     WHERE d.status IN ('Queued', 'Retrying')
-       AND d.lease_owner IS NULL
-       AND d.attempt_count < d.max_attempts
-       AND NOT EXISTS (
-         SELECT 1 FROM deployment_outbox o
-         WHERE o.deployment_id = d.id AND o.status = 'pending'
-       )
-     ORDER BY d.created_at ASC
-     LIMIT ?`
-  )
-    .bind(batchLimit)
-    .all<{
-      id: string;
-      organization_id: string;
-      attempt_count: number;
-      max_attempts: number;
-      next_retry_at: string | null;
-    }>();
-
-  for (let i = 0; i < maxBatches; i++) {
-    const leaseRes = await recoverExpiredDeploymentLeases(env, { limit: batchLimit });
-    summary.expiredLeasesChecked += leaseRes.checked;
-    summary.expiredLeasesRequeued += leaseRes.requeued;
-    summary.expiredLeasesDeadLettered += leaseRes.deadLettered;
-    if (leaseRes.checked < batchLimit) break;
+  const promise = run();
+  inFlightSelfHostedRecovery.set(lockKey, promise);
+  try {
+    return await promise;
+  } finally {
+    inFlightSelfHostedRecovery.delete(lockKey);
   }
-
-  for (let i = 0; i < maxBatches; i++) {
-    const outboxRes = await recoverPendingDeploymentOutbox(env, { limit: batchLimit });
-    summary.outboxProcessed += outboxRes.processed;
-    summary.outboxDispatched += outboxRes.dispatched;
-    summary.outboxFailed += outboxRes.failed;
-    if (outboxRes.processed < batchLimit || (outboxRes.dispatched === 0 && outboxRes.failed === 0)) break;
-  }
-
-  const nowMs = Date.now();
-  for (const row of stranded.results) {
-    const retryMs = row.next_retry_at ? new Date(row.next_retry_at).getTime() : 0;
-    const delaySeconds = Number.isFinite(retryMs) && retryMs > nowMs ? Math.ceil((retryMs - nowMs) / 1000) : 0;
-    await dispatchDeploymentJob(
-      env,
-      {
-        type: 'deploy_worker',
-        deploymentId: row.id,
-        organizationId: row.organization_id,
-        attempt: Math.max(1, row.attempt_count + 1),
-      },
-      delaySeconds > 0 ? delaySeconds : undefined
-    ).catch(() => undefined);
-    summary.strandedRequeued += 1;
-  }
-
-  return summary;
 }
 
 /**
@@ -962,8 +1142,16 @@ interface EffectiveRollbackManifest {
  */
 export async function processDeploymentJob(
   env: WorkerEnv,
-  message: DeployQueueMessage
-): Promise<{ finalStatus: DeploymentStatus }> {
+  message: DeployQueueMessage,
+  options?: ProcessDeploymentJobOptions
+): Promise<ProcessDeploymentJobResult> {
+  const nowFn = options?.nowFn ?? (() => Date.now());
+  const leaseDurationMs = Math.max(50, options?.leaseDurationMs ?? DEPLOYMENT_LEASE_DURATION_MS);
+  const heartbeatIntervalMs = Math.max(
+    10,
+    options?.leaseHeartbeatIntervalMs ?? DEFAULT_DEPLOYMENT_LEASE_HEARTBEAT_INTERVAL_MS
+  );
+
   const existing = await env.DB.prepare(
     `SELECT id, status, lease_owner, lease_expires_at FROM deployments WHERE id = ? AND organization_id = ?`
   )
@@ -985,9 +1173,9 @@ export async function processDeploymentJob(
   }
 
   const leaseOwner = `worker-${generateUuid()}`;
-  const claimNow = new Date();
-  const claimNowIso = claimNow.toISOString();
-  const leaseExpiresIso = new Date(claimNow.getTime() + DEPLOYMENT_LEASE_DURATION_MS).toISOString();
+  const claimNowMs = nowFn();
+  const claimNowIso = new Date(claimNowMs).toISOString();
+  const leaseExpiresIso = new Date(claimNowMs + leaseDurationMs).toISOString();
 
   // Atomic lease claim: only one worker may claim a Queued/Retrying job or recover an expired lease
   const claimed = await env.DB.prepare(
@@ -1023,15 +1211,24 @@ export async function processDeploymentJob(
 
   if (!claimed) {
     const refreshed = await env.DB.prepare(
-      `SELECT status FROM deployments WHERE id = ? AND organization_id = ?`
+      `SELECT status, lease_expires_at FROM deployments WHERE id = ? AND organization_id = ?`
     )
       .bind(message.deploymentId, message.organizationId)
-      .first<{ status: DeploymentStatus }>();
-    return { finalStatus: refreshed?.status ?? existing.status };
+      .first<{ status: DeploymentStatus; lease_expires_at: string | null }>();
+    const resolvedStatus = refreshed?.status ?? existing.status;
+    const leaseExpMs = refreshed?.lease_expires_at ? Date.parse(refreshed.lease_expires_at) : NaN;
+    const leaseActiveHeld =
+      (resolvedStatus === 'Validating' || resolvedStatus === 'Running') &&
+      Number.isFinite(leaseExpMs) &&
+      leaseExpMs > nowFn();
+    return {
+      finalStatus: resolvedStatus,
+      ...(leaseActiveHeld ? { leaseActiveHeld: true, leaseExpiresAt: refreshed?.lease_expires_at ?? null } : {}),
+    };
   }
 
   const job = claimed;
-  const startMs = Date.now();
+  const startMs = nowFn();
   const attemptNumber = job.attempt_count;
   const attemptId = generateUuid();
   let logsJson = appendLog(
@@ -1039,6 +1236,16 @@ export async function processDeploymentJob(
     'info',
     `Attempt #${attemptNumber} (lease ${leaseOwner.slice(0, 15)}): Validating account credentials and source snapshot.`
   );
+
+  const heartbeat = new DeploymentLeaseHeartbeat({
+    env,
+    deploymentId: job.id,
+    organizationId: job.organization_id,
+    leaseOwner,
+    leaseDurationMs,
+    heartbeatIntervalMs,
+    nowFn,
+  });
 
   await env.DB.prepare(
     `UPDATE deployments SET logs_json = ?, updated_at = ? WHERE id = ? AND lease_owner = ?`
@@ -1052,6 +1259,8 @@ export async function processDeploymentJob(
   )
     .bind(attemptId, job.organization_id, job.id, attemptNumber, claimNowIso)
     .run();
+
+  heartbeat.start();
 
   const knownSecretPlaintexts: string[] = [];
   const decryptedSecrets: Array<{ name: string; plaintext: string }> = [];
@@ -1108,8 +1317,12 @@ export async function processDeploymentJob(
       targetScriptName: job.target_script_name,
     });
 
+    await heartbeat.ensureFreshOrThrow();
     // Check create-new vs update-existing mode against live Cloudflare account
-    const exists = await cf.scriptExists(token, account.cf_account_id, job.target_script_name);
+    const exists = await cf.scriptExists(token, account.cf_account_id, job.target_script_name, {
+      signal: heartbeat.signal,
+    });
+    heartbeat.assertOwned();
     if (job.mode === 'create-new' && exists) {
       throw new CloudflareApiException(
         `Worker "${job.target_script_name}" already exists on account "${account.account_name}". Switch mode to "update-existing" to overwrite.`,
@@ -1270,21 +1483,20 @@ export async function processDeploymentJob(
       `Uploading ${snapshot.files.length} module(s) to Cloudflare account ${account.cf_account_id} (${account.account_name}) as "${job.target_script_name}".`
     );
 
-    const nextLeaseIso = new Date(Date.now() + DEPLOYMENT_LEASE_DURATION_MS).toISOString();
+    const runStartNowMs = nowFn();
+    const nextLeaseIso = new Date(runStartNowMs + leaseDurationMs).toISOString();
     const runStartRes = await env.DB.prepare(
       `UPDATE deployments SET status = 'Running', lease_expires_at = ?, logs_json = ?, updated_at = ?
-       WHERE id = ? AND lease_owner = ?`
+       WHERE id = ? AND lease_owner = ? AND status IN ('Validating', 'Running')`
     )
-      .bind(nextLeaseIso, logsJson, new Date().toISOString(), job.id, leaseOwner)
+      .bind(nextLeaseIso, logsJson, new Date(runStartNowMs).toISOString(), job.id, leaseOwner)
       .run();
     if (Number(runStartRes.meta?.changes ?? 0) === 0) {
-      const refreshed = await env.DB.prepare(
-        `SELECT status FROM deployments WHERE id = ? AND organization_id = ?`
-      )
-        .bind(job.id, job.organization_id)
-        .first<{ status: DeploymentStatus }>();
-      return { finalStatus: refreshed?.status ?? 'Validating' };
+      throw new DeploymentLeaseLostError(
+        `Lease ownership lost before transitioning deployment ${job.id} to Running.`
+      );
     }
+    heartbeat.markBaselineRenewed();
 
     // Revalidate ownership immediately before destructive/mutating remote script upload
     await assertDeploymentIsolationBeforeRemoteCall(env, {
@@ -1295,6 +1507,7 @@ export async function processDeploymentJob(
       targetScriptName: job.target_script_name,
     });
 
+    await heartbeat.ensureFreshOrThrow();
     const uploadResult = await cf.uploadWorkerModule(
       token,
       account.cf_account_id,
@@ -1304,14 +1517,24 @@ export async function processDeploymentJob(
         filePath: f.filePath,
         content: f.contentText,
         contentType: f.contentType || inferModuleContentType(f.filePath),
-      }))
+      })),
+      { signal: heartbeat.signal }
     );
+    await heartbeat.ensureFreshOrThrow();
 
     // Push encrypted secrets separately after script exists
     for (const sec of decryptedSecrets) {
+      await heartbeat.ensureFreshOrThrow();
       try {
-        await cf.putWorkerSecret(token, account.cf_account_id, job.target_script_name, sec.name, sec.plaintext);
+        await cf.putWorkerSecret(token, account.cf_account_id, job.target_script_name, sec.name, sec.plaintext, {
+          signal: heartbeat.signal,
+        });
       } catch (secErr) {
+        if (secErr instanceof DeploymentLeaseLostError || heartbeat.isLost) {
+          throw new DeploymentLeaseLostError(
+            secErr instanceof Error ? secErr.message : 'Deployment lease lost during secret sync'
+          );
+        }
         const rawMsg = secErr instanceof Error ? secErr.message : String(secErr);
         throw new CloudflareApiException(
           redactKnownSecrets(rawMsg, knownSecretPlaintexts),
@@ -1325,16 +1548,19 @@ export async function processDeploymentJob(
             : undefined
         );
       }
+      heartbeat.assertOwned();
       logsJson = appendLog(logsJson, 'info', `Applied encrypted secret binding "${sec.name}".`);
     }
 
+    await heartbeat.ensureFreshOrThrow();
     // F-20: Strictly separate immutable cf_version_id from upload ETag (never fallback cf_version_id to etag)
     const [versions, cfDeploys, accountSubdomain, scriptSubdomain] = await Promise.all([
-      cf.getWorkerVersions(token, account.cf_account_id, job.target_script_name).catch(() => []),
-      cf.getWorkerDeployments(token, account.cf_account_id, job.target_script_name).catch(() => []),
-      cf.getAccountWorkersSubdomain(token, account.cf_account_id).catch(() => null),
-      cf.getScriptSubdomain(token, account.cf_account_id, job.target_script_name).catch(() => ({ enabled: false })),
+      cf.getWorkerVersions(token, account.cf_account_id, job.target_script_name, { signal: heartbeat.signal }).catch(() => []),
+      cf.getWorkerDeployments(token, account.cf_account_id, job.target_script_name, { signal: heartbeat.signal }).catch(() => []),
+      cf.getAccountWorkersSubdomain(token, account.cf_account_id, { signal: heartbeat.signal }).catch(() => null),
+      cf.getScriptSubdomain(token, account.cf_account_id, job.target_script_name, { signal: heartbeat.signal }).catch(() => ({ enabled: false })),
     ]);
+    await heartbeat.ensureFreshOrThrow();
     const cfVersionId = versions[0]?.id ?? null;
     const cfEtag = uploadResult.etag ?? null;
     const cfDeploymentId = cfDeploys[0]?.id ?? null;
@@ -1394,8 +1620,9 @@ export async function processDeploymentJob(
         .run();
     }
 
-    const durationMs = Date.now() - startMs;
-    const completedAt = new Date().toISOString();
+    await heartbeat.ensureFreshOrThrow();
+    const durationMs = Math.max(0, nowFn() - startMs);
+    const completedAt = new Date(nowFn()).toISOString();
 
     logsJson = appendLog(
       logsJson,
@@ -1421,6 +1648,10 @@ export async function processDeploymentJob(
       secretBindingNames: secretBindings.map((s) => s.name),
       workersDevUrl,
     });
+
+    heartbeat.stop();
+    await heartbeat.waitForPendingRenewal();
+    heartbeat.assertOwned();
 
     const successRes = await env.DB.prepare(
       `UPDATE deployments SET
@@ -1602,8 +1833,28 @@ export async function processDeploymentJob(
     await refreshBatchStatus(env, job.batch_id);
     return { finalStatus: 'Success' };
   } catch (err) {
-    const durationMs = Date.now() - startMs;
-    const completedAt = new Date().toISOString();
+    heartbeat.stop();
+    await heartbeat.waitForPendingRenewal();
+
+    if (err instanceof DeploymentLeaseLostError || heartbeat.isLost) {
+      console.warn(
+        '[Deployment Lease Lost]',
+        redactSecrets(err instanceof Error ? err.message : 'Lease ownership lost during deployment execution')
+      );
+      const refreshed = await env.DB.prepare(
+        `SELECT status FROM deployments WHERE id = ? AND organization_id = ?`
+      )
+        .bind(job.id, job.organization_id)
+        .first<{ status: DeploymentStatus }>()
+        .catch(() => null);
+      return {
+        finalStatus: refreshed?.status ?? 'Running',
+        leaseLost: true,
+      };
+    }
+
+    const durationMs = Math.max(0, nowFn() - startMs);
+    const completedAt = new Date(nowFn()).toISOString();
     try {
       const extraSecretRows = await env.DB.prepare(
         `SELECT encrypted_value, value_iv FROM worker_bindings
@@ -1813,6 +2064,8 @@ export async function processDeploymentJob(
     });
     return { finalStatus: 'Failed' };
   } finally {
+    heartbeat.stop();
+    await heartbeat.waitForPendingRenewal();
     for (const sec of decryptedSecrets) {
       sec.plaintext = '';
     }
