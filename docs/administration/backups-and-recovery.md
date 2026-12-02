@@ -11,7 +11,7 @@ Backing up ClareOS requires protecting **both** your databases/object stores **a
 | **Control-Plane Database** | `.data/worker-manager.db` (SQLite) | D1 database (`DB`) | **Yes** (`cloudflare_accounts`, `project_env_vars`, `users.mfa_secret_encrypted`, `git_triggers`, `alert_webhooks`, `worker_proxy_mappings`) |
 | **Source Snapshots & R2** | `.data/r2/` directory tree | R2 bucket (`SOURCE_BUCKET`) | No (plain project module snapshots stored per deployment/revision) |
 | **Encryption Master Key(s)** | `ENCRYPTION_KEY` (& `ENCRYPTION_KEY_PREVIOUS`) in `.env` | Cloudflare Worker Secret `ENCRYPTION_KEY` | **Master key itself — store separately in a secure vault!** |
-| **KV State** | In-memory `LocalKVNamespace` (ephemeral per `server.ts` process) | KV namespaces (`APP_KV`, `PROXY_KV`) | Ephemeral cache/challenges (plus non-prod auto-key if used) |
+| **KV State** | `.data/local-kv.db` (`LocalKVNamespace` SQLite) | KV namespaces (`APP_KV`, `PROXY_KV`) | Persistent local challenges/cache (plus non-prod auto-key if used) |
 
 > **Rule of Two**: Never store your `ENCRYPTION_KEY` backup inside the same archive or bucket as your D1 database backup. Store `ENCRYPTION_KEY` in a separate hardware vault or enterprise secrets manager.
 

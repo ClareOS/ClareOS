@@ -22,10 +22,10 @@ Before installing or operating **ClareOS**, review what is required for local de
 
 ClareOS ships with local runtime emulators under `src/runtime/`, so you do **not** need a live Cloudflare account just to boot the app and explore the UI or run tests:
 
-- **SQLite (`LocalD1Database`)**: Stored automatically on disk at `.data/worker-manager.db` with all `migrations/*.sql` (`0001` through `0009`) applied on startup.
+- **SQLite (`LocalD1Database`)**: Stored automatically on disk at `.data/worker-manager.db` with all `migrations/*.sql` (`0001` through `0037`) applied on startup.
 - **Local R2 (`LocalR2Bucket`)**: Stored under `.data/r2/`.
-- **Local KV (`LocalKVNamespace`)**: In-memory KV store for rate limits, OAuth state, and proxy cache.
-- **Local Queue (`LocalQueue`)**: In-memory queue consumer executing deployment jobs.
+- **Local KV (`LocalKVNamespace`)**: SQLite-backed KV store at `.data/local-kv.db` for rate limits, MFA/org-selection tokens, OAuth state, and proxy cache.
+- **Local Queue (`LocalQueue`)**: SQLite-backed queue consumer at `.data/local-queue.db` executing deployment jobs with startup outbox/lease recovery.
 
 ### Cloudflare Workers Mode (`wrangler.toml`)
 

@@ -48,7 +48,7 @@ By default, `.env.example` sets `ENVIRONMENT="development"` and `APP_URL="http:/
 
 No separate database command is needed for local development. When `npm run dev` or `npm run start` runs `server.ts`, it automatically:
 
-1. Creates `.data/worker-manager.db` (SQLite via `LocalD1Database`) and `.data/r2/` (`LocalR2Bucket`).
+1. Creates `.data/worker-manager.db` (`LocalD1Database`), `.data/local-kv.db` (`LocalKVNamespace`), `.data/local-queue.db` (`LocalQueue`), and `.data/r2/` (`LocalR2Bucket`).
 2. Executes all SQL migrations in `migrations/` (`0001_initial.sql` through `0037_phaseE_integrity_closeout.sql`) in order.
 
 ### Remote Cloudflare D1 (When Preparing for Cloudflare Workers)

@@ -252,6 +252,8 @@ export async function dispatchDeploymentJob(
   }
 }
 
+const inFlightOutboxRecovery = new WeakMap<object, Promise<{ processed: number; dispatched: number; failed: number }>>();
+
 async function dispatchOutboxEntry(
   env: WorkerEnv,
   outboxId: string,
@@ -264,7 +266,7 @@ async function dispatchOutboxEntry(
     await env.DB.prepare(
       `UPDATE deployment_outbox
        SET status = 'dispatched', attempts = ?, dispatched_at = ?, last_error = NULL
-       WHERE id = ?`
+       WHERE id = ? AND status = 'pending'`
     )
       .bind(currentAttempts + 1, now, outboxId)
       .run();
@@ -276,7 +278,7 @@ async function dispatchOutboxEntry(
     await env.DB.prepare(
       `UPDATE deployment_outbox
        SET status = ?, attempts = ?, last_error = ?
-       WHERE id = ?`
+       WHERE id = ? AND status = 'pending'`
     )
       .bind(nextStatus, nextAttempts, safeErr, outboxId)
       .run();
@@ -288,70 +290,194 @@ export async function recoverPendingDeploymentOutbox(
   env: WorkerEnv,
   options?: { organizationId?: string; limit?: number }
 ): Promise<{ processed: number; dispatched: number; failed: number }> {
-  const limit = Math.max(1, Math.min(100, options?.limit ?? 50));
-  const query = options?.organizationId
-    ? env.DB.prepare(
-        `SELECT id, organization_id, deployment_id, payload_json, attempts
-         FROM deployment_outbox
-         WHERE organization_id = ? AND status = 'pending' AND attempts < 10
-         ORDER BY created_at ASC
-         LIMIT ?`
-      ).bind(options.organizationId, limit)
-    : env.DB.prepare(
-        `SELECT id, organization_id, deployment_id, payload_json, attempts
-         FROM deployment_outbox
-         WHERE status = 'pending' AND attempts < 10
-         ORDER BY created_at ASC
-         LIMIT ?`
-      ).bind(limit);
+  const runRecovery = async (): Promise<{ processed: number; dispatched: number; failed: number }> => {
+    const limit = Math.max(1, Math.min(100, options?.limit ?? 50));
+    const query = options?.organizationId
+      ? env.DB.prepare(
+          `SELECT id, organization_id, deployment_id, payload_json, attempts
+           FROM deployment_outbox
+           WHERE organization_id = ? AND status = 'pending' AND attempts < 10
+           ORDER BY created_at ASC
+           LIMIT ?`
+        ).bind(options.organizationId, limit)
+      : env.DB.prepare(
+          `SELECT id, organization_id, deployment_id, payload_json, attempts
+           FROM deployment_outbox
+           WHERE status = 'pending' AND attempts < 10
+           ORDER BY created_at ASC
+           LIMIT ?`
+        ).bind(limit);
 
-  const rows = await query.all<{
-    id: string;
-    organization_id: string;
-    deployment_id: string;
-    payload_json: string;
-    attempts: number;
-  }>();
+    const rows = await query.all<{
+      id: string;
+      organization_id: string;
+      deployment_id: string;
+      payload_json: string;
+      attempts: number;
+    }>();
 
-  let dispatched = 0;
-  let failed = 0;
+    let dispatched = 0;
+    let failed = 0;
 
-  for (const row of rows.results) {
-    const dep = await env.DB.prepare(
-      `SELECT status FROM deployments WHERE id = ? AND organization_id = ?`
-    )
-      .bind(row.deployment_id, row.organization_id)
-      .first<{ status: DeploymentStatus }>();
-
-    if (!dep || dep.status === 'Success' || dep.status === 'Cancelled') {
-      await env.DB.prepare(
-        `UPDATE deployment_outbox SET status = 'dispatched', dispatched_at = ?, last_error = NULL WHERE id = ?`
+    for (const row of rows.results) {
+      const dep = await env.DB.prepare(
+        `SELECT status, lease_expires_at FROM deployments WHERE id = ? AND organization_id = ?`
       )
-        .bind(new Date().toISOString(), row.id)
-        .run();
-      dispatched++;
-      continue;
+        .bind(row.deployment_id, row.organization_id)
+        .first<{ status: DeploymentStatus; lease_expires_at: string | null }>();
+
+      if (!dep || dep.status === 'Success' || dep.status === 'Cancelled' || dep.status === 'Failed') {
+        await env.DB.prepare(
+          `UPDATE deployment_outbox
+           SET status = 'dispatched', dispatched_at = ?, last_error = NULL
+           WHERE id = ? AND status = 'pending'`
+        )
+          .bind(new Date().toISOString(), row.id)
+          .run();
+        dispatched++;
+        continue;
+      }
+
+      if (
+        (dep.status === 'Validating' || dep.status === 'Running') &&
+        dep.lease_expires_at &&
+        new Date(dep.lease_expires_at).getTime() > Date.now()
+      ) {
+        // Active unexpired lease is already running; skip duplicate dispatch
+        continue;
+      }
+
+      let payload: DeployQueueMessage;
+      try {
+        payload = JSON.parse(row.payload_json) as DeployQueueMessage;
+      } catch {
+        await env.DB.prepare(
+          `UPDATE deployment_outbox SET status = 'failed', last_error = 'Malformed outbox payload' WHERE id = ?`
+        )
+          .bind(row.id)
+          .run();
+        failed++;
+        continue;
+      }
+
+      const ok = await dispatchOutboxEntry(env, row.id, payload, row.attempts);
+      if (ok) dispatched++;
+      else failed++;
     }
 
-    let payload: DeployQueueMessage;
-    try {
-      payload = JSON.parse(row.payload_json) as DeployQueueMessage;
-    } catch {
-      await env.DB.prepare(
-        `UPDATE deployment_outbox SET status = 'failed', last_error = 'Malformed outbox payload' WHERE id = ?`
-      )
-        .bind(row.id)
-        .run();
-      failed++;
-      continue;
-    }
+    return { processed: rows.results.length, dispatched, failed };
+  };
 
-    const ok = await dispatchOutboxEntry(env, row.id, payload, row.attempts);
-    if (ok) dispatched++;
-    else failed++;
+  if (options?.organizationId) {
+    return runRecovery();
   }
 
-  return { processed: rows.results.length, dispatched, failed };
+  const lockKey = env.DB as unknown as object;
+  const existing = inFlightOutboxRecovery.get(lockKey);
+  if (existing) {
+    return existing;
+  }
+
+  const promise = runRecovery();
+  inFlightOutboxRecovery.set(lockKey, promise);
+  try {
+    return await promise;
+  } finally {
+    inFlightOutboxRecovery.delete(lockKey);
+  }
+}
+
+export interface SelfHostedRecoverySummary {
+  expiredLeasesChecked: number;
+  expiredLeasesRequeued: number;
+  expiredLeasesDeadLettered: number;
+  outboxProcessed: number;
+  outboxDispatched: number;
+  outboxFailed: number;
+  strandedRequeued: number;
+}
+
+/**
+ * Runs idempotent self-hosted deployment recovery on startup:
+ * 1. Reclaims expired worker leases (respecting max_attempts and DLQ limits).
+ * 2. Dispatches pending transactional outbox records.
+ * 3. Re-enqueues stranded Queued/Retrying deployments that lost in-memory queue state.
+ */
+export async function recoverSelfHostedDeploymentState(
+  env: WorkerEnv,
+  options?: { batchLimit?: number; maxBatches?: number }
+): Promise<SelfHostedRecoverySummary> {
+  const batchLimit = Math.max(1, Math.min(100, options?.batchLimit ?? 50));
+  const maxBatches = Math.max(1, Math.min(20, options?.maxBatches ?? 10));
+
+  const summary: SelfHostedRecoverySummary = {
+    expiredLeasesChecked: 0,
+    expiredLeasesRequeued: 0,
+    expiredLeasesDeadLettered: 0,
+    outboxProcessed: 0,
+    outboxDispatched: 0,
+    outboxFailed: 0,
+    strandedRequeued: 0,
+  };
+
+  // Snapshot Queued/Retrying deployments that have no lease and no pending outbox entry
+  // BEFORE Steps 1 & 2 run so newly-requeued leases and newly-dispatched outbox rows are not double-dispatched.
+  const stranded = await env.DB.prepare(
+    `SELECT d.id, d.organization_id, d.attempt_count, d.max_attempts, d.next_retry_at
+     FROM deployments d
+     WHERE d.status IN ('Queued', 'Retrying')
+       AND d.lease_owner IS NULL
+       AND d.attempt_count < d.max_attempts
+       AND NOT EXISTS (
+         SELECT 1 FROM deployment_outbox o
+         WHERE o.deployment_id = d.id AND o.status = 'pending'
+       )
+     ORDER BY d.created_at ASC
+     LIMIT ?`
+  )
+    .bind(batchLimit)
+    .all<{
+      id: string;
+      organization_id: string;
+      attempt_count: number;
+      max_attempts: number;
+      next_retry_at: string | null;
+    }>();
+
+  for (let i = 0; i < maxBatches; i++) {
+    const leaseRes = await recoverExpiredDeploymentLeases(env, { limit: batchLimit });
+    summary.expiredLeasesChecked += leaseRes.checked;
+    summary.expiredLeasesRequeued += leaseRes.requeued;
+    summary.expiredLeasesDeadLettered += leaseRes.deadLettered;
+    if (leaseRes.checked < batchLimit) break;
+  }
+
+  for (let i = 0; i < maxBatches; i++) {
+    const outboxRes = await recoverPendingDeploymentOutbox(env, { limit: batchLimit });
+    summary.outboxProcessed += outboxRes.processed;
+    summary.outboxDispatched += outboxRes.dispatched;
+    summary.outboxFailed += outboxRes.failed;
+    if (outboxRes.processed < batchLimit || (outboxRes.dispatched === 0 && outboxRes.failed === 0)) break;
+  }
+
+  const nowMs = Date.now();
+  for (const row of stranded.results) {
+    const retryMs = row.next_retry_at ? new Date(row.next_retry_at).getTime() : 0;
+    const delaySeconds = Number.isFinite(retryMs) && retryMs > nowMs ? Math.ceil((retryMs - nowMs) / 1000) : 0;
+    await dispatchDeploymentJob(
+      env,
+      {
+        type: 'deploy_worker',
+        deploymentId: row.id,
+        organizationId: row.organization_id,
+        attempt: Math.max(1, row.attempt_count + 1),
+      },
+      delaySeconds > 0 ? delaySeconds : undefined
+    ).catch(() => undefined);
+    summary.strandedRequeued += 1;
+  }
+
+  return summary;
 }
 
 /**

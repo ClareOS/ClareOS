@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -545,5 +546,37 @@ describe('P0/P1 Production Safety Remediations', () => {
     expect(leakedScan.status).toBe('failed');
     expect(leakedScan.historyComplete).toBe(true);
     expect(leakedScan.confirmedCredentials.some((f) => f.path === 'config with spaces.ts')).toBe(true);
+  });
+
+  it('reconciles known pre-P0.1 0034 migration checksum in LocalD1Database without data loss while still rejecting arbitrary drift', () => {
+    const db = new LocalD1Database(':memory:');
+    cleanups.push(() => db.raw.close());
+
+    const migrationsDir = path.resolve(process.cwd(), 'migrations');
+    db.applyMigrations(migrationsDir);
+
+    // Simulate an existing self-hosted DB created with the pre-P0.1 0034 checksum
+    db.raw
+      .prepare(`UPDATE _wm_migrations SET checksum = ? WHERE name = ?`)
+      .run(
+        '715a50bb4ac98db6e432857dc9c0fa0466351b84cdf007ee680e9e3ce2bc870e',
+        '0034_phaseD_catalog_template_promotion.sql'
+      );
+
+    expect(() => db.applyMigrations(migrationsDir)).not.toThrow();
+
+    const expectedSha = createHash('sha256')
+      .update(fs.readFileSync(path.join(migrationsDir, '0034_phaseD_catalog_template_promotion.sql'), 'utf8'))
+      .digest('hex');
+    const updatedRow = db.raw
+      .prepare(`SELECT checksum FROM _wm_migrations WHERE name = ?`)
+      .get('0034_phaseD_catalog_template_promotion.sql') as { checksum: string };
+    expect(updatedRow.checksum).toBe(expectedSha);
+
+    // Any arbitrary/tampered checksum still fails closed
+    db.raw
+      .prepare(`UPDATE _wm_migrations SET checksum = ? WHERE name = ?`)
+      .run('deadbeef'.repeat(8), '0034_phaseD_catalog_template_promotion.sql');
+    expect(() => db.applyMigrations(migrationsDir)).toThrow(/Migration checksum drift detected/);
   });
 });

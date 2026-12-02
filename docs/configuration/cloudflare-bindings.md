@@ -10,9 +10,9 @@ ClareOS runs identically against Cloudflare Workers bindings (`wrangler.toml`) i
 | --- | --- | --- | --- | --- |
 | `DB` | `[[d1_databases]]` | `LocalD1Database` (`.data/worker-manager.db`) | **Yes** | Primary relational database for all orgs, users, encrypted credentials, projects, deployments, proxy mappings, and audit logs |
 | `SOURCE_BUCKET` | `[[r2_buckets]]` | `LocalR2Bucket` (`.data/r2/`) | **Yes** | Stores Worker source files, immutable project revisions, and snapshots |
-| `APP_KV` | `[[kv_namespaces]]` | `LocalKVNamespace` (in-memory) | **Yes** | Stores temporary OAuth PKCE/state tokens, multi-org selection challenges, proxy cache, and KV rate-limit fallback |
+| `APP_KV` | `[[kv_namespaces]]` | `LocalKVNamespace` (`.data/local-kv.db`) | **Yes** | Stores temporary OAuth PKCE/state tokens, MFA setup tokens, multi-org selection challenges, proxy cache, and KV rate-limit fallback |
 | `ASSETS` | `[assets]` | Vite middleware / `./dist` static | **Yes** (Worker SPA) | Serves SPA assets (`not_found_handling = "single-page-application"`, `run_worker_first = ["/api/*", "/_proxy-gateway/*"]`) |
-| `DEPLOY_QUEUE` | `[[queues.producers]]` & `consumers` | `LocalQueue` (in-memory) | **Optional** (Paid plan) | Queues bulk deployment jobs; omitted by default in `wrangler.toml` so Workers Free plans fall back cleanly to `ctx.waitUntil` |
+| `DEPLOY_QUEUE` | `[[queues.producers]]` & `consumers` | `LocalQueue` (`.data/local-queue.db`) | **Optional** (Paid plan) | Queues bulk deployment jobs; omitted by default in `wrangler.toml` so Workers Free plans fall back cleanly to `ctx.waitUntil` |
 
 ### Enabling Optional `DEPLOY_QUEUE` (Workers Paid Plan)
 Uncomment lines 27–36 in `wrangler.toml` (`clareos-deploy-queue`, `max_batch_size = 5`, `max_batch_timeout = 5`, `max_retries = 3`, `dead_letter_queue = "clareos-deploy-dlq"`) and create the queues in Cloudflare before deploying.

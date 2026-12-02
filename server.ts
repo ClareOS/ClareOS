@@ -13,8 +13,10 @@ import {
 import { LocalQueue } from './src/runtime/queue-local';
 import { LocalR2Bucket } from './src/runtime/r2-local';
 import { createWorkerApp, handleQueueBatch, handleScheduledSync } from './src/worker/index';
+import { redactSecrets } from './src/worker/crypto';
 import { logWorkerEvent } from './src/worker/logger';
 import { ensureAutoEncryptionKey } from './src/worker/security';
+import { recoverSelfHostedDeploymentState } from './src/worker/services/deployment-engine';
 import {
   applySecurityHeadersToExpress,
   generateCspNonce,
@@ -38,8 +40,12 @@ async function bootstrap() {
   db.applyMigrations(path.resolve(process.cwd(), 'migrations'));
 
   const bucket = new LocalR2Bucket(path.join(dataDir, 'r2'));
-  const kv = new LocalKVNamespace();
-  const queue = new LocalQueue();
+  const kv = new LocalKVNamespace(path.join(dataDir, 'local-kv.db'));
+  const queue = new LocalQueue({
+    dbPath: path.join(dataDir, 'local-queue.db'),
+    maxDeliveryAttempts: Number(process.env.DEPLOY_MAX_RETRIES || '3') || 3,
+    reclaimOrphanedLocks: true,
+  });
 
   const env: WorkerEnv = {
     DB: db,
@@ -128,6 +134,20 @@ async function bootstrap() {
       env
     );
   });
+
+  try {
+    await queue.recoverPersistedJobs();
+    await recoverSelfHostedDeploymentState(env);
+  } catch (err) {
+    logWorkerEvent(
+      {
+        level: 'warn',
+        event: 'server.startup_recovery.warning',
+        error: redactSecrets(err instanceof Error ? err.message : String(err)),
+      },
+      env
+    );
+  }
 
   const workerApp = createWorkerApp();
   const expressApp = express();
@@ -335,15 +355,31 @@ async function bootstrap() {
   }, 15 * 60 * 1000);
   syncTimer.unref?.();
 
+  let shutdownStarted = false;
   const shutdown = () => {
+    if (shutdownStarted) return;
+    shutdownStarted = true;
     clearInterval(syncTimer);
-    queue.shutdown();
-    Promise.resolve(viteServer ? viteServer.close() : undefined)
+    const closeServer = new Promise<void>((resolve) => {
+      httpServer.close(() => resolve());
+      httpServer.closeIdleConnections?.();
+    });
+    Promise.allSettled([
+      closeServer,
+      queue.shutdown({ drainTimeoutMs: 3000 }),
+      viteServer ? Promise.resolve(viteServer.close()) : Promise.resolve(),
+    ])
+      .then(() => kv.close())
       .catch(() => undefined)
       .finally(() => {
-        httpServer.close(() => process.exit(0));
-        setTimeout(() => process.exit(0), 1500).unref();
+        try {
+          db.raw.close();
+        } catch {
+          // ignore
+        }
+        process.exit(0);
       });
+    setTimeout(() => process.exit(0), 4500).unref();
   };
 
   process.on('SIGTERM', shutdown);

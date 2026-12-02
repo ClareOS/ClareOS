@@ -176,6 +176,18 @@ export class LocalD1Database implements D1DatabaseLike {
 
       if (existing && (existing.status ?? 'applied') === 'applied') {
         if (existing.checksum && existing.checksum !== checksum) {
+          // Allow seamless in-place upgrade from the pre-P0.1 0034 migration checksum
+          // to the FK-safe snapshot/restore 0034 checksum (identical resulting schema).
+          const isSuperseded0034Upgrade =
+            file === '0034_phaseD_catalog_template_promotion.sql' &&
+            existing.checksum === '715a50bb4ac98db6e432857dc9c0fa0466351b84cdf007ee680e9e3ce2bc870e' &&
+            checksum === 'e95542d7cc3d7b0c409d5dfe593ba8867018da01efc473dd0334d317d90cec34';
+          if (isSuperseded0034Upgrade) {
+            this.raw
+              .prepare(`UPDATE _wm_migrations SET checksum = ? WHERE name = ?`)
+              .run(checksum, file);
+            continue;
+          }
           throw new Error(`Migration checksum drift detected for "${file}"`);
         }
         continue;
