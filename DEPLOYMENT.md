@@ -32,6 +32,12 @@ npm run deploy:check
 npm run deploy
 ```
 
+### Deployment concurrency and lock recovery
+
+The deployment controller acquires an exclusive local lock before making Cloudflare API calls. It prevents overlapping deployments launched from the same working directory on the same host, and it verifies lock ownership before release. This local lock does **not** coordinate separate CI runners or different machines; configure GitHub Actions concurrency or an equivalent shared deployment gate if multiple runners can deploy the same environment.
+
+If a process is forcibly terminated, the lock may remain. Do not delete it merely because it is old. First confirm that no deployment process is active, inspect the PID and creation time in the lock file under the operating system temporary directory, and then remove only that confirmed stale lock. Corrupt locks intentionally fail closed and require operator inspection.
+
 ### 2. Deploy via Cloudflare Dashboard Button
 
 Fork this repository and point the **Deploy to Cloudflare** button at your own Git repository URL:
