@@ -97,7 +97,7 @@ jobs:
         uses: github/codeql-action/analyze@v4
         with:
           category: '/language:javascript-typescript'
-          output: ../results
+          output: results
           upload: never
 
       - name: Verify SARIF output & check Code Scanning availability
@@ -107,7 +107,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork }}
         run: |
-          SARIF_FILE="$(find ../results -maxdepth 2 -name '*.sarif' -type f | head -n 1)"
+          SARIF_FILE="$(find results -maxdepth 2 -name '*.sarif' -type f | head -n 1)"
           if [ -z "$SARIF_FILE" ] || [ ! -s "$SARIF_FILE" ]; then
             echo "CodeQL completed without generating a valid SARIF file." >&2
             exit 1
@@ -149,7 +149,7 @@ jobs:
         if: steps.codeql_analyze.outcome == 'success' && steps.codeql_sarif_check.outputs.upload_enabled == 'true'
         uses: github/codeql-action/upload-sarif@v4
         with:
-          sarif_file: ../results
+          sarif_file: results
           category: '/language:javascript-typescript'
 
       - name: Archive CodeQL SARIF report
@@ -157,7 +157,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: codeql-sarif-javascript-typescript
-          path: ../results/*.sarif
+          path: results/*.sarif
           if-no-files-found: error
           retention-days: 14
 
@@ -186,3 +186,4 @@ jobs:
           file: cobertura-coverage.xml
           language: TypeScript
           label: code-coverage-agent
+        continue-on-error: true
