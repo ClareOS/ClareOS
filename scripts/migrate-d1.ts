@@ -29,6 +29,17 @@ export function inspectMigrationSqlSafety(filename: string, sql: string): string
   const dropTableMatches = Array.from(stripped.matchAll(/\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([`"\w]+)/gi));
   for (const match of dropTableMatches) {
     const tableName = match[1].replace(/[`"]/g, '');
+    const isEphemeralStagingTable = /^_mig\d{4}_[a-z0-9_]+$/i.test(tableName);
+    if (isEphemeralStagingTable) {
+      const escapedName = tableName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const createdInSameFileRe = new RegExp(
+        `CREATE\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?["\`]?${escapedName}["\`]?\\b`,
+        'i'
+      );
+      if (createdInSameFileRe.test(stripped)) {
+        continue;
+      }
+    }
     const rebuildRe = new RegExp(
       `CREATE\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?["\`]?${tableName}_new["\`]?[\\s\\S]*` +
         `INSERT\\s+(?:OR\\s+IGNORE\\s+)?INTO\\s+["\`]?${tableName}_new["\`]?[\\s\\S]*` +

@@ -10,7 +10,7 @@ Cloudflare Application Worker (Hono + Zod)
   ├── D1 Database (Relational state, encrypted credentials, jobs, audit logs)
   ├── R2 Bucket (Module source files & immutable revision snapshots)
   ├── KV Namespace (Rate limiting & ephemeral notices)
-  ├── Cloudflare Queues (DEPLOY_QUEUE + worker-deploy-dlq)
+  ├── Cloudflare Queues (DEPLOY_QUEUE + clareos-deploy-dlq)
   └── Cron Triggers (*/15 * * * * scheduled account sync)
         │
         ▼ Independent REST calls (Bearer API Token / OAuth Token)
@@ -34,7 +34,7 @@ Cloudflare Application Worker (Hono + Zod)
 ## Local Runtime Adapters (`src/runtime/` & `server.ts`)
 
 For local development and self-hosted Node execution (Node 22+), `server.ts` bridges Express + Vite middleware directly to the Hono `createWorkerApp()` using:
-- `LocalD1Database` (`node:sqlite`) executing `migrations/0001_initial.sql`
+- `LocalD1Database` (`node:sqlite`) executing `migrations/` (`0001_initial.sql` through `0037_phaseE_integrity_closeout.sql`)
 - `LocalR2Bucket` (filesystem-backed with `path.resolve` confinement)
 - `LocalKVNamespace` (TTL-aware store)
 - `LocalQueue` (async queue consumer with retry timers and DLQ tracking)

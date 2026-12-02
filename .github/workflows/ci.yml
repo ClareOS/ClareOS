@@ -105,23 +105,37 @@ jobs:
             echo "CodeQL completed without generating a valid SARIF file." >&2
             exit 1
           fi
-          node -e "JSON.parse(require('fs').readFileSync(process.argv[1], 'utf8'));" "$SARIF_FILE"
+          node -e "const s = JSON.parse(require('fs').readFileSync(process.argv[1], 'utf8')); if (!Array.isArray(s.runs) || s.runs.length === 0) { console.error('SARIF file contains no analysis runs.'); process.exit(1); }" "$SARIF_FILE"
           if [ "$IS_FORK_PR" = "true" ]; then
             echo "Fork pull request detected; running CodeQL in analysis-only mode (SARIF verified, upload skipped)."
             echo "upload_enabled=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          HTTP_CODE="$(curl -sS -o /dev/null -w '%{http_code}' \
+          RESPONSE_FILE="$(mktemp)"
+          trap 'rm -f "$RESPONSE_FILE"' EXIT
+          HTTP_CODE="$(curl -sS -o "$RESPONSE_FILE" -w '%{http_code}' \
             -H "Authorization: Bearer ${GH_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/${{ github.repository }}/code-scanning/default-setup" || true)"
+            "https://api.github.com/repos/${{ github.repository }}/code-scanning/default-setup" || echo "000")"
           if [ "$HTTP_CODE" = "200" ]; then
-            echo "Code Scanning is enabled; SARIF will be uploaded."
-            echo "upload_enabled=true" >> "$GITHUB_OUTPUT"
-          else
+            SETUP_STATE="$(node -e "const fs = require('fs'); const data = JSON.parse(fs.readFileSync(process.argv[1], 'utf8')); process.stdout.write(String(data.state || ''));" "$RESPONSE_FILE" 2>/dev/null || echo "")"
+            if [ "$SETUP_STATE" = "configured" ]; then
+              echo "CodeQL Default Setup is active (state=configured); skipping SARIF upload to avoid conflict with Default Setup."
+              echo "upload_enabled=false" >> "$GITHUB_OUTPUT"
+            elif [ "$SETUP_STATE" = "not-configured" ]; then
+              echo "Code Scanning is enabled with Advanced Setup (default-setup state=not-configured); SARIF will be uploaded."
+              echo "upload_enabled=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "Unexpected response from /code-scanning/default-setup (HTTP 200, state='${SETUP_STATE}')." >&2
+              exit 1
+            fi
+          elif [ "$HTTP_CODE" = "403" ] || [ "$HTTP_CODE" = "404" ]; then
             echo "Code Scanning / GitHub Advanced Security unavailable (HTTP ${HTTP_CODE}); running CodeQL in analysis-only mode."
             echo "upload_enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Failed to inspect Code Scanning configuration (HTTP ${HTTP_CODE})." >&2
+            exit 1
           fi
 
       - name: Upload CodeQL SARIF (when Code Scanning is enabled)

@@ -170,11 +170,16 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
     expect(resolved.config.databaseId).toBe('11111111-2222-4333-8444-555555555555');
     expect(resolved.config.kvNamespaceId).toBe('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
 
-    // Also resolves Wrangler's default `<workerName>-app-kv` naming if used for staging/preview
-    expect(getKvTitleCandidates(baseCfg)).toEqual(['clareos-app-kv']);
+    // Also resolves legacy `<workerName>-APP_KV` and Wrangler default naming cleanly per environment
+    expect(getKvTitleCandidates(baseCfg)).toEqual(['clareos-app-kv', 'clareos-APP_KV']);
     expect(
       getKvTitleCandidates({ ...baseCfg, env: 'staging', workerName: 'clareos-staging' })
-    ).toEqual(['clareos-app-kv-staging', 'clareos-staging-app-kv']);
+    ).toEqual([
+      'clareos-app-kv-staging',
+      'clareos-APP_KV-staging',
+      'clareos-staging-app-kv',
+      'clareos-staging-APP_KV',
+    ]);
 
     const missingBoth = resolveMissingResourceIdsFromRemote({
       config: baseCfg,

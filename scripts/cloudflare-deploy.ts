@@ -59,6 +59,11 @@ export interface CloudflareKvRecord {
   title: string;
 }
 
+export interface CloudflareR2Record {
+  name: string;
+  creation_date?: string;
+}
+
 export interface RemoteResourceValidationInput {
   config: WranglerEnvironmentConfig;
   expectedAccountId?: string;
@@ -66,6 +71,9 @@ export interface RemoteResourceValidationInput {
   d1Databases: CloudflareD1Record[];
   kvNamespaces: CloudflareKvRecord[];
   kvTitle?: string;
+  r2CapabilityEnabled?: boolean;
+  r2Buckets?: CloudflareR2Record[];
+  r2Error?: string;
   secretNames?: string[];
 }
 
@@ -189,11 +197,111 @@ export function validateEnvironmentIsolation(configs: {
   return { valid: errors.length === 0, errors };
 }
 
+export function isR2NotEnabledError(output?: string): boolean {
+  if (!output) return false;
+  return /enable r2|r2.*not enabled|10042|r2 subscription|activate r2/i.test(output);
+}
+
+export function parseWranglerR2BucketListOutput(output: string): CloudflareR2Record[] {
+  const trimmed = output.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Array<{ name?: string; creation_date?: string }>;
+      if (Array.isArray(parsed)) {
+        return parsed
+          .filter((b): b is { name: string; creation_date?: string } => Boolean(b?.name))
+          .map((b) => ({ name: b.name, creation_date: b.creation_date }));
+      }
+    } catch {
+      // Fall back to plain-text Wrangler output parsing
+    }
+  }
+  const buckets: CloudflareR2Record[] = [];
+  let current: CloudflareR2Record | null = null;
+  for (const rawLine of trimmed.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const nameMatch = line.match(/^name:\s*(.+)$/i);
+    if (nameMatch) {
+      if (current) buckets.push(current);
+      current = { name: nameMatch[1].trim() };
+      continue;
+    }
+    const dateMatch = line.match(/^creation_date:\s*(.+)$/i);
+    if (dateMatch && current) {
+      current.creation_date = dateMatch[1].trim();
+    }
+  }
+  if (current) buckets.push(current);
+  return buckets;
+}
+
+export function getKvTitleCandidates(
+  config: WranglerEnvironmentConfig,
+  explicitKvTitle?: string
+): string[] {
+  const candidates: string[] = [];
+  const addCandidate = (value?: string | null) => {
+    if (value && !candidates.includes(value)) {
+      candidates.push(value);
+    }
+  };
+  addCandidate(explicitKvTitle);
+  if (config.env === 'production') {
+    addCandidate('clareos-app-kv');
+    addCandidate('clareos-APP_KV');
+    if (config.workerName) {
+      addCandidate(`${config.workerName}-app-kv`);
+      addCandidate(`${config.workerName}-APP_KV`);
+    }
+  } else {
+    addCandidate(`clareos-app-kv-${config.env}`);
+    addCandidate(`clareos-APP_KV-${config.env}`);
+    if (config.workerName) {
+      addCandidate(`${config.workerName}-app-kv`);
+      addCandidate(`${config.workerName}-APP_KV`);
+    }
+  }
+  return candidates;
+}
+
+export function findMatchingKvNamespaces(
+  kvNamespaces: CloudflareKvRecord[],
+  candidates: string[]
+): CloudflareKvRecord[] {
+  const normalizedCandidates = new Set(candidates.map((c) => c.toLowerCase()));
+  const matched: CloudflareKvRecord[] = [];
+  const seenIds = new Set<string>();
+  for (const ns of kvNamespaces) {
+    if (!ns.title) continue;
+    if (normalizedCandidates.has(ns.title.toLowerCase())) {
+      const normalizedId = ns.id.toLowerCase();
+      if (!seenIds.has(normalizedId)) {
+        seenIds.add(normalizedId);
+        matched.push(ns);
+      }
+    }
+  }
+  return matched;
+}
+
 export function validateRemoteResourcesAndSecrets(
   input: RemoteResourceValidationInput
 ): { valid: boolean; errors: string[] } {
   const errors: string[] = [];
-  const { config, expectedAccountId, whoAmIAccountIds, d1Databases, kvNamespaces, kvTitle, secretNames } = input;
+  const {
+    config,
+    expectedAccountId,
+    whoAmIAccountIds,
+    d1Databases,
+    kvNamespaces,
+    kvTitle,
+    r2CapabilityEnabled,
+    r2Buckets,
+    r2Error,
+    secretNames,
+  } = input;
 
   if (expectedAccountId && !ACCOUNT_ID_REGEX.test(expectedAccountId)) {
     errors.push(`CLOUDFLARE_ACCOUNT_ID "${expectedAccountId}" is invalid (expected 32-char hex ID).`);
@@ -241,11 +349,11 @@ export function validateRemoteResourcesAndSecrets(
     }
   }
 
-  const targetKvTitle = kvTitle || (config.env === 'production' ? 'clareos-app-kv' : `clareos-app-kv-${config.env}`);
-  const matchingTitleKvs = kvNamespaces.filter((ns) => ns.title === targetKvTitle);
+  const kvCandidates = getKvTitleCandidates(config, kvTitle);
+  const matchingTitleKvs = findMatchingKvNamespaces(kvNamespaces, kvCandidates);
   if (matchingTitleKvs.length > 1) {
     errors.push(
-      `Duplicate KV namespaces titled "${targetKvTitle}" detected (${matchingTitleKvs.map((ns) => ns.id).join(', ')}). Clean up ambiguity before deploying.`
+      `Duplicate KV namespaces matching [${kvCandidates.join(', ')}] detected (${matchingTitleKvs.map((ns) => `${ns.title}:${ns.id}`).join(', ')}). Clean up ambiguity before deploying.`
     );
   }
   if (config.kvNamespaceId && !isPlaceholderValue(config.kvNamespaceId)) {
@@ -256,11 +364,47 @@ export function validateRemoteResourcesAndSecrets(
       errors.push(
         `Configured KV namespace id "${config.kvNamespaceId}" for APP_KV (${config.env}) does not exist on the target Cloudflare account.`
       );
+    } else if (matchedKv.title) {
+      const reservedForOtherEnv = (['production', 'staging', 'preview'] as DeployEnvironment[])
+        .filter((otherEnv) => otherEnv !== config.env)
+        .some((otherEnv) =>
+          getKvTitleCandidates({
+            ...config,
+            env: otherEnv,
+            workerName: otherEnv === 'production' ? 'clareos' : `clareos-${otherEnv}`,
+          }).some((c) => c.toLowerCase() === matchedKv.title.toLowerCase())
+        );
+      if (reservedForOtherEnv) {
+        errors.push(
+          `KV environment isolation violation: [${config.env}] APP_KV id "${config.kvNamespaceId}" belongs to "${matchedKv.title}", which is reserved for another environment.`
+        );
+      }
     }
-  } else if (matchingTitleKvs.length > 0) {
+  } else if (matchingTitleKvs.length === 1) {
     errors.push(
-      `KV namespace "${targetKvTitle}" already exists on Cloudflare (id: ${matchingTitleKvs[0].id}), but wrangler.toml omits \`id\`. Set \`id = "${matchingTitleKvs[0].id}"\` in wrangler.toml to prevent Wrangler error [code: 10014].`
+      `KV namespace "${matchingTitleKvs[0].title}" already exists on Cloudflare (id: ${matchingTitleKvs[0].id}), but wrangler.toml omits \`id\`. Set \`id = "${matchingTitleKvs[0].id}"\` in wrangler.toml to prevent Wrangler error [code: 10014].`
     );
+  }
+
+  if (config.r2Enabled && config.bucketNames.length > 0) {
+    if (r2CapabilityEnabled === false) {
+      errors.push(
+        `[${config.env}] Cloudflare R2 is not enabled on the target account (${r2Error || 'enable R2 in the Cloudflare Dashboard or remove [[r2_buckets]] from wrangler.toml to use D1 source fallback'}).`
+      );
+    } else if (r2Buckets !== undefined) {
+      for (const bucketName of config.bucketNames) {
+        const matches = r2Buckets.filter((b) => b.name === bucketName);
+        if (matches.length === 0) {
+          errors.push(
+            `[${config.env}] Configured R2 bucket "${bucketName}" does not exist on the target Cloudflare account.`
+          );
+        } else if (matches.length > 1) {
+          errors.push(
+            `[${config.env}] Duplicate R2 buckets named "${bucketName}" detected. Refusing ambiguous deployment.`
+          );
+        }
+      }
+    }
   }
 
   if (secretNames) {
@@ -275,27 +419,6 @@ export function validateRemoteResourcesAndSecrets(
   }
 
   return { valid: errors.length === 0, errors };
-}
-
-export function getKvTitleCandidates(
-  config: WranglerEnvironmentConfig,
-  explicitKvTitle?: string
-): string[] {
-  const candidates: string[] = [];
-  if (explicitKvTitle) {
-    candidates.push(explicitKvTitle);
-  }
-  const defaultTitle = config.env === 'production' ? 'clareos-app-kv' : `clareos-app-kv-${config.env}`;
-  if (!candidates.includes(defaultTitle)) {
-    candidates.push(defaultTitle);
-  }
-  if (config.workerName) {
-    const wranglerDefault = `${config.workerName}-app-kv`;
-    if (!candidates.includes(wranglerDefault)) {
-      candidates.push(wranglerDefault);
-    }
-  }
-  return candidates;
 }
 
 export function resolveMissingResourceIdsFromRemote(input: {
@@ -337,27 +460,16 @@ export function resolveMissingResourceIdsFromRemote(input: {
   if (!next.kvNamespaceId || isPlaceholderValue(next.kvNamespaceId)) {
     const candidates = getKvTitleCandidates(next, input.kvTitle);
     const primaryKvTitle = candidates[0];
-    let matchedId: string | null = null;
+    const matches = findMatchingKvNamespaces(input.kvNamespaces, candidates);
 
-    for (const candidateTitle of candidates) {
-      const matches = input.kvNamespaces.filter((ns) => ns.title === candidateTitle);
-      if (matches.length === 1) {
-        matchedId = matches[0].id;
-        break;
-      }
-      if (matches.length > 1) {
-        errors.push(
-          `[${next.env}] Ambiguous KV namespaces titled "${candidateTitle}" (${matches.map((ns) => ns.id).join(', ')}). Clean up duplicates before deploying.`
-        );
-        matchedId = '__AMBIGUOUS__';
-        break;
-      }
-    }
-
-    if (matchedId && matchedId !== '__AMBIGUOUS__') {
-      next.kvNamespaceId = matchedId;
+    if (matches.length === 1) {
+      next.kvNamespaceId = matches[0].id;
       resolvedFromRemote = true;
-    } else if (!matchedId) {
+    } else if (matches.length > 1) {
+      errors.push(
+        `[${next.env}] Ambiguous KV namespaces matching [${candidates.join(', ')}] (${matches.map((ns) => `${ns.title}:${ns.id}`).join(', ')}). Clean up duplicates before deploying.`
+      );
+    } else {
       missingKvTitle = primaryKvTitle;
       errors.push(
         `[${next.env}] No existing KV namespace titled "${primaryKvTitle}" found on Cloudflare account, and id is unset in wrangler.toml.`
@@ -922,6 +1034,52 @@ function fetchRemoteCloudflareInventory(): {
   };
 }
 
+function fetchRemoteR2Inventory(bucketNames: string[]): {
+  capabilityEnabled: boolean;
+  buckets: CloudflareR2Record[];
+  error?: string;
+} {
+  const resolved = resolveCliInvocation('bunx', ['--no-install', 'wrangler', 'r2', 'bucket', 'list']);
+  const res = spawnSync(resolved.cmd, resolved.args, {
+    encoding: 'utf8',
+    shell: false,
+  });
+  const combined = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
+  if (res.status !== 0) {
+    if (isR2NotEnabledError(combined)) {
+      return { capabilityEnabled: false, buckets: [], error: combined };
+    }
+    throw new Error(
+      `Failed to query Cloudflare R2 buckets via Wrangler (${combined || 'authentication or R2 permission required'}).`
+    );
+  }
+
+  const buckets = parseWranglerR2BucketListOutput(res.stdout || '');
+  const seen = new Set(buckets.map((b) => b.name));
+
+  // Verify any configured bucket absent from list text via structured `r2 bucket info <name> --json`
+  for (const name of bucketNames) {
+    if (seen.has(name)) continue;
+    const infoRes = runJsonCommand<{ name?: string; creation_date?: string }>('bunx', [
+      '--no-install',
+      'wrangler',
+      'r2',
+      'bucket',
+      'info',
+      name,
+      '--json',
+    ]);
+    if (infoRes.ok && infoRes.data?.name) {
+      buckets.push({ name: infoRes.data.name, creation_date: infoRes.data.creation_date });
+      seen.add(infoRes.data.name);
+    } else if (isR2NotEnabledError(infoRes.stderr)) {
+      return { capabilityEnabled: false, buckets, error: infoRes.stderr };
+    }
+  }
+
+  return { capabilityEnabled: true, buckets };
+}
+
 function runProvisionCommand(command: string, args: string[]): { ok: boolean; output: string } {
   const resolved = resolveCliInvocation(command, args);
   const res = spawnSync(resolved.cmd, resolved.args, {
@@ -935,6 +1093,7 @@ function runProvisionCommand(command: string, args: string[]): { ok: boolean; ou
 function autoCreateMissingCloudflareResources(params: {
   missingD1Name: string | null;
   missingKvTitle: string | null;
+  missingR2Buckets?: string[];
 }): void {
   if (params.missingD1Name) {
     console.log(`[auto-provision] Creating missing D1 database "${params.missingD1Name}"...`);
@@ -967,6 +1126,24 @@ function autoCreateMissingCloudflareResources(params: {
       );
     }
     console.log(`[auto-provision] Provisioned KV namespace "${params.missingKvTitle}".`);
+  }
+
+  for (const bucketName of params.missingR2Buckets ?? []) {
+    console.log(`[auto-provision] Creating missing R2 bucket "${bucketName}"...`);
+    const created = runProvisionCommand('bunx', [
+      '--no-install',
+      'wrangler',
+      'r2',
+      'bucket',
+      'create',
+      bucketName,
+    ]);
+    if (!created.ok && !/10004|already exists/i.test(created.output)) {
+      throw new Error(
+        `Failed to auto-create R2 bucket "${bucketName}": ${created.output || 'unknown error'}`
+      );
+    }
+    console.log(`[auto-provision] Provisioned R2 bucket "${bucketName}".`);
   }
 }
 
@@ -1288,10 +1465,24 @@ function resolveAndVerifyLiveEnvironment(
   resolvedConfig: WranglerEnvironmentConfig;
   d1Databases: CloudflareD1Record[];
   kvNamespaces: CloudflareKvRecord[];
+  r2CapabilityEnabled?: boolean;
+  r2Buckets?: CloudflareR2Record[];
   workerExistedBefore: boolean;
 } {
   let { d1Databases, kvNamespaces } = fetchRemoteCloudflareInventory();
   const baseEnvConfig = allEnvs[opts.env];
+
+  let r2Inventory:
+    | { capabilityEnabled: boolean; buckets: CloudflareR2Record[]; error?: string }
+    | undefined;
+  if (baseEnvConfig.r2Enabled && baseEnvConfig.bucketNames.length > 0) {
+    r2Inventory = fetchRemoteR2Inventory(baseEnvConfig.bucketNames);
+    if (!r2Inventory.capabilityEnabled) {
+      throw new Error(
+        `[${opts.env}] Cloudflare R2 is not enabled on the target account (${r2Inventory.error || 'enable R2 in the Cloudflare Dashboard or remove [[r2_buckets]] from wrangler.toml'}).`
+      );
+    }
+  }
 
   let resolved = resolveMissingResourceIdsFromRemote({
     config: baseEnvConfig,
@@ -1300,7 +1491,11 @@ function resolveAndVerifyLiveEnvironment(
     kvTitle: opts.kvTitle,
   });
 
-  if (opts.autoCreate && (resolved.missingD1Name || resolved.missingKvTitle)) {
+  let missingR2Buckets = r2Inventory
+    ? baseEnvConfig.bucketNames.filter((name) => !r2Inventory!.buckets.some((b) => b.name === name))
+    : [];
+
+  if (opts.autoCreate && (resolved.missingD1Name || resolved.missingKvTitle || missingR2Buckets.length > 0)) {
     const blockingErrors = resolved.errors.filter(
       (msg) => !msg.startsWith(`[${opts.env}] No existing D1 database`) && !msg.startsWith(`[${opts.env}] No existing KV namespace`)
     );
@@ -1311,6 +1506,7 @@ function resolveAndVerifyLiveEnvironment(
     autoCreateMissingCloudflareResources({
       missingD1Name: resolved.missingD1Name,
       missingKvTitle: resolved.missingKvTitle,
+      missingR2Buckets,
     });
 
     ({ d1Databases, kvNamespaces } = fetchRemoteCloudflareInventory());
@@ -1320,6 +1516,12 @@ function resolveAndVerifyLiveEnvironment(
       kvNamespaces,
       kvTitle: opts.kvTitle,
     });
+    if (missingR2Buckets.length > 0 && baseEnvConfig.r2Enabled && baseEnvConfig.bucketNames.length > 0) {
+      r2Inventory = fetchRemoteR2Inventory(baseEnvConfig.bucketNames);
+      missingR2Buckets = baseEnvConfig.bucketNames.filter(
+        (name) => !r2Inventory!.buckets.some((b) => b.name === name)
+      );
+    }
   }
 
   if (resolved.errors.length > 0) {
@@ -1385,6 +1587,9 @@ function resolveAndVerifyLiveEnvironment(
     d1Databases,
     kvNamespaces,
     kvTitle: opts.kvTitle,
+    r2CapabilityEnabled: r2Inventory?.capabilityEnabled,
+    r2Buckets: r2Inventory?.buckets,
+    r2Error: r2Inventory?.error,
     secretNames,
   });
 
@@ -1393,14 +1598,20 @@ function resolveAndVerifyLiveEnvironment(
     throw new Error(validation.errors.join('\n'));
   }
 
+  const r2Summary =
+    resolved.config.r2Enabled && resolved.config.bucketNames.length > 0
+      ? `, R2 (${resolved.config.bucketNames.join(', ')})`
+      : '';
   console.log(
-    `[resource-check] Verified D1 (${resolved.config.databaseName} -> ${resolved.config.databaseId}), KV (APP_KV -> ${resolved.config.kvNamespaceId})${secretNames ? `, and required secret names` : ''} for "${opts.env}".`
+    `[resource-check] Verified D1 (${resolved.config.databaseName} -> ${resolved.config.databaseId}), KV (APP_KV -> ${resolved.config.kvNamespaceId})${r2Summary}${secretNames ? `, and required secret names` : ''} for "${opts.env}".`
   );
   return {
     resolvedConfigPath,
     resolvedConfig: resolved.config,
     d1Databases,
     kvNamespaces,
+    r2CapabilityEnabled: r2Inventory?.capabilityEnabled,
+    r2Buckets: r2Inventory?.buckets,
     workerExistedBefore,
   };
 }

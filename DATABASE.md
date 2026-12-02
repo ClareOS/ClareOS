@@ -1,6 +1,6 @@
 # Database Schema (Cloudflare D1)
 
-Migrations are located in `migrations/` (`0001_initial.sql`, `0002_worker_proxy.sql`). All tables enforce UUID primary keys, foreign key constraints (`ON DELETE CASCADE` where appropriate), timestamps, indexes, and strict `organization_id` tenant isolation.
+Migrations are located in `migrations/` (`0001_initial.sql` through `0037_phaseE_integrity_closeout.sql`). All tables enforce UUID primary keys, foreign key constraints (`ON DELETE CASCADE` where appropriate), timestamps, indexes, and strict `organization_id` tenant isolation.
 
 ## Tables
 
@@ -31,8 +31,8 @@ Migrations are located in `migrations/` (`0001_initial.sql`, `0002_worker_proxy.
 
 ```bash
 # Local D1 via pinned Wrangler
-bunx --no-install wrangler d1 migrations apply worker-manager-db --local
+bunx --no-install wrangler d1 migrations apply clareos-db --local
 
 # Remote Production D1 (or `bun run deploy:migrate`)
-bunx --no-install wrangler d1 migrations apply worker-manager-db --remote
+bunx --no-install wrangler d1 migrations apply clareos-db --remote
 ```

@@ -216,18 +216,24 @@ export function scanGitRepository(rootDir: string, options?: { runGitleaks?: boo
 
   const commitsRaw = runGit(['rev-list', '--all'], rootDir).trim();
   const commits = commitsRaw ? commitsRaw.split(/\r?\n/).filter(Boolean) : [];
+  if (commits.length === 0) {
+    historyComplete = false;
+  }
   const seenObjectIds = new Set<string>();
   const historyForbiddenKeys = new Set<string>();
 
   for (const commit of commits) {
-    const treeOut = runGit(['ls-tree', '-r', commit], rootDir);
-    for (const line of treeOut.split(/\r?\n/)) {
-      if (!line) continue;
-      const tabIdx = line.indexOf('\t');
+    const treeOut = runGit(['-c', 'core.quotePath=false', 'ls-tree', '-r', '-l', '-z', commit], rootDir);
+    for (const record of treeOut.split('\0')) {
+      if (!record) continue;
+      const tabIdx = record.indexOf('\t');
       if (tabIdx === -1) continue;
-      const metaParts = line.slice(0, tabIdx).split(/\s+/);
+      const metaParts = record.slice(0, tabIdx).trim().split(/\s+/);
+      const objType = metaParts[1];
       const blobSha = metaParts[2];
-      const filePath = line.slice(tabIdx + 1);
+      const sizeRaw = metaParts[3];
+      const blobSize = sizeRaw && sizeRaw !== '-' ? Number(sizeRaw) : 0;
+      const filePath = record.slice(tabIdx + 1);
 
       for (const fp of FORBIDDEN_PATH_PATTERNS) {
         if (fp.regex.test(filePath)) {
@@ -244,10 +250,13 @@ export function scanGitRepository(rootDir: string, options?: { runGitleaks?: boo
         }
       }
 
-      if (!blobSha || seenObjectIds.has(blobSha)) continue;
+      if (objType !== 'blob' || !blobSha || seenObjectIds.has(blobSha)) continue;
       seenObjectIds.add(blobSha);
 
       if (IGNORED_TEST_PATHS.some((re) => re.test(filePath))) {
+        continue;
+      }
+      if (Number.isFinite(blobSize) && blobSize > 4 * 1024 * 1024) {
         continue;
       }
 

@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { generateUuid, redactSecrets } from './crypto';
-import { REQUIRED_MIGRATIONS } from './d1-bootstrap';
+import { getSchemaMigrationStatus, REQUIRED_MIGRATIONS } from './d1-bootstrap';
 import { logWorkerEvent, toSafePublicError } from './logger';
 import { isEmailDeliveryConfigured } from './services/email';
 import { isBrokerIntegrationEnabled } from './services/broker-installation';
@@ -184,20 +184,16 @@ export function createWorkerApp() {
     const requestId = c.get('requestId');
     let dbOk = false;
     let appliedCount = 0;
-    const requiredCount = REQUIRED_MIGRATIONS.length;
+    let requiredCount: number = REQUIRED_MIGRATIONS.length;
+    let missingCount: number = requiredCount;
+    let migrationsReady = false;
     try {
       await c.env.DB.prepare('SELECT 1 AS ok').first();
-      const wmMig = await c.env.DB.prepare(`SELECT COUNT(*) AS cnt FROM _wm_migrations`)
-        .first<{ cnt: number }>()
-        .catch(() => null);
-      if (wmMig && typeof wmMig.cnt === 'number' && wmMig.cnt > 0) {
-        appliedCount = Number(wmMig.cnt);
-      } else {
-        const d1Mig = await c.env.DB.prepare(`SELECT COUNT(*) AS cnt FROM d1_migrations`)
-          .first<{ cnt: number }>()
-          .catch(() => null);
-        appliedCount = Number(d1Mig?.cnt ?? 0);
-      }
+      const migrationStatus = await getSchemaMigrationStatus(c.env.DB);
+      requiredCount = migrationStatus.required.length;
+      appliedCount = migrationStatus.applied.length;
+      missingCount = migrationStatus.missing.length;
+      migrationsReady = missingCount === 0;
       dbOk = true;
     } catch (err) {
       logWorkerEvent(
@@ -225,7 +221,6 @@ export function createWorkerApp() {
       );
     }
 
-    const migrationsReady = appliedCount >= requiredCount;
     const procEnv = typeof process !== 'undefined' ? process.env : undefined;
     const aiConfigured = Boolean(c.env.GEMINI_API_KEY?.trim() || procEnv?.GEMINI_API_KEY?.trim());
     const oauthConfigured = Boolean(
@@ -245,7 +240,7 @@ export function createWorkerApp() {
           service: 'clareos',
           status: 'degraded',
           database: 'migrations_pending',
-          migrations: { required: requiredCount, applied: appliedCount },
+          migrations: { required: requiredCount, applied: appliedCount, missingCount },
           requestId,
           timestamp: new Date().toISOString(),
         },

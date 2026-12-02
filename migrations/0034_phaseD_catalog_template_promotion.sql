@@ -3,6 +3,28 @@
 -- and adds auditable promotion candidate workflow + DB integrity triggers.
 
 -- 1. Rebuild application_templates to support 'platform_catalog' source_type and catalog provenance
+-- Preserve dependent rows and FK links in application_template_versions, application_template_update_proposals,
+-- and worker_projects even when SQLite/D1 executes this migration inside a transaction with PRAGMA foreign_keys = ON
+-- (where PRAGMA foreign_keys = OFF is a no-op and ON DELETE CASCADE / ON DELETE SET NULL fire on DROP TABLE).
+CREATE TABLE IF NOT EXISTS _mig0034_template_versions_backup AS
+  SELECT
+    id, template_id, organization_id, version_number, changelog,
+    compatibility_requirements_json, blueprint_json, validation_json,
+    checksum_sha256, is_published, published_by, published_at, created_at
+  FROM application_template_versions;
+
+CREATE TABLE IF NOT EXISTS _mig0034_template_proposals_backup AS
+  SELECT
+    id, organization_id, project_id, template_id, from_version_id, to_version_id,
+    status, diff_json, conflicts_json, resolution_choices_json,
+    confirmation_digest, applied_by, applied_at, created_by, created_at, updated_at
+  FROM application_template_update_proposals;
+
+CREATE TABLE IF NOT EXISTS _mig0034_project_template_refs_backup AS
+  SELECT id AS project_id, template_id, template_version_id
+  FROM worker_projects
+  WHERE template_id IS NOT NULL OR template_version_id IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS application_templates_new (
   id TEXT PRIMARY KEY,
   organization_id TEXT REFERENCES organizations(id) ON DELETE CASCADE,
@@ -51,6 +73,46 @@ FROM application_templates;
 
 DROP TABLE application_templates;
 ALTER TABLE application_templates_new RENAME TO application_templates;
+
+INSERT OR IGNORE INTO application_template_versions (
+  id, template_id, organization_id, version_number, changelog,
+  compatibility_requirements_json, blueprint_json, validation_json,
+  checksum_sha256, is_published, published_by, published_at, created_at
+)
+SELECT
+  id, template_id, organization_id, version_number, changelog,
+  compatibility_requirements_json, blueprint_json, validation_json,
+  checksum_sha256, is_published, published_by, published_at, created_at
+FROM _mig0034_template_versions_backup;
+
+INSERT OR IGNORE INTO application_template_update_proposals (
+  id, organization_id, project_id, template_id, from_version_id, to_version_id,
+  status, diff_json, conflicts_json, resolution_choices_json,
+  confirmation_digest, applied_by, applied_at, created_by, created_at, updated_at
+)
+SELECT
+  id, organization_id, project_id, template_id, from_version_id, to_version_id,
+  status, diff_json, conflicts_json, resolution_choices_json,
+  confirmation_digest, applied_by, applied_at, created_by, created_at, updated_at
+FROM _mig0034_template_proposals_backup;
+
+UPDATE worker_projects
+SET
+  template_id = COALESCE(
+    worker_projects.template_id,
+    (SELECT b.template_id FROM _mig0034_project_template_refs_backup b WHERE b.project_id = worker_projects.id)
+  ),
+  template_version_id = COALESCE(
+    worker_projects.template_version_id,
+    (SELECT b.template_version_id FROM _mig0034_project_template_refs_backup b WHERE b.project_id = worker_projects.id)
+  )
+WHERE EXISTS (
+  SELECT 1 FROM _mig0034_project_template_refs_backup b WHERE b.project_id = worker_projects.id
+);
+
+DROP TABLE IF EXISTS _mig0034_project_template_refs_backup;
+DROP TABLE IF EXISTS _mig0034_template_proposals_backup;
+DROP TABLE IF EXISTS _mig0034_template_versions_backup;
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_app_templates_builtin_slug
   ON application_templates(slug)
