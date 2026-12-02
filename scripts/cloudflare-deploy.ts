@@ -1528,7 +1528,7 @@ function resolveAndVerifyLiveEnvironment(
   let r2Inventory:
     | { capabilityEnabled: boolean; buckets: CloudflareR2Record[]; error?: string }
     | undefined;
-  if (baseEnvConfig.r2Enabled && baseEnvConfig.bucketNames.length > 0) {
+  if (opts.mode !== 'migrate' && baseEnvConfig.r2Enabled && baseEnvConfig.bucketNames.length > 0) {
     r2Inventory = fetchRemoteR2Inventory(baseEnvConfig.bucketNames);
     if (!r2Inventory.capabilityEnabled) {
       throw new Error(
