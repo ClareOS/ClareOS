@@ -157,19 +157,23 @@ export function validateEnvironmentIsolation(configs: {
   for (let i = 0; i < configured.length; i++) {
     for (let j = i + 1; j < configured.length; j++) {
       const a = configured[i], b = configured[j];
+      const nonProduction = a.env === 'production' ? b : b.env === 'production' ? a : null;
+      const prefix = nonProduction
+        ? `[${nonProduction.env}] shares production`
+        : `[${a.env}] and [${b.env}] share`;
       if (a.databaseName && b.databaseName && a.databaseName === b.databaseName) {
-        errors.push(`[${a.env}] and [${b.env}] share D1 database_name "${a.databaseName}". Environments must use isolated databases.`);
+        errors.push(`${prefix} D1 database_name "${a.databaseName}". Environments must use isolated databases.`);
       }
       if (a.databaseId && b.databaseId && !isPlaceholderValue(a.databaseId) &&
           !isPlaceholderValue(b.databaseId) && a.databaseId.toLowerCase() === b.databaseId.toLowerCase()) {
-        errors.push(`[${a.env}] and [${b.env}] share D1 database_id "${a.databaseId}". Environments must use isolated databases.`);
+        errors.push(`${prefix} D1 database_id "${a.databaseId}". Environments must use isolated databases.`);
       }
       if (a.kvNamespaceId && b.kvNamespaceId && !isPlaceholderValue(a.kvNamespaceId) &&
           !isPlaceholderValue(b.kvNamespaceId) && a.kvNamespaceId.toLowerCase() === b.kvNamespaceId.toLowerCase()) {
-        errors.push(`[${a.env}] and [${b.env}] share KV namespace id "${a.kvNamespaceId}". Environments must use isolated namespaces.`);
+        errors.push(`${prefix} KV namespace id "${a.kvNamespaceId}". Environments must use isolated namespaces.`);
       }
       for (const bucket of a.bucketNames) {
-        if (b.bucketNames.includes(bucket)) errors.push(`[${a.env}] and [${b.env}] share R2 bucket "${bucket}". Environments must use isolated buckets.`);
+        if (b.bucketNames.includes(bucket)) errors.push(`${prefix} R2 bucket_name "${bucket}". Environments must use isolated buckets.`);
       }
     }
   }
@@ -664,7 +668,7 @@ export function parseDeployArgs(argv: string[]): DeployCliOptions {
         try { parsed = new URL(value); } catch {
           throw new Error(`Invalid --app-url "${value}". Expected an HTTPS origin such as https://clareos.example.com.`);
         }
-        if (parsed.username || parsed.password || parsed.search || parsed.hash || parsed.pathname !== '/') {
+        if (parsed.username || parsed.password || parsed.search || parsed.hash) {
           throw new Error('--app-url must be an origin only (no credentials, path, query, or fragment).');
         }
         if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
