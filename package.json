@@ -17,7 +17,7 @@
     "curators:manage": "tsx scripts/manage-curators.ts",
     "deploy": "tsx scripts/one-click-deploy.ts",
     "deploy:check": "tsx scripts/one-click-deploy.ts --check",
-    "deploy:migrate": "wrangler d1 migrations apply DB --remote",
+    "deploy:migrate": "tsx scripts/one-click-deploy.ts --mode=migrate --no-auto-create --no-auto-secrets",
     "deploy:one-click": "tsx scripts/cloudflare-deploy.ts --mode=install --auto-secrets",
     "security:scan-history": "tsx scripts/scan-git-history.ts"
   },

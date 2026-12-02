@@ -12,7 +12,7 @@
 - **KV Namespace** (`APP_KV`) — automatically provisioned and bound for temporary OAuth/proxy state caching and rate limiting.
 - **SPA + API Routing** — `[assets]` serves the React dashboard with `run_worker_first = ["/api/*", "/_proxy-gateway/*", "/.well-known/*"]` so API routes, proxy health checks, and domain verification endpoints always execute in the Worker before SPA fallback, and `src/worker/cloudflare-entry.ts` enforces nonce-based CSP/HSTS/clickjacking headers across static and API responses.
 - **Workers Free & Paid Compatible** — `[[queues]]` are disabled by default in `wrangler.toml`; when `DEPLOY_QUEUE` is unbound, ClareOS executes deployments cleanly via `ctx.waitUntil` / inline tasks.
-- **Environment Isolation** — deploy independently to production (`npm run deploy`), staging (`npx tsx scripts/one-click-deploy.ts --env staging`), or preview (`npx tsx scripts/one-click-deploy.ts --env preview`).
+- **Environment Isolation** — deploy independently to production (`npm run deploy`), staging (`npm run deploy -- --env=staging`), or preview (`npm run deploy -- --env=preview`).
 
 ### 1. One-Click CLI Deploy (Checks & Provisions All Requirements)
 
@@ -32,6 +32,12 @@ npm run deploy:check
 npm run deploy
 ```
 
+### Deployment concurrency and lock recovery
+
+The deployment controller acquires an exclusive local lock before making Cloudflare API calls. It prevents overlapping deployments launched from the same working directory on the same host, and it verifies lock ownership before release. This local lock does **not** coordinate separate CI runners or different machines; configure GitHub Actions concurrency or an equivalent shared deployment gate if multiple runners can deploy the same environment.
+
+If a process is forcibly terminated, the lock may remain. Do not delete it merely because it is old. First confirm that no deployment process is active, inspect the PID and creation time in the lock file under the operating system temporary directory, and then remove only that confirmed stale lock. Corrupt locks intentionally fail closed and require operator inspection.
+
 ### 2. Deploy via Cloudflare Dashboard Button
 
 Fork this repository and point the **Deploy to Cloudflare** button at your own Git repository URL:
@@ -40,7 +46,7 @@ Fork this repository and point the **Deploy to Cloudflare** button at your own G
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/<your-org>/<your-fork>)
 ```
 
-Because `wrangler.toml` sets `DISABLE_RUNTIME_MIGRATIONS = "true"`, after a fresh Cloudflare Dashboard template deploy you should either run `npm run deploy:migrate` once against your new D1 database or set `DISABLE_RUNTIME_MIGRATIONS = "false"` temporarily for automatic first-request bootstrap, then configure `ENCRYPTION_KEY`, `SESSION_SECRET`, and `APP_URL` (auto-detected on `*.workers.dev`, required as a Worker Secret for custom domains).
+Because `wrangler.toml` sets `DISABLE_RUNTIME_MIGRATIONS = "true"`, keep runtime migrations disabled in every production environment. After a Dashboard template deployment, run the guarded migration-only workflow (`npm run deploy:migrate`) against the intended D1 database, then complete the canonical deployment verification. Do not temporarily enable first-request runtime DDL on a live Worker. Configure `ENCRYPTION_KEY`, `SESSION_SECRET`, and `APP_URL` before accepting production traffic.
 
 ---
 
@@ -135,11 +141,13 @@ For strict production rollouts where schema changes are managed in CI/CD (or alo
 ```bash
 # Apply SQL migrations (0001_initial.sql through 0037_phaseE_integrity_closeout.sql)
 npm run deploy:migrate
+# This invokes the guarded deployment controller in migration-only mode;
+# it validates the selected environment and D1 target and does not deploy the Worker.
 # Verify local migration manifest & SQL safety:
 npm run migrations:check
 ```
 
-When `DISABLE_RUNTIME_MIGRATIONS="true"` is configured in `[vars]`, `ensureD1SchemaBootstrapped()` skips runtime DDL mutations and `cloudflare-entry.ts` / `GET /api/health` fail closed with HTTP `503` (`D1_MIGRATIONS_PENDING`) until pending migrations from `migrations/` have been applied.
+When `DISABLE_RUNTIME_MIGRATIONS="true"` is configured in `[vars]`, `ensureD1SchemaBootstrapped()` skips runtime DDL mutations and `cloudflare-entry.ts` / `GET /api/health` fail closed with HTTP `503` (`D1_MIGRATIONS_PENDING`) until pending migrations from `migrations/` have been applied. Keep this setting enabled in production; never use runtime bootstrap as a production recovery shortcut.
 
 ### 4a. AI Quotas & Operational Retention Variables
 

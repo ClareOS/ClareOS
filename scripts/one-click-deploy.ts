@@ -334,11 +334,11 @@ async function main() {
   // resolution, remote D1 migrations, non-overwriting secret provisioning, APP_URL auto-detection,
   // and post-deploy /api/health checks always run in safe order.
   if (!checkOnly && !preflightOnly && !postDeployOnly) {
-    const hasExplicitMode = rawArgs.some((a) => a.startsWith('--mode='));
+    const hasExplicitMode = rawArgs.some((a) => a === '--mode' || a.startsWith('--mode='));
     const hasExplicitSecretsFlag = rawArgs.includes('--auto-secrets') || rawArgs.includes('--no-auto-secrets');
     const forwarded = [...rawArgs];
     if (!hasExplicitMode) forwarded.push('--mode=install');
-    if (!hasExplicitSecretsFlag && !forwarded.some((a) => a.startsWith('--mode=') && a !== '--mode=install')) {
+    if (!hasExplicitSecretsFlag && opts.mode === 'install') {
       forwarded.push('--auto-secrets');
     }
     const origArgv = process.argv;
