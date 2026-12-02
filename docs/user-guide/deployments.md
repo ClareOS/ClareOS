@@ -68,6 +68,44 @@ From **Sites & Apps** → **Preview Environments** (`PreviewEnvironmentsTab.tsx`
 
 ---
 
+## 4. Cloudflare Deployment CLI Safety
+
+The repository deployment CLI (`scripts/cloudflare-deploy.ts`) uses explicit safety controls for resource creation and remote D1 migrations.
+
+### Resource Provisioning
+
+- Automatic Cloudflare resource creation is **disabled by default**.
+- Use `--auto-create` only when the deployment is explicitly intended to create missing resources.
+- `--no-auto-create` explicitly keeps automatic resource creation disabled.
+- Existing resources are not a reason to enable provisioning automatically.
+
+### Remote D1 Migration Approval
+
+- Live remote D1 migrations require the explicit `--approve-migrations` flag.
+- Without approval, a live migration run is rejected before Cloudflare inspection.
+- Use `--skip-migrate` when the deployment must not run remote migrations.
+- The migration execution step also enforces the approval requirement independently.
+- Dry runs do not perform remote migration-history inspection or apply migrations.
+
+### Migration-History Preflight
+
+Before applying remote migrations, the deployment plan checks the selected D1 database:
+
+1. It inspects the database's table list using the selected environment and database configuration.
+2. A genuinely fresh database, with no application tables and no migration-history table, is accepted.
+3. If application tables exist but `d1_migrations` is missing, deployment stops. The CLI will not guess the database's migration state or apply migrations without verified history.
+4. If `d1_migrations` exists, the CLI reads its applied migration names and validates them against the repository's required migration manifest.
+5. Unknown, duplicate, or out-of-order migration entries cause the preflight to fail.
+6. Pending repository migrations may remain unapplied; the preflight verifies recorded history rather than requiring every migration to have already run.
+
+### Environment Isolation and Operational Safety
+
+- Migration-history inspection uses the database name and environment arguments resolved for the selected deployment.
+- Production, staging, and preview environments must retain their own database/resource configuration. Do not substitute a production database when operating on staging or preview.
+- A failed or unverifiable migration-history check blocks the migration step.
+- Review the generated deployment plan and target environment before authorizing a live migration.
+- These guardrails do not independently authorize resource provisioning or remote migrations. Worker deployment remains a separate deployment-plan action.
+
 ## Related Documentation
 
 - [Tutorial: Deploy a Worker](../tutorials/deploy-worker.md)
