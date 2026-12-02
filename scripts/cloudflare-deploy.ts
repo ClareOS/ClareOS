@@ -17,6 +17,7 @@ export interface DeployCliOptions {
   dryRun: boolean;
   skipBuild: boolean;
   skipMigrate: boolean;
+  approveMigrations: boolean;
   confirmReset: boolean;
   syncWrangler: boolean;
   autoCreate: boolean;
@@ -622,9 +623,10 @@ export function parseDeployArgs(argv: string[]): DeployCliOptions {
   let dryRun = false;
   let skipBuild = false;
   let skipMigrate = false;
+  let approveMigrations = false;
   let confirmReset = false;
   let syncWrangler = false;
-  let autoCreate = true;
+  let autoCreate = false;
   let autoSecretsExplicit: boolean | null = null;
   let appUrl: string | null = null;
   let help = false;
@@ -644,8 +646,10 @@ export function parseDeployArgs(argv: string[]): DeployCliOptions {
     if (token === '--dry-run') { dryRun = true; continue; }
     if (token === '--skip-build') { skipBuild = true; continue; }
     if (token === '--skip-migrate') { skipMigrate = true; continue; }
+    if (token === '--approve-migrations') { approveMigrations = true; continue; }
     if (token === '--confirm-reset') { confirmReset = true; continue; }
     if (token === '--sync-wrangler') { syncWrangler = true; continue; }
+    if (token === '--auto-create') { autoCreate = true; continue; }
     if (token === '--no-auto-create') { autoCreate = false; continue; }
     if (token === '--auto-secrets') { autoSecretsExplicit = true; continue; }
     if (token === '--no-auto-secrets') { autoSecretsExplicit = false; continue; }
@@ -703,7 +707,7 @@ export function parseDeployArgs(argv: string[]): DeployCliOptions {
   }
 
   return {
-    mode, profile, env, dryRun, skipBuild, skipMigrate, confirmReset, syncWrangler,
+    mode, profile, env, dryRun, skipBuild, skipMigrate, approveMigrations, confirmReset, syncWrangler,
     autoCreate, autoSecrets: autoSecretsExplicit ?? mode === 'install', appUrl, help, databaseName, kvTitle,
   };
 }
@@ -930,6 +934,24 @@ export function buildDeployPlan(opts: DeployCliOptions): DeployPlanStep[] {
 
   if (!opts.skipMigrate) {
     steps.push({
+      id: 'verify-d1-migration-history',
+      label: `Verify remote D1 migration history for ${opts.databaseName} (${opts.env})`,
+      command: [
+        'bunx',
+        '--no-install',
+        'wrangler',
+        'd1',
+        'execute',
+        opts.databaseName,
+        '--remote',
+        '--json',
+        '--command',
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name;",
+        ...envArgs,
+      ],
+      requiredInModes: ['install', 'upgrade', 'repair', 'migrate'],
+    });
+    steps.push({
       id: 'apply-d1-migrations',
       label: `Apply controlled remote D1 migrations to ${opts.databaseName} (${opts.env})`,
       command: ['bunx', '--no-install', 'wrangler', 'd1', 'migrations', 'apply', opts.databaseName, '--remote', ...envArgs],
@@ -1050,6 +1072,94 @@ function runJsonCommand<T>(
       stderr: 'Wrangler returned malformed JSON; refusing to continue with unverified Cloudflare resource or secret state.',
     };
   }
+}
+
+export function validateWranglerD1MigrationHistory(output: string): string[] {
+  let response: unknown;
+
+  try {
+    response = JSON.parse(output);
+  } catch {
+    throw new Error('Wrangler returned malformed JSON for D1 migration history.');
+  }
+
+  if (!Array.isArray(response) || response.length === 0) {
+    throw new Error('Wrangler returned an invalid or empty D1 migration-history response.');
+  }
+
+  const rows: unknown[] = [];
+
+  for (const result of response) {
+    if (
+      typeof result !== 'object' ||
+      result === null ||
+      !('success' in result) ||
+      result.success !== true ||
+      !('results' in result) ||
+      !Array.isArray(result.results)
+    ) {
+      throw new Error('Wrangler returned an unsuccessful or invalid D1 migration-history result.');
+    }
+
+    rows.push(...result.results);
+  }
+
+  if (rows.length === 0) {
+    throw new Error('D1 migration history is empty despite the presence of d1_migrations.');
+  }
+
+  const appliedNames: string[] = [];
+  const seen = new Set<string>();
+  const migrationIndexes = new Map<string, number>(
+    REQUIRED_MIGRATIONS.map((name, index) => [name, index])
+  );
+
+  for (const row of rows) {
+    if (
+      typeof row !== 'object' ||
+      row === null ||
+      !('name' in row) ||
+      typeof row.name !== 'string' ||
+      row.name.length === 0
+    ) {
+      throw new Error('D1 migration history contains a row without a valid migration name.');
+    }
+
+    const name = row.name;
+
+    if (!migrationIndexes.has(name)) {
+      throw new Error(`D1 migration history contains an unknown migration: ${name}`);
+    }
+
+    if (seen.has(name)) {
+      throw new Error(`D1 migration history contains a duplicate migration: ${name}`);
+    }
+
+    seen.add(name);
+    appliedNames.push(name);
+  }
+
+  let previousIndex = -1;
+
+  for (const name of appliedNames) {
+    const index = migrationIndexes.get(name)!;
+
+    if (index <= previousIndex) {
+      throw new Error(`D1 migration history is out of order at migration: ${name}`);
+    }
+
+    previousIndex = index;
+  }
+
+  for (let index = 0; index < appliedNames.length; index += 1) {
+    if (migrationIndexes.get(appliedNames[index]) !== index) {
+      throw new Error(
+        `D1 migration history is missing a required migration before: ${appliedNames[index]}`
+      );
+    }
+  }
+
+  return appliedNames;
 }
 
 export function parseWranglerWhoAmIAccountIds(output: string): string[] {
@@ -1755,9 +1865,11 @@ Options:
   --auto-secrets        Auto-generate/configure missing ENCRYPTION_KEY, SESSION_SECRET & APP_URL after deploy
   --no-auto-secrets     Fail instead of auto-provisioning missing Worker secrets
   --skip-build          Skip running vite build before deploying (when already built in prior step)
-  --skip-migrate        Skip remote \`wrangler d1 migrations apply\` step (not recommended with DISABLE_RUNTIME_MIGRATIONS=true)
+  --skip-migrate        Skip remote D1 migrations
+  --approve-migrations  Explicitly authorize the planned remote D1 migration step
   --dry-run             Run local gates + Wrangler dry-run without remote mutations
-  --no-auto-create      Fail instead of auto-creating missing D1 databases or KV namespaces
+  --auto-create         Allow automatic creation of missing D1 databases, KV namespaces, and R2 buckets
+  --no-auto-create      Explicitly disable automatic Cloudflare resource creation (default)
   --sync-wrangler       Query existing Cloudflare D1/KV resources and write their IDs into wrangler.toml
   --confirm-reset       Required confirmation flag when running --mode=reset
   --help, -h            Show this help message
@@ -1777,11 +1889,82 @@ function withResolvedConfigArgs(command: string[], resolvedConfigPath: string | 
   return command;
 }
 
+export function parseWranglerD1TableNames(output: string): string[] {
+  let response: unknown;
+
+  try {
+    response = JSON.parse(output);
+  } catch {
+    throw new Error('Wrangler returned malformed JSON for D1 table inspection.');
+  }
+
+  if (!Array.isArray(response) || response.length === 0) {
+    throw new Error('Wrangler returned an invalid D1 table-inspection response.');
+  }
+
+  const names: string[] = [];
+  const seen = new Set<string>();
+
+  for (const result of response) {
+    if (
+      typeof result !== 'object' ||
+      result === null ||
+      !('success' in result) ||
+      result.success !== true ||
+      !('results' in result) ||
+      !Array.isArray(result.results)
+    ) {
+      throw new Error('Wrangler returned an unsuccessful or invalid D1 table-inspection result.');
+    }
+
+    for (const row of result.results) {
+      if (
+        typeof row !== 'object' ||
+        row === null ||
+        !('name' in row) ||
+        typeof row.name !== 'string' ||
+        row.name.length === 0
+      ) {
+        throw new Error('D1 table inspection contains a row without a valid table name.');
+      }
+
+      if (seen.has(row.name)) {
+        throw new Error(`D1 table inspection contains a duplicate table: ${row.name}`);
+      }
+
+      seen.add(row.name);
+      names.push(row.name);
+    }
+  }
+
+  return names;
+}
+
+export function validateD1MigrationTableState(
+  tables: readonly string[]
+): { fresh: boolean } {
+  const hasMigrationTable = tables.includes('d1_migrations');
+  const applicationTables = tables.filter((name) => name !== 'd1_migrations');
+
+  if (!hasMigrationTable && applicationTables.length > 0) {
+    throw new Error(
+      `Remote D1 database contains application tables but has no d1_migrations history table (${applicationTables.join(', ')}). Refusing to apply migrations without verified history.`
+    );
+  }
+
+  return { fresh: !hasMigrationTable };
+}
+
 function runStep(
   step: DeployPlanStep,
   dryRun: boolean,
-  resolvedConfigPath: string | null
+  resolvedConfigPath: string | null,
+  approveMigrations: boolean
 ): { output: string } {
+  if (step.id === 'apply-d1-migrations' && !dryRun && !approveMigrations) {
+    throw new Error('Blocked remote D1 migration: explicit --approve-migrations approval is required.');
+  }
+
   const effectiveCommand = withResolvedConfigArgs(step.command, resolvedConfigPath);
   const resolved = resolveCliInvocation(effectiveCommand[0], effectiveCommand.slice(1));
   const cmdStr = [resolved.cmd, ...resolved.args].join(' ');
@@ -1792,7 +1975,13 @@ function runStep(
     console.log('    (skipped remote secret list in --dry-run)');
     return { output: '' };
   }
-  if (dryRun && (step.id === 'wrangler-whoami' || step.id === 'apply-d1-migrations')) {
+
+  if (
+    dryRun &&
+    (step.id === 'wrangler-whoami' ||
+      step.id === 'apply-d1-migrations' ||
+      step.id === 'verify-d1-migration-history')
+  ) {
     console.log('    (skipped remote call in --dry-run)');
     return { output: '' };
   }
@@ -1801,7 +1990,9 @@ function runStep(
     return { output: '' };
   }
 
-  const captureOutput = step.id === 'deploy-worker' && !dryRun;
+  const captureOutput =
+    (step.id === 'deploy-worker' || step.id === 'verify-d1-migration-history') && !dryRun;
+
   const result = spawnSync(resolved.cmd, resolved.args, {
     stdio: captureOutput ? ['inherit', 'pipe', 'pipe'] : 'inherit',
     encoding: captureOutput ? 'utf8' : undefined,
@@ -1812,9 +2003,15 @@ function runStep(
   if (captureOutput) {
     const out = typeof result.stdout === 'string' ? result.stdout : '';
     const err = typeof result.stderr === 'string' ? result.stderr : '';
-    if (out) process.stdout.write(out);
-    if (err) process.stderr.write(err);
-    captured = `${out}\n${err}`.trim();
+
+    if (step.id === 'deploy-worker') {
+      if (out) process.stdout.write(out);
+      if (err) process.stderr.write(err);
+      captured = `${out}\n${err}`.trim();
+    } else {
+      captured = out.trim();
+      if (err) process.stderr.write(err);
+    }
   }
 
   if (step.id === 'wrangler-dry-run' || (dryRun && step.id === 'deploy-worker')) {
@@ -1825,9 +2022,60 @@ function runStep(
     throw new Error(`Step "${step.id}" failed with exit code ${result.status ?? 'unknown'}`);
   }
 
+  if (step.id === 'verify-d1-migration-history') {
+    const tables = parseWranglerD1TableNames(captured);
+    const migrationTableState = validateD1MigrationTableState(tables);
+
+    if (migrationTableState.fresh) {
+      console.log('    [migration-history] Fresh database: no application tables or migration history found.');
+      return { output: captured };
+    }
+
+    const historyCommand = [...effectiveCommand];
+    const commandIndex = historyCommand.indexOf('--command');
+
+    if (commandIndex < 0 || !historyCommand[commandIndex + 1]) {
+      throw new Error('Cannot safely construct the read-only D1 migration-history query.');
+    }
+
+    historyCommand[commandIndex + 1] = 'SELECT name FROM d1_migrations ORDER BY id;';
+
+    const historyResolved = resolveCliInvocation(
+      historyCommand[0],
+      historyCommand.slice(1)
+    );
+
+    console.log(
+      `    $ ${[historyResolved.cmd, ...historyResolved.args].join(' ')}`
+    );
+
+    const historyResult = spawnSync(historyResolved.cmd, historyResolved.args, {
+      stdio: ['inherit', 'pipe', 'pipe'],
+      encoding: 'utf8',
+      shell: false,
+    });
+
+    const historyOutput =
+      typeof historyResult.stdout === 'string' ? historyResult.stdout : '';
+    const historyError =
+      typeof historyResult.stderr === 'string' ? historyResult.stderr : '';
+
+    if (historyError) process.stderr.write(historyError);
+
+    if (historyResult.status !== 0) {
+      throw new Error(
+        `Remote D1 migration-history query failed with exit code ${historyResult.status ?? 'unknown'}.`
+      );
+    }
+
+    const appliedMigrations = validateWranglerD1MigrationHistory(historyOutput);
+    console.log(
+      `    [migration-history] Verified ${appliedMigrations.length} applied migration(s) in canonical order.`
+    );
+  }
+
   return { output: captured };
 }
-
 
 interface DeployLockHandle { path: string; token: string; }
 function acquireDeployLock(): DeployLockHandle {
@@ -1871,6 +2119,9 @@ async function main(): Promise<void> {
   if (opts.help) {
     printHelp();
     return;
+  }
+  if (!opts.dryRun && !opts.skipMigrate && !opts.approveMigrations) {
+    throw new Error('Remote D1 migrations require explicit --approve-migrations approval, or use --skip-migrate.');
   }
 
   const wranglerTomlPath = path.resolve(process.cwd(), 'wrangler.toml');
@@ -1935,7 +2186,7 @@ async function main(): Promise<void> {
         liveContext = resolveAndVerifyLiveEnvironment(opts, wranglerTomlPath, wranglerCheck.environments);
         continue;
       }
-      const stepRes = runStep(step, opts.dryRun, liveContext?.resolvedConfigPath ?? null);
+      const stepRes = runStep(step, opts.dryRun, liveContext?.resolvedConfigPath ?? null, opts.approveMigrations);
       if (step.id === 'deploy-worker' && !opts.dryRun) {
         deployedWorkerUrl = extractDeployedWorkerUrl(
           stepRes.output,

@@ -11,12 +11,15 @@ import {
   isWorkerScriptNotFoundError,
   parseDeployArgs,
   parseWranglerWhoAmIAccountIds,
+  parseWranglerD1TableNames,
   parseWranglerEnvironments,
   planOneClickSecrets,
   resolveMissingResourceIdsFromRemote,
   validateEnvironmentIsolation,
   validateExplicitResourceIds,
   validateRemoteResourcesAndSecrets,
+  validateWranglerD1MigrationHistory,
+  validateD1MigrationTableState,
   type WranglerEnvironmentConfig,
 } from '../scripts/cloudflare-deploy';
 import { inspectMigrationSqlSafety } from '../scripts/migrate-d1';
@@ -39,6 +42,125 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
     while (cleanups.length > 0) {
       cleanups.pop()?.();
     }
+  });
+
+  it('validates Wrangler D1 migration history and permits pending migrations', () => {
+    const output = JSON.stringify([
+      {
+        success: true,
+        results: [
+          { name: REQUIRED_MIGRATIONS[0] },
+          { name: REQUIRED_MIGRATIONS[1] },
+          { name: REQUIRED_MIGRATIONS[2] },
+        ],
+      },
+    ]);
+
+    expect(validateWranglerD1MigrationHistory(output)).toEqual(
+      REQUIRED_MIGRATIONS.slice(0, 3)
+    );
+  });
+
+  it('rejects an empty history when the migration table already exists', () => {
+    const output = JSON.stringify([{ success: true, results: [] }]);
+
+    expect(() => validateWranglerD1MigrationHistory(output)).toThrow(/history is empty/);
+  });
+
+  it('rejects unknown, duplicate, and out-of-order migration history entries', () => {
+    const makeOutput = (names: string[]) =>
+      JSON.stringify([{ success: true, results: names.map((name) => ({ name })) }]);
+
+    expect(() =>
+      validateWranglerD1MigrationHistory(makeOutput(['9999_unknown.sql']))
+    ).toThrow(/unknown migration/);
+
+    expect(() =>
+      validateWranglerD1MigrationHistory(
+        makeOutput([REQUIRED_MIGRATIONS[0], REQUIRED_MIGRATIONS[0]])
+      )
+    ).toThrow(/duplicate migration/);
+
+    expect(() =>
+      validateWranglerD1MigrationHistory(
+        makeOutput([REQUIRED_MIGRATIONS[2], REQUIRED_MIGRATIONS[1]])
+      )
+    ).toThrow(/out of order/);
+
+    expect(() =>
+      validateWranglerD1MigrationHistory(
+        makeOutput([REQUIRED_MIGRATIONS[0], REQUIRED_MIGRATIONS[2]])
+      )
+    ).toThrow(/missing a required migration/);
+  });
+
+  it('fails closed on malformed or unsuccessful Wrangler migration responses', () => {
+    expect(() => validateWranglerD1MigrationHistory('{invalid')).toThrow(/malformed JSON/);
+
+    expect(() =>
+      validateWranglerD1MigrationHistory(JSON.stringify([{ success: false, results: [] }]))
+    ).toThrow(/unsuccessful or invalid/);
+
+    expect(() => validateWranglerD1MigrationHistory('[]')).toThrow(/invalid or empty/);
+  });
+
+  it('parses valid Wrangler D1 table inspection results', () => {
+    const output = JSON.stringify([
+      {
+        success: true,
+        results: [{ name: 'users' }, { name: 'd1_migrations' }],
+      },
+    ]);
+
+    expect(parseWranglerD1TableNames(output)).toEqual(['users', 'd1_migrations']);
+  });
+
+  it('accepts a fresh D1 database with no application tables', () => {
+    const output = JSON.stringify([{ success: true, results: [] }]);
+
+    expect(parseWranglerD1TableNames(output)).toEqual([]);
+  });
+
+  it('detects existing application tables without migration history', () => {
+    const output = JSON.stringify([
+      { success: true, results: [{ name: 'users' }, { name: 'organizations' }] },
+    ]);
+
+    const tables = parseWranglerD1TableNames(output);
+
+    expect(tables).toContain('users');
+    expect(tables).not.toContain('d1_migrations');
+    expect(tables.length).toBeGreaterThan(0);
+  });
+
+  it('classifies a fresh D1 database as safe for initial migrations', () => {
+    expect(validateD1MigrationTableState([])).toEqual({ fresh: true });
+  });
+
+  it('accepts an existing D1 database when migration history is present', () => {
+    expect(
+      validateD1MigrationTableState(['users', 'organizations', 'd1_migrations'])
+    ).toEqual({ fresh: false });
+  });
+
+  it('rejects existing application tables when D1 migration history is missing', () => {
+    expect(() =>
+      validateD1MigrationTableState(['users', 'organizations'])
+    ).toThrow(/no d1_migrations history table/);
+  });
+
+  it('fails closed on malformed, unsuccessful, or duplicate D1 table results', () => {
+    expect(() => parseWranglerD1TableNames('{invalid')).toThrow(/malformed JSON/);
+
+    expect(() =>
+      parseWranglerD1TableNames(JSON.stringify([{ success: false, results: [] }]))
+    ).toThrow(/unsuccessful or invalid/);
+
+    expect(() =>
+      parseWranglerD1TableNames(
+        JSON.stringify([{ success: true, results: [{ name: 'users' }, { name: 'users' }] }])
+      )
+    ).toThrow(/duplicate table/);
   });
 
   it('rejects missing, placeholder, or malformed D1/KV resource IDs in validateExplicitResourceIds', () => {
@@ -189,7 +311,10 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
     });
     expect(missingBoth.missingD1Name).toBe('clareos-db');
     expect(missingBoth.missingKvTitle).toBe('clareos-app-kv');
-    expect(parseDeployArgs([]).autoCreate).toBe(true);
+    expect(parseDeployArgs([]).autoCreate).toBe(false);
+    expect(parseDeployArgs([]).approveMigrations).toBe(false);
+    expect(parseDeployArgs(['--approve-migrations']).approveMigrations).toBe(true);
+    expect(parseDeployArgs(['--auto-create']).autoCreate).toBe(true);
     expect(parseDeployArgs(['--no-auto-create']).autoCreate).toBe(false);
 
     expect(isWorkerScriptNotFoundError('This Worker does not exist on your account [code: 10007]')).toBe(true);
@@ -271,7 +396,7 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
   });
 
   it('orders gated deployment lifecycle steps and targets isolated environments correctly', () => {
-    const prodPlan = buildDeployPlan(parseDeployArgs(['--mode=upgrade']));
+    const prodPlan = buildDeployPlan(parseDeployArgs(['--mode=upgrade', '--approve-migrations']));
     expect(prodPlan.map((s) => s.id)).toEqual([
       'verify-lint',
       'verify-migrations',
@@ -279,13 +404,14 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
       'build-bundle',
       'inspect-secrets',
       'wrangler-dry-run',
+      'verify-d1-migration-history',
       'apply-d1-migrations',
       'deploy-worker',
     ]);
     const deployStep = prodPlan.find((s) => s.id === 'deploy-worker')!;
     expect(deployStep.command).toEqual(['bunx', '--no-install', 'wrangler', 'deploy']);
 
-    const stagingOpts = parseDeployArgs(['--mode=upgrade', '--env=staging', '--skip-build']);
+    const stagingOpts = parseDeployArgs(['--mode=upgrade', '--env=staging', '--skip-build', '--approve-migrations']);
     expect(stagingOpts.databaseName).toBe('clareos-db-staging');
     expect(stagingOpts.kvTitle).toBe('clareos-app-kv-staging');
     const stagingPlan = buildDeployPlan(stagingOpts);
@@ -575,7 +701,7 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
   });
 
   it('parses safe deployment targets, rejects unknown arguments, and orders remote inspection after local build gates', () => {
-    const staging = parseDeployArgs(['--env', 'staging']);
+    const staging = parseDeployArgs(['--env', 'staging', '--approve-migrations']);
     expect(staging.env).toBe('staging');
     expect(staging.databaseName).toBe('clareos-db-staging');
     expect(parseDeployArgs(['--env=preview']).env).toBe('preview');
@@ -595,7 +721,7 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
     expect(ids.indexOf('inspect-secrets')).toBeLessThan(ids.indexOf('apply-d1-migrations'));
     expect(ids).toContain('deploy-worker');
 
-    const migrate = buildDeployPlan(parseDeployArgs(['--mode', 'migrate', '--env', 'staging', '--no-auto-create']));
+    const migrate = buildDeployPlan(parseDeployArgs(['--mode', 'migrate', '--env', 'staging', '--no-auto-create', '--approve-migrations']));
     const migrateIds = migrate.map((step) => step.id);
     expect(migrateIds).toContain('inspect-secrets');
     expect(migrateIds).toContain('apply-d1-migrations');
