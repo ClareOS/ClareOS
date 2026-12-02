@@ -151,49 +151,28 @@ export function validateEnvironmentIsolation(configs: {
   preview?: WranglerEnvironmentConfig | null;
 }): { valid: boolean; errors: string[] } {
   const errors: string[] = [];
-  const nonProd = [configs.staging, configs.preview].filter(
+  const configured = [configs.production, configs.staging, configs.preview].filter(
     (c): c is WranglerEnvironmentConfig => Boolean(c)
   );
-
-  for (const envCfg of nonProd) {
-    if (
-      envCfg.databaseName &&
-      configs.production.databaseName &&
-      envCfg.databaseName === configs.production.databaseName
-    ) {
-      errors.push(
-        `[${envCfg.env}] shares production D1 database_name "${configs.production.databaseName}". Use an isolated database name.`
-      );
-    }
-    if (
-      envCfg.databaseId &&
-      configs.production.databaseId &&
-      !isPlaceholderValue(envCfg.databaseId) &&
-      envCfg.databaseId.toLowerCase() === configs.production.databaseId.toLowerCase()
-    ) {
-      errors.push(
-        `[${envCfg.env}] shares production D1 database_id "${configs.production.databaseId}". Non-production environments must use isolated D1 databases.`
-      );
-    }
-    if (
-      envCfg.kvNamespaceId &&
-      configs.production.kvNamespaceId &&
-      !isPlaceholderValue(envCfg.kvNamespaceId) &&
-      envCfg.kvNamespaceId.toLowerCase() === configs.production.kvNamespaceId.toLowerCase()
-    ) {
-      errors.push(
-        `[${envCfg.env}] shares production KV namespace id "${configs.production.kvNamespaceId}". Non-production environments must use isolated KV namespaces.`
-      );
-    }
-    for (const bucket of envCfg.bucketNames) {
-      if (configs.production.bucketNames.includes(bucket)) {
-        errors.push(
-          `[${envCfg.env}] shares production R2 bucket_name "${bucket}". Non-production environments must use isolated buckets.`
-        );
+  for (let i = 0; i < configured.length; i++) {
+    for (let j = i + 1; j < configured.length; j++) {
+      const a = configured[i], b = configured[j];
+      if (a.databaseName && b.databaseName && a.databaseName === b.databaseName) {
+        errors.push(`[${a.env}] and [${b.env}] share D1 database_name "${a.databaseName}". Environments must use isolated databases.`);
+      }
+      if (a.databaseId && b.databaseId && !isPlaceholderValue(a.databaseId) &&
+          !isPlaceholderValue(b.databaseId) && a.databaseId.toLowerCase() === b.databaseId.toLowerCase()) {
+        errors.push(`[${a.env}] and [${b.env}] share D1 database_id "${a.databaseId}". Environments must use isolated databases.`);
+      }
+      if (a.kvNamespaceId && b.kvNamespaceId && !isPlaceholderValue(a.kvNamespaceId) &&
+          !isPlaceholderValue(b.kvNamespaceId) && a.kvNamespaceId.toLowerCase() === b.kvNamespaceId.toLowerCase()) {
+        errors.push(`[${a.env}] and [${b.env}] share KV namespace id "${a.kvNamespaceId}". Environments must use isolated namespaces.`);
+      }
+      for (const bucket of a.bucketNames) {
+        if (b.bucketNames.includes(bucket)) errors.push(`[${a.env}] and [${b.env}] share R2 bucket "${bucket}". Environments must use isolated buckets.`);
       }
     }
   }
-
   return { valid: errors.length === 0, errors };
 }
 
@@ -650,92 +629,76 @@ export function parseDeployArgs(argv: string[]): DeployCliOptions {
   let kvTitle = 'clareos-app-kv';
   let kvTitleExplicit = false;
 
-  for (const arg of argv) {
-    if (arg === '--help' || arg === '-h') {
-      help = true;
-    } else if (arg === '--dry-run') {
-      dryRun = true;
-    } else if (arg === '--skip-build') {
-      skipBuild = true;
-    } else if (arg === '--skip-migrate') {
-      skipMigrate = true;
-    } else if (arg === '--confirm-reset') {
-      confirmReset = true;
-    } else if (arg === '--sync-wrangler') {
-      syncWrangler = true;
-    } else if (arg === '--no-auto-create') {
-      autoCreate = false;
-    } else if (arg === '--auto-secrets') {
-      autoSecretsExplicit = true;
-    } else if (arg === '--no-auto-secrets') {
-      autoSecretsExplicit = false;
-    } else if (arg.startsWith('--app-url=')) {
-      const rawUrl = arg.slice('--app-url='.length).trim();
-      if (rawUrl) {
+  const valuedOptions = new Set(['--app-url', '--mode', '--profile', '--env', '--db-name', '--kv-title']);
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i];
+    if (!token.startsWith('--') && token !== '-h') {
+      throw new Error(`Unexpected positional argument "${token}". Use --help to see supported options.`);
+    }
+    if (token === '--help' || token === '-h') { help = true; continue; }
+    if (token === '--dry-run') { dryRun = true; continue; }
+    if (token === '--skip-build') { skipBuild = true; continue; }
+    if (token === '--skip-migrate') { skipMigrate = true; continue; }
+    if (token === '--confirm-reset') { confirmReset = true; continue; }
+    if (token === '--sync-wrangler') { syncWrangler = true; continue; }
+    if (token === '--no-auto-create') { autoCreate = false; continue; }
+    if (token === '--auto-secrets') { autoSecretsExplicit = true; continue; }
+    if (token === '--no-auto-secrets') { autoSecretsExplicit = false; continue; }
+
+    const equalsAt = token.indexOf('=');
+    const key = equalsAt >= 0 ? token.slice(0, equalsAt) : token;
+    if (!valuedOptions.has(key)) {
+      throw new Error(`Unknown deployment option "${token}". Use --help to see supported options.`);
+    }
+    let value = equalsAt >= 0 ? token.slice(equalsAt + 1) : argv[++i];
+    if (value === undefined || value.trim() === '' || value.startsWith('--')) {
+      throw new Error(`Option "${key}" requires a non-empty value.`);
+    }
+    value = value.trim();
+
+    switch (key) {
+      case '--app-url': {
         let parsed: URL;
-        try {
-          parsed = new URL(rawUrl);
-        } catch {
-          throw new Error(`Invalid --app-url "${rawUrl}". Expected an HTTPS origin such as https://clareos.example.com.`);
+        try { parsed = new URL(value); } catch {
+          throw new Error(`Invalid --app-url "${value}". Expected an HTTPS origin such as https://clareos.example.com.`);
         }
-        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-          throw new Error(`Invalid --app-url protocol "${parsed.protocol}". Expected https: or http:.`);
+        if (parsed.username || parsed.password || parsed.search || parsed.hash || parsed.pathname !== '/') {
+          throw new Error('--app-url must be an origin only (no credentials, path, query, or fragment).');
+        }
+        if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && env !== 'production')) {
+          throw new Error('Production --app-url must use https://.');
         }
         appUrl = parsed.origin;
+        break;
       }
-    } else if (arg.startsWith('--mode=')) {
-      const val = arg.slice('--mode='.length) as DeployMode;
-      if (!VALID_MODES.has(val)) {
-        throw new Error(`Invalid --mode "${val}". Expected one of: install, upgrade, repair, migrate, reset`);
-      }
-      mode = val;
-    } else if (arg.startsWith('--profile=')) {
-      const val = arg.slice('--profile='.length) as DeployProfile;
-      if (!VALID_PROFILES.has(val)) {
-        throw new Error(`Invalid --profile "${val}". Expected quick or advanced`);
-      }
-      profile = val;
-    } else if (arg.startsWith('--env=')) {
-      const val = arg.slice('--env='.length) as DeployEnvironment;
-      if (!VALID_ENVS.has(val)) {
-        throw new Error(`Invalid --env "${val}". Expected production, staging, or preview`);
-      }
-      env = val;
-    } else if (arg.startsWith('--db-name=')) {
-      databaseName = arg.slice('--db-name='.length).trim() || 'clareos-db';
-      databaseNameExplicit = true;
-    } else if (arg.startsWith('--kv-title=')) {
-      kvTitle = arg.slice('--kv-title='.length).trim() || 'clareos-app-kv';
-      kvTitleExplicit = true;
+      case '--mode':
+        if (!VALID_MODES.has(value as DeployMode)) throw new Error(`Invalid --mode "${value}". Expected: install, upgrade, repair, migrate, reset.`);
+        mode = value as DeployMode; break;
+      case '--profile':
+        if (!VALID_PROFILES.has(value as DeployProfile)) throw new Error(`Invalid --profile "${value}". Expected quick or advanced.`);
+        profile = value as DeployProfile; break;
+      case '--env':
+        if (!VALID_ENVS.has(value as DeployEnvironment)) throw new Error(`Invalid --env "${value}". Expected production, staging, or preview.`);
+        env = value as DeployEnvironment; break;
+      case '--db-name':
+        databaseName = value; databaseNameExplicit = true; break;
+      case '--kv-title':
+        kvTitle = value; kvTitleExplicit = true; break;
     }
   }
 
-  if (!databaseNameExplicit && env !== 'production') {
-    databaseName = `clareos-db-${env}`;
+  if (appUrl && env === 'production' && !appUrl.startsWith('https://')) {
+    throw new Error('Production --app-url must use https://.');
   }
-  if (!kvTitleExplicit && env !== 'production') {
-    kvTitle = `clareos-app-kv-${env}`;
-  }
-
+  if (!databaseNameExplicit && env !== 'production') databaseName = `clareos-db-${env}`;
+  if (!kvTitleExplicit && env !== 'production') kvTitle = `clareos-app-kv-${env}`;
   if (mode === 'reset' && !confirmReset && !dryRun && !help) {
     throw new Error('Destructive reset mode requires --confirm-reset (or pass --dry-run to preview steps).');
   }
 
   return {
-    mode,
-    profile,
-    env,
-    dryRun,
-    skipBuild,
-    skipMigrate,
-    confirmReset,
-    syncWrangler,
-    autoCreate,
-    autoSecrets: autoSecretsExplicit ?? mode === 'install',
-    appUrl,
-    help,
-    databaseName,
-    kvTitle,
+    mode, profile, env, dryRun, skipBuild, skipMigrate, confirmReset, syncWrangler,
+    autoCreate, autoSecrets: autoSecretsExplicit ?? mode === 'install', appUrl, help, databaseName, kvTitle,
   };
 }
 
@@ -808,7 +771,11 @@ export function parseWranglerEnvironments(wranglerTomlPath: string): Record<Depl
       } else if (sec.startsWith('[env.preview') || sec.startsWith('[[env.preview')) {
         currentEnv = 'preview';
       } else if (sec.startsWith('[env.')) {
-        currentEnv = 'production';
+        const envName = sec.match(/^\\[\\[?env\\.([A-Za-z0-9_-]+)/)?.[1];
+        if (!envName || !VALID_ENVS.has(envName as DeployEnvironment)) {
+          throw new Error(`Unsupported Wrangler environment section "${sec}". Supported environments: production, staging, preview.`);
+        }
+        currentEnv = envName as DeployEnvironment;
       } else if (!sec.includes('.')) {
         currentEnv = 'production';
       }
@@ -918,12 +885,6 @@ export function buildDeployPlan(opts: DeployCliOptions): DeployPlanStep[] {
       command: ['bunx', '--no-install', 'wrangler', 'whoami'],
       requiredInModes: ['install', 'upgrade', 'repair', 'migrate'],
     },
-    {
-      id: 'inspect-secrets',
-      label: `Check required Worker Secret names for ${opts.env} without exposing values`,
-      command: ['bunx', '--no-install', 'wrangler', 'secret', 'list', '--format', 'json', ...envArgs],
-      requiredInModes: ['install', 'upgrade', 'repair'],
-    },
   ];
 
   if (!opts.skipBuild) {
@@ -952,6 +913,13 @@ export function buildDeployPlan(opts: DeployCliOptions): DeployPlanStep[] {
       requiredInModes: ['install', 'upgrade', 'repair'],
     });
   }
+
+  steps.push({
+    id: 'inspect-secrets',
+    label: `Resolve and verify Cloudflare resources for ${opts.env} before migration/deploy`,
+    command: ['bunx', '--no-install', 'wrangler', 'secret', 'list', '--format', 'json', ...envArgs],
+    requiredInModes: ['install', 'upgrade', 'repair', 'migrate'],
+  });
 
   if (!opts.skipMigrate) {
     steps.push({
@@ -1457,9 +1425,7 @@ async function verifyLiveHealthEndpoint(baseUrl: string): Promise<void> {
     }
   }
 
-  console.warn(
-    `[health-check] Post-deploy probe to ${healthUrl} did not confirm ready yet (${lastDetail || `HTTP ${lastStatus}`}). If DNS or Workers propagation is still finishing, re-check in a few seconds.`
-  );
+  throw new Error(`[health-check] Deployment health verification failed for ${healthUrl} after retries (${lastDetail || `HTTP ${lastStatus}`}).`);
 }
 
 async function provisionAndVerifyRequiredSecrets(params: {
@@ -1649,7 +1615,7 @@ function resolveAndVerifyLiveEnvironment(
   const deferSecretProvisioning = opts.autoSecrets || opts.mode === 'install';
 
   if (!secretsList.ok) {
-    if (isWorkerScriptNotFoundError(secretsList.stderr) && (deferSecretProvisioning || opts.autoCreate)) {
+    if (isWorkerScriptNotFoundError(secretsList.stderr) && (deferSecretProvisioning || opts.autoCreate || opts.mode === 'migrate')) {
       workerExistedBefore = false;
       console.log(
         `[secret-check] Worker "${resolved.config.workerName || 'clareos'}" is not yet deployed on Cloudflare; required secrets will be automatically provisioned right after initial Worker creation.`
@@ -1825,6 +1791,44 @@ function runStep(
   return { output: captured };
 }
 
+
+interface DeployLockHandle { path: string; token: string; }
+function acquireDeployLock(): DeployLockHandle {
+  const key = crypto.createHash('sha256').update(path.resolve(process.cwd())).digest('hex').slice(0, 16);
+  const lockPath = path.join(os.tmpdir(), `clareos-deploy-${key}.lock`);
+  const token = crypto.randomUUID();
+  const payload = JSON.stringify({ token, pid: process.pid, createdAt: new Date().toISOString(), cwd: path.resolve(process.cwd()) });
+  try {
+    const fd = fs.openSync(lockPath, 'wx', 0o600);
+    try { fs.writeFileSync(fd, payload, 'utf8'); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+      let owner = 'unknown owner';
+      try {
+        const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { pid?: number; createdAt?: string };
+        owner = `pid=${parsed.pid ?? 'unknown'}, createdAt=${parsed.createdAt ?? 'unknown'}`;
+      } catch { owner = 'lock file is unreadable/corrupt'; }
+      throw new Error(`Another ClareOS deployment may be active (${owner}). Refusing concurrent execution. Inspect and remove ${lockPath} manually only after confirming no deployment is running.`);
+    }
+    throw err;
+  }
+  return { path: lockPath, token };
+}
+function releaseDeployLock(lock: DeployLockHandle): void {
+  try {
+    const current = JSON.parse(fs.readFileSync(lock.path, 'utf8')) as { token?: string };
+    if (current.token !== lock.token) {
+      console.error('[deploy-lock] Lock ownership changed; refusing to remove another process lock.');
+      return;
+    }
+    fs.unlinkSync(lock.path);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      console.error(`[deploy-lock] Could not release lock safely: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+}
+
 async function main(): Promise<void> {
   const opts = parseDeployArgs(process.argv.slice(2));
   if (opts.help) {
@@ -1833,6 +1837,8 @@ async function main(): Promise<void> {
   }
 
   const wranglerTomlPath = path.resolve(process.cwd(), 'wrangler.toml');
+  const deployLock = acquireDeployLock();
+  try {
   if (opts.syncWrangler) {
     syncWranglerTomlFromRemote(wranglerTomlPath);
     return;
@@ -1901,10 +1907,10 @@ async function main(): Promise<void> {
       }
     }
 
-    if (!opts.dryRun && liveContext && (opts.autoSecrets || !liveContext.workerExistedBefore || opts.mode === 'install')) {
-      const hasDeployStep = plan.some((s) => s.id === 'deploy-worker');
-      if (hasDeployStep) {
-        const verifiedUrl = await provisionAndVerifyRequiredSecrets({
+    if (!opts.dryRun && liveContext && plan.some((s) => s.id === 'deploy-worker')) {
+      let verifiedUrl: string | null = null;
+      if (opts.autoSecrets || !liveContext.workerExistedBefore || opts.mode === 'install') {
+        verifiedUrl = await provisionAndVerifyRequiredSecrets({
           opts,
           resolvedConfig: liveContext.resolvedConfig,
           resolvedConfigPath: liveContext.resolvedConfigPath,
@@ -1913,10 +1919,12 @@ async function main(): Promise<void> {
           deployedWorkerUrl,
           workerExistedBefore: liveContext.workerExistedBefore,
         });
-        if (verifiedUrl) {
-          await verifyLiveHealthEndpoint(verifiedUrl);
-        }
       }
+      verifiedUrl = verifiedUrl || opts.appUrl || process.env.APP_URL?.trim() || deployedWorkerUrl;
+      if (!verifiedUrl) {
+        throw new Error('[health-check] Cannot determine a verified deployment URL. Supply --app-url=https://... or APP_URL; refusing to report deployment success without a live health probe.');
+      }
+      await verifyLiveHealthEndpoint(verifiedUrl);
     }
   } finally {
     if (liveContext?.resolvedConfigPath) {
@@ -1925,6 +1933,9 @@ async function main(): Promise<void> {
   }
 
   console.log(`\n[clareos deploy] Completed successfully (${opts.env}, mode=${opts.mode}).`);
+  } finally {
+    releaseDeployLock(deployLock);
+  }
 }
 
 export { main as runCloudflareDeployCli };
