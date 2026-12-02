@@ -630,6 +630,7 @@ export function parseDeployArgs(argv: string[]): DeployCliOptions {
   let kvTitleExplicit = false;
 
   const valuedOptions = new Set(['--app-url', '--mode', '--profile', '--env', '--db-name', '--kv-title']);
+  const wrapperFlags = new Set(['--check', '--preflight', '--post-deploy', '--skip-checks']);
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
     if (!token.startsWith('--') && token !== '-h') {
@@ -644,6 +645,7 @@ export function parseDeployArgs(argv: string[]): DeployCliOptions {
     if (token === '--no-auto-create') { autoCreate = false; continue; }
     if (token === '--auto-secrets') { autoSecretsExplicit = true; continue; }
     if (token === '--no-auto-secrets') { autoSecretsExplicit = false; continue; }
+    if (wrapperFlags.has(token)) continue;
 
     const equalsAt = token.indexOf('=');
     const key = equalsAt >= 0 ? token.slice(0, equalsAt) : token;
@@ -864,7 +866,7 @@ export function inspectWranglerConfig(wranglerTomlPath: string): {
 }
 
 export function buildDeployPlan(opts: DeployCliOptions): DeployPlanStep[] {
-  const envArgs = ['--env', opts.env === 'production' ? '' : opts.env];
+  const envArgs = opts.env === 'production' ? [] : ['--env', opts.env];
 
   const steps: DeployPlanStep[] = [
     {
