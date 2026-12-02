@@ -1,0 +1,14 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+.data/
+.wrangler/
+.aistudio/
+*walkthrough*.md
+*implementation_plan*.md
+*.map

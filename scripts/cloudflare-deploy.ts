@@ -1,0 +1,1595 @@
+import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { validateEncryptionKeyMaterial } from '../src/worker/crypto';
+import { REQUIRED_MIGRATIONS } from '../src/worker/d1-bootstrap';
+
+export type DeployMode = 'install' | 'upgrade' | 'repair' | 'migrate' | 'reset';
+export type DeployProfile = 'quick' | 'advanced';
+export type DeployEnvironment = 'production' | 'staging' | 'preview';
+
+export interface DeployCliOptions {
+  mode: DeployMode;
+  profile: DeployProfile;
+  env: DeployEnvironment;
+  dryRun: boolean;
+  skipBuild: boolean;
+  skipMigrate: boolean;
+  confirmReset: boolean;
+  syncWrangler: boolean;
+  autoCreate: boolean;
+  autoSecrets: boolean;
+  appUrl: string | null;
+  help: boolean;
+  databaseName: string;
+  kvTitle: string;
+}
+
+export interface DeployPlanStep {
+  id: string;
+  label: string;
+  command: string[];
+  requiredInModes: DeployMode[];
+}
+
+export interface WranglerEnvironmentConfig {
+  env: DeployEnvironment;
+  workerName: string | null;
+  accountId: string | null;
+  hasD1: boolean;
+  hasKv: boolean;
+  r2Enabled: boolean;
+  queuesEnabled: boolean;
+  databaseName: string | null;
+  databaseId: string | null;
+  kvNamespaceId: string | null;
+  bucketNames: string[];
+  vars: Record<string, string>;
+}
+
+export interface CloudflareD1Record {
+  uuid: string;
+  name: string;
+}
+
+export interface CloudflareKvRecord {
+  id: string;
+  title: string;
+}
+
+export interface RemoteResourceValidationInput {
+  config: WranglerEnvironmentConfig;
+  expectedAccountId?: string;
+  whoAmIAccountIds?: string[];
+  d1Databases: CloudflareD1Record[];
+  kvNamespaces: CloudflareKvRecord[];
+  kvTitle?: string;
+  secretNames?: string[];
+}
+
+const VALID_MODES = new Set<DeployMode>(['install', 'upgrade', 'repair', 'migrate', 'reset']);
+const VALID_PROFILES = new Set<DeployProfile>(['quick', 'advanced']);
+const VALID_ENVS = new Set<DeployEnvironment>(['production', 'staging', 'preview']);
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const KV_ID_REGEX = /^[0-9a-f]{32}$/i;
+const ACCOUNT_ID_REGEX = /^[0-9a-f]{32}$/i;
+
+export function isPlaceholderValue(value: string | null | undefined): boolean {
+  if (!value) return true;
+  const trimmed = value.trim();
+  if (!trimmed) return true;
+  return (
+    trimmed.startsWith('<') ||
+    trimmed.endsWith('>') ||
+    /^(your|replace|placeholder|todo|changeme|example)[_-]/i.test(trimmed) ||
+    /^(0{32}|0{8}-0{4}-0{4}-0{4}-0{12})$/i.test(trimmed)
+  );
+}
+
+export function validateExplicitResourceIds(
+  config: WranglerEnvironmentConfig,
+  options?: { requireIds?: boolean }
+): { valid: boolean; errors: string[]; warnings: string[] } {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const requireIds = options?.requireIds ?? true;
+
+  if (!config.hasD1 || !config.databaseName) {
+    errors.push(`[${config.env}] Missing [[d1_databases]] binding or database_name in wrangler.toml.`);
+  }
+
+  if (!config.hasKv) {
+    errors.push(`[${config.env}] Missing [[kv_namespaces]] (APP_KV) binding in wrangler.toml.`);
+  }
+
+  if (config.accountId && !ACCOUNT_ID_REGEX.test(config.accountId)) {
+    errors.push(`[${config.env}] Invalid account_id "${config.accountId}" in wrangler.toml (expected 32 hex chars).`);
+  }
+
+  if (!config.databaseId || isPlaceholderValue(config.databaseId)) {
+    const msg =
+      `[${config.env}] Explicit D1 database_id is missing for "${config.databaseName || 'clareos-db'}". ` +
+      `Obtain the existing UUID via \`bunx --no-install wrangler d1 list\` and set database_id in wrangler.toml.`;
+    if (requireIds) errors.push(msg);
+    else warnings.push(msg);
+  } else if (!UUID_REGEX.test(config.databaseId)) {
+    errors.push(
+      `[${config.env}] Malformed D1 database_id "${config.databaseId}" in wrangler.toml (expected UUID format).`
+    );
+  }
+
+  if (!config.kvNamespaceId || isPlaceholderValue(config.kvNamespaceId)) {
+    const msg =
+      `[${config.env}] Explicit KV namespace id is missing for APP_KV. ` +
+      `Omitted KV IDs trigger Cloudflare error [code: 10014] when "clareos-app-kv" already exists. ` +
+      `Obtain the existing ID via \`bunx --no-install wrangler kv namespace list\` and set id in wrangler.toml.`;
+    if (requireIds) errors.push(msg);
+    else warnings.push(msg);
+  } else if (!KV_ID_REGEX.test(config.kvNamespaceId)) {
+    errors.push(
+      `[${config.env}] Malformed KV namespace id "${config.kvNamespaceId}" in wrangler.toml (expected 32 hex chars).`
+    );
+  }
+
+  return { valid: errors.length === 0, errors, warnings };
+}
+
+export function validateEnvironmentIsolation(configs: {
+  production: WranglerEnvironmentConfig;
+  staging?: WranglerEnvironmentConfig | null;
+  preview?: WranglerEnvironmentConfig | null;
+}): { valid: boolean; errors: string[] } {
+  const errors: string[] = [];
+  const nonProd = [configs.staging, configs.preview].filter(
+    (c): c is WranglerEnvironmentConfig => Boolean(c)
+  );
+
+  for (const envCfg of nonProd) {
+    if (
+      envCfg.databaseName &&
+      configs.production.databaseName &&
+      envCfg.databaseName === configs.production.databaseName
+    ) {
+      errors.push(
+        `[${envCfg.env}] shares production D1 database_name "${configs.production.databaseName}". Use an isolated database name.`
+      );
+    }
+    if (
+      envCfg.databaseId &&
+      configs.production.databaseId &&
+      !isPlaceholderValue(envCfg.databaseId) &&
+      envCfg.databaseId.toLowerCase() === configs.production.databaseId.toLowerCase()
+    ) {
+      errors.push(
+        `[${envCfg.env}] shares production D1 database_id "${configs.production.databaseId}". Non-production environments must use isolated D1 databases.`
+      );
+    }
+    if (
+      envCfg.kvNamespaceId &&
+      configs.production.kvNamespaceId &&
+      !isPlaceholderValue(envCfg.kvNamespaceId) &&
+      envCfg.kvNamespaceId.toLowerCase() === configs.production.kvNamespaceId.toLowerCase()
+    ) {
+      errors.push(
+        `[${envCfg.env}] shares production KV namespace id "${configs.production.kvNamespaceId}". Non-production environments must use isolated KV namespaces.`
+      );
+    }
+    for (const bucket of envCfg.bucketNames) {
+      if (configs.production.bucketNames.includes(bucket)) {
+        errors.push(
+          `[${envCfg.env}] shares production R2 bucket_name "${bucket}". Non-production environments must use isolated buckets.`
+        );
+      }
+    }
+  }
+
+  return { valid: errors.length === 0, errors };
+}
+
+export function validateRemoteResourcesAndSecrets(
+  input: RemoteResourceValidationInput
+): { valid: boolean; errors: string[] } {
+  const errors: string[] = [];
+  const { config, expectedAccountId, whoAmIAccountIds, d1Databases, kvNamespaces, kvTitle, secretNames } = input;
+
+  if (expectedAccountId && !ACCOUNT_ID_REGEX.test(expectedAccountId)) {
+    errors.push(`CLOUDFLARE_ACCOUNT_ID "${expectedAccountId}" is invalid (expected 32-char hex ID).`);
+  }
+
+  if (
+    expectedAccountId &&
+    config.accountId &&
+    expectedAccountId.toLowerCase() !== config.accountId.toLowerCase()
+  ) {
+    errors.push(
+      `Account mismatch: CLOUDFLARE_ACCOUNT_ID (${expectedAccountId}) does not match wrangler.toml account_id (${config.accountId}) for environment "${config.env}".`
+    );
+  }
+
+  if (expectedAccountId && whoAmIAccountIds && whoAmIAccountIds.length > 0) {
+    const allowed = whoAmIAccountIds.some((id) => id.toLowerCase() === expectedAccountId.toLowerCase());
+    if (!allowed) {
+      errors.push(
+        `Authenticated Wrangler session does not own CLOUDFLARE_ACCOUNT_ID "${expectedAccountId}".`
+      );
+    }
+  }
+
+  if (config.databaseName) {
+    const matchingNameDbs = d1Databases.filter((d) => d.name === config.databaseName);
+    if (matchingNameDbs.length > 1) {
+      errors.push(
+        `Duplicate D1 databases named "${config.databaseName}" detected (${matchingNameDbs.map((d) => d.uuid).join(', ')}). Refusing ambiguous deployment.`
+      );
+    }
+    if (config.databaseId && !isPlaceholderValue(config.databaseId)) {
+      const matchedById = d1Databases.find(
+        (d) => d.uuid.toLowerCase() === config.databaseId!.toLowerCase()
+      );
+      if (!matchedById) {
+        errors.push(
+          `Configured D1 database_id "${config.databaseId}" for environment "${config.env}" does not exist on the target Cloudflare account.`
+        );
+      } else if (matchedById.name !== config.databaseName) {
+        errors.push(
+          `D1 resource mismatch: database_id "${config.databaseId}" belongs to "${matchedById.name}", expected "${config.databaseName}".`
+        );
+      }
+    }
+  }
+
+  const targetKvTitle = kvTitle || (config.env === 'production' ? 'clareos-app-kv' : `clareos-app-kv-${config.env}`);
+  const matchingTitleKvs = kvNamespaces.filter((ns) => ns.title === targetKvTitle);
+  if (matchingTitleKvs.length > 1) {
+    errors.push(
+      `Duplicate KV namespaces titled "${targetKvTitle}" detected (${matchingTitleKvs.map((ns) => ns.id).join(', ')}). Clean up ambiguity before deploying.`
+    );
+  }
+  if (config.kvNamespaceId && !isPlaceholderValue(config.kvNamespaceId)) {
+    const matchedKv = kvNamespaces.find(
+      (ns) => ns.id.toLowerCase() === config.kvNamespaceId!.toLowerCase()
+    );
+    if (!matchedKv) {
+      errors.push(
+        `Configured KV namespace id "${config.kvNamespaceId}" for APP_KV (${config.env}) does not exist on the target Cloudflare account.`
+      );
+    }
+  } else if (matchingTitleKvs.length > 0) {
+    errors.push(
+      `KV namespace "${targetKvTitle}" already exists on Cloudflare (id: ${matchingTitleKvs[0].id}), but wrangler.toml omits \`id\`. Set \`id = "${matchingTitleKvs[0].id}"\` in wrangler.toml to prevent Wrangler error [code: 10014].`
+    );
+  }
+
+  if (secretNames) {
+    const present = new Set(secretNames);
+    const required = config.env === 'production' ? ['ENCRYPTION_KEY', 'APP_URL'] : ['ENCRYPTION_KEY'];
+    const missingSecrets = required.filter((key) => !present.has(key));
+    if (missingSecrets.length > 0) {
+      errors.push(
+        `[${config.env}] Missing required Cloudflare Worker secret(s): ${missingSecrets.join(', ')}. Configure via \`bunx --no-install wrangler secret put <KEY>${config.env === 'production' ? '' : ` --env ${config.env}`}\`.`
+      );
+    }
+  }
+
+  return { valid: errors.length === 0, errors };
+}
+
+export function getKvTitleCandidates(
+  config: WranglerEnvironmentConfig,
+  explicitKvTitle?: string
+): string[] {
+  const candidates: string[] = [];
+  if (explicitKvTitle) {
+    candidates.push(explicitKvTitle);
+  }
+  const defaultTitle = config.env === 'production' ? 'clareos-app-kv' : `clareos-app-kv-${config.env}`;
+  if (!candidates.includes(defaultTitle)) {
+    candidates.push(defaultTitle);
+  }
+  if (config.workerName) {
+    const wranglerDefault = `${config.workerName}-app-kv`;
+    if (!candidates.includes(wranglerDefault)) {
+      candidates.push(wranglerDefault);
+    }
+  }
+  return candidates;
+}
+
+export function resolveMissingResourceIdsFromRemote(input: {
+  config: WranglerEnvironmentConfig;
+  d1Databases: CloudflareD1Record[];
+  kvNamespaces: CloudflareKvRecord[];
+  kvTitle?: string;
+}): {
+  config: WranglerEnvironmentConfig;
+  resolvedFromRemote: boolean;
+  missingD1Name: string | null;
+  missingKvTitle: string | null;
+  errors: string[];
+} {
+  const errors: string[] = [];
+  let resolvedFromRemote = false;
+  let missingD1Name: string | null = null;
+  let missingKvTitle: string | null = null;
+  const next: WranglerEnvironmentConfig = { ...input.config };
+
+  if (!next.databaseId || isPlaceholderValue(next.databaseId)) {
+    const targetDbName = next.databaseName || (next.env === 'production' ? 'clareos-db' : `clareos-db-${next.env}`);
+    const matches = input.d1Databases.filter((d) => d.name === targetDbName);
+    if (matches.length === 1) {
+      next.databaseId = matches[0].uuid;
+      resolvedFromRemote = true;
+    } else if (matches.length > 1) {
+      errors.push(
+        `[${next.env}] Ambiguous D1 databases named "${targetDbName}" (${matches.map((d) => d.uuid).join(', ')}). Refusing to guess.`
+      );
+    } else {
+      missingD1Name = targetDbName;
+      errors.push(
+        `[${next.env}] No existing D1 database named "${targetDbName}" found on Cloudflare account, and database_id is unset in wrangler.toml.`
+      );
+    }
+  }
+
+  if (!next.kvNamespaceId || isPlaceholderValue(next.kvNamespaceId)) {
+    const candidates = getKvTitleCandidates(next, input.kvTitle);
+    const primaryKvTitle = candidates[0];
+    let matchedId: string | null = null;
+
+    for (const candidateTitle of candidates) {
+      const matches = input.kvNamespaces.filter((ns) => ns.title === candidateTitle);
+      if (matches.length === 1) {
+        matchedId = matches[0].id;
+        break;
+      }
+      if (matches.length > 1) {
+        errors.push(
+          `[${next.env}] Ambiguous KV namespaces titled "${candidateTitle}" (${matches.map((ns) => ns.id).join(', ')}). Clean up duplicates before deploying.`
+        );
+        matchedId = '__AMBIGUOUS__';
+        break;
+      }
+    }
+
+    if (matchedId && matchedId !== '__AMBIGUOUS__') {
+      next.kvNamespaceId = matchedId;
+      resolvedFromRemote = true;
+    } else if (!matchedId) {
+      missingKvTitle = primaryKvTitle;
+      errors.push(
+        `[${next.env}] No existing KV namespace titled "${primaryKvTitle}" found on Cloudflare account, and id is unset in wrangler.toml.`
+      );
+    }
+  }
+
+  return { config: next, resolvedFromRemote, missingD1Name, missingKvTitle, errors };
+}
+
+export function isWorkerScriptNotFoundError(stderr?: string): boolean {
+  if (!stderr) return false;
+  return /10007|workers\.api\.error\.script_not_found|does not exist|script not found|could not find worker/i.test(
+    stderr
+  );
+}
+
+export function injectResolvedResourceIdsIntoToml(
+  rawToml: string,
+  env: DeployEnvironment,
+  ids: { databaseId?: string | null; kvNamespaceId?: string | null; projectRoot?: string }
+): string {
+  const lines = rawToml.split(/\r?\n/);
+  const out: string[] = [];
+
+  let currentEnv: DeployEnvironment = 'production';
+  let currentSection = 'root';
+  let d1IdWritten = false;
+  let kvIdWritten = false;
+
+  const normalizeSectionEnv = (sec: string): DeployEnvironment => {
+    if (sec.startsWith('[env.staging') || sec.startsWith('[[env.staging')) return 'staging';
+    if (sec.startsWith('[env.preview') || sec.startsWith('[[env.preview')) return 'preview';
+    return 'production';
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i];
+    const trimmed = line.trim();
+
+    if (ids.projectRoot) {
+      const mainMatch = line.match(/^(\s*main\s*=\s*)"([^"]+)"/);
+      if (mainMatch && !path.isAbsolute(mainMatch[2])) {
+        const abs = path.resolve(ids.projectRoot, mainMatch[2]).replace(/\\/g, '/');
+        line = `${mainMatch[1]}"${abs}"`;
+      }
+      const dirMatch = line.match(/^(\s*directory\s*=\s*)"([^"]+)"/);
+      if (dirMatch && !path.isAbsolute(dirMatch[2])) {
+        const abs = path.resolve(ids.projectRoot, dirMatch[2]).replace(/\\/g, '/');
+        line = `${dirMatch[1]}"${abs}"`;
+      }
+      const migMatch = line.match(/^(\s*migrations_dir\s*=\s*)"([^"]+)"/);
+      if (migMatch && !path.isAbsolute(migMatch[2])) {
+        const abs = path.resolve(ids.projectRoot, migMatch[2]).replace(/\\/g, '/');
+        line = `${migMatch[1]}"${abs}"`;
+      }
+    }
+
+    const secMatch = trimmed.match(/^(\[\[?[^\]]+\]\]?)$/);
+    if (secMatch) {
+      if (currentEnv === env && currentSection === 'd1' && !d1IdWritten && ids.databaseId) {
+        out.push(`database_id = "${ids.databaseId}"`);
+        d1IdWritten = true;
+      }
+      if (currentEnv === env && currentSection === 'kv' && !kvIdWritten && ids.kvNamespaceId) {
+        out.push(`id = "${ids.kvNamespaceId}"`);
+        kvIdWritten = true;
+      }
+
+      const sec = secMatch[1];
+      currentEnv = normalizeSectionEnv(sec);
+      if (sec.includes('d1_databases')) currentSection = 'd1';
+      else if (sec.includes('kv_namespaces')) currentSection = 'kv';
+      else currentSection = sec;
+
+      out.push(line);
+      continue;
+    }
+
+    if (currentEnv === env && currentSection === 'd1' && ids.databaseId) {
+      if (/^(?:#\s*)?database_id\s*=/.test(trimmed)) {
+        if (!d1IdWritten) {
+          out.push(`database_id = "${ids.databaseId}"`);
+          d1IdWritten = true;
+        }
+        continue;
+      }
+    }
+
+    if (currentEnv === env && currentSection === 'kv' && ids.kvNamespaceId) {
+      if (/^(?:#\s*)?id\s*=/.test(trimmed)) {
+        if (!kvIdWritten) {
+          out.push(`id = "${ids.kvNamespaceId}"`);
+          kvIdWritten = true;
+        }
+        continue;
+      }
+    }
+
+    out.push(line);
+  }
+
+  if (currentEnv === env && currentSection === 'd1' && !d1IdWritten && ids.databaseId) {
+    out.push(`database_id = "${ids.databaseId}"`);
+  }
+  if (currentEnv === env && currentSection === 'kv' && !kvIdWritten && ids.kvNamespaceId) {
+    out.push(`id = "${ids.kvNamespaceId}"`);
+  }
+
+  return out.join('\n');
+}
+
+export function parseDeployArgs(argv: string[]): DeployCliOptions {
+  let mode: DeployMode = 'install';
+  let profile: DeployProfile = 'quick';
+  let env: DeployEnvironment = 'production';
+  let dryRun = false;
+  let skipBuild = false;
+  let skipMigrate = false;
+  let confirmReset = false;
+  let syncWrangler = false;
+  let autoCreate = true;
+  let autoSecretsExplicit: boolean | null = null;
+  let appUrl: string | null = null;
+  let help = false;
+  let databaseName = 'clareos-db';
+  let databaseNameExplicit = false;
+  let kvTitle = 'clareos-app-kv';
+  let kvTitleExplicit = false;
+
+  for (const arg of argv) {
+    if (arg === '--help' || arg === '-h') {
+      help = true;
+    } else if (arg === '--dry-run') {
+      dryRun = true;
+    } else if (arg === '--skip-build') {
+      skipBuild = true;
+    } else if (arg === '--skip-migrate') {
+      skipMigrate = true;
+    } else if (arg === '--confirm-reset') {
+      confirmReset = true;
+    } else if (arg === '--sync-wrangler') {
+      syncWrangler = true;
+    } else if (arg === '--no-auto-create') {
+      autoCreate = false;
+    } else if (arg === '--auto-secrets') {
+      autoSecretsExplicit = true;
+    } else if (arg === '--no-auto-secrets') {
+      autoSecretsExplicit = false;
+    } else if (arg.startsWith('--app-url=')) {
+      const rawUrl = arg.slice('--app-url='.length).trim();
+      if (rawUrl) {
+        let parsed: URL;
+        try {
+          parsed = new URL(rawUrl);
+        } catch {
+          throw new Error(`Invalid --app-url "${rawUrl}". Expected an HTTPS origin such as https://clareos.example.com.`);
+        }
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+          throw new Error(`Invalid --app-url protocol "${parsed.protocol}". Expected https: or http:.`);
+        }
+        appUrl = parsed.origin;
+      }
+    } else if (arg.startsWith('--mode=')) {
+      const val = arg.slice('--mode='.length) as DeployMode;
+      if (!VALID_MODES.has(val)) {
+        throw new Error(`Invalid --mode "${val}". Expected one of: install, upgrade, repair, migrate, reset`);
+      }
+      mode = val;
+    } else if (arg.startsWith('--profile=')) {
+      const val = arg.slice('--profile='.length) as DeployProfile;
+      if (!VALID_PROFILES.has(val)) {
+        throw new Error(`Invalid --profile "${val}". Expected quick or advanced`);
+      }
+      profile = val;
+    } else if (arg.startsWith('--env=')) {
+      const val = arg.slice('--env='.length) as DeployEnvironment;
+      if (!VALID_ENVS.has(val)) {
+        throw new Error(`Invalid --env "${val}". Expected production, staging, or preview`);
+      }
+      env = val;
+    } else if (arg.startsWith('--db-name=')) {
+      databaseName = arg.slice('--db-name='.length).trim() || 'clareos-db';
+      databaseNameExplicit = true;
+    } else if (arg.startsWith('--kv-title=')) {
+      kvTitle = arg.slice('--kv-title='.length).trim() || 'clareos-app-kv';
+      kvTitleExplicit = true;
+    }
+  }
+
+  if (!databaseNameExplicit && env !== 'production') {
+    databaseName = `clareos-db-${env}`;
+  }
+  if (!kvTitleExplicit && env !== 'production') {
+    kvTitle = `clareos-app-kv-${env}`;
+  }
+
+  if (mode === 'reset' && !confirmReset && !dryRun && !help) {
+    throw new Error('Destructive reset mode requires --confirm-reset (or pass --dry-run to preview steps).');
+  }
+
+  return {
+    mode,
+    profile,
+    env,
+    dryRun,
+    skipBuild,
+    skipMigrate,
+    confirmReset,
+    syncWrangler,
+    autoCreate,
+    autoSecrets: autoSecretsExplicit ?? mode === 'install',
+    appUrl,
+    help,
+    databaseName,
+    kvTitle,
+  };
+}
+
+function stripTomlComments(content: string): string {
+  return content
+    .split(/\r?\n/)
+    .map((line) => {
+      let inQuotes = false;
+      let quoteChar = '';
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if ((ch === '"' || ch === "'") && line[i - 1] !== '\\') {
+          if (!inQuotes) {
+            inQuotes = true;
+            quoteChar = ch;
+          } else if (quoteChar === ch) {
+            inQuotes = false;
+          }
+        } else if (ch === '#' && !inQuotes) {
+          return line.slice(0, i);
+        }
+      }
+      return line;
+    })
+    .filter((line) => line.trim().length > 0)
+    .join('\n');
+}
+
+export function parseWranglerEnvironments(wranglerTomlPath: string): Record<DeployEnvironment, WranglerEnvironmentConfig> {
+  const empty = (env: DeployEnvironment): WranglerEnvironmentConfig => ({
+    env,
+    workerName: null,
+    accountId: null,
+    hasD1: false,
+    hasKv: false,
+    r2Enabled: false,
+    queuesEnabled: false,
+    databaseName: null,
+    databaseId: null,
+    kvNamespaceId: null,
+    bucketNames: [],
+    vars: {},
+  });
+
+  const result: Record<DeployEnvironment, WranglerEnvironmentConfig> = {
+    production: empty('production'),
+    staging: empty('staging'),
+    preview: empty('preview'),
+  };
+
+  if (!fs.existsSync(wranglerTomlPath)) {
+    return result;
+  }
+
+  const cleaned = stripTomlComments(fs.readFileSync(wranglerTomlPath, 'utf8'));
+  const lines = cleaned.split(/\r?\n/);
+
+  let currentEnv: DeployEnvironment = 'production';
+  let currentSection = 'root';
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    const sectionMatch = line.match(/^(\[\[?[^\]]+\]\]?)$/);
+    if (sectionMatch) {
+      const sec = sectionMatch[1];
+      if (sec.startsWith('[env.staging') || sec.startsWith('[[env.staging')) {
+        currentEnv = 'staging';
+      } else if (sec.startsWith('[env.preview') || sec.startsWith('[[env.preview')) {
+        currentEnv = 'preview';
+      } else if (sec.startsWith('[env.')) {
+        currentEnv = 'production';
+      } else if (!sec.includes('.')) {
+        currentEnv = 'production';
+      }
+
+      if (sec.includes('d1_databases')) {
+        result[currentEnv].hasD1 = true;
+        currentSection = 'd1';
+      } else if (sec.includes('kv_namespaces')) {
+        result[currentEnv].hasKv = true;
+        currentSection = 'kv';
+      } else if (sec.includes('r2_buckets')) {
+        result[currentEnv].r2Enabled = true;
+        currentSection = 'r2';
+      } else if (sec.includes('queues.producers')) {
+        result[currentEnv].queuesEnabled = true;
+        currentSection = 'queues';
+      } else if (sec.endsWith('.vars]') || sec === '[vars]') {
+        currentSection = 'vars';
+      } else {
+        currentSection = sec;
+      }
+      continue;
+    }
+
+    const kvMatch = line.match(/^([A-Za-z0-9_]+)\s*=\s*"([^"]*)"/);
+    if (!kvMatch) continue;
+    const [, key, val] = kvMatch;
+    const cfg = result[currentEnv];
+
+    if (currentSection === 'root' || currentSection.startsWith('[env.')) {
+      if (key === 'name') cfg.workerName = val;
+      if (key === 'account_id') cfg.accountId = val;
+    } else if (currentSection === 'd1') {
+      if (key === 'database_name') cfg.databaseName = val;
+      if (key === 'database_id') cfg.databaseId = val;
+    } else if (currentSection === 'kv') {
+      if (key === 'id') cfg.kvNamespaceId = val;
+    } else if (currentSection === 'r2') {
+      if (key === 'bucket_name') cfg.bucketNames.push(val);
+    } else if (currentSection === 'vars') {
+      cfg.vars[key] = val;
+    }
+  }
+
+  return result;
+}
+
+export function inspectWranglerConfig(wranglerTomlPath: string): {
+  exists: boolean;
+  hasD1: boolean;
+  hasKv: boolean;
+  r2Enabled: boolean;
+  queuesEnabled: boolean;
+  databaseName: string | null;
+  databaseId: string | null;
+  kvNamespaceId: string | null;
+  environments: Record<DeployEnvironment, WranglerEnvironmentConfig>;
+} {
+  if (!fs.existsSync(wranglerTomlPath)) {
+    const empty = parseWranglerEnvironments(wranglerTomlPath);
+    return {
+      exists: false,
+      hasD1: false,
+      hasKv: false,
+      r2Enabled: false,
+      queuesEnabled: false,
+      databaseName: null,
+      databaseId: null,
+      kvNamespaceId: null,
+      environments: empty,
+    };
+  }
+  const environments = parseWranglerEnvironments(wranglerTomlPath);
+  const prod = environments.production;
+  return {
+    exists: true,
+    hasD1: prod.hasD1,
+    hasKv: prod.hasKv,
+    r2Enabled: prod.r2Enabled,
+    queuesEnabled: prod.queuesEnabled,
+    databaseName: prod.databaseName,
+    databaseId: prod.databaseId,
+    kvNamespaceId: prod.kvNamespaceId,
+    environments,
+  };
+}
+
+export function buildDeployPlan(opts: DeployCliOptions): DeployPlanStep[] {
+  const envArgs = ['--env', opts.env === 'production' ? '' : opts.env];
+
+  const steps: DeployPlanStep[] = [
+    {
+      id: 'verify-lint',
+      label: 'Run TypeScript strict typecheck (`bun run lint`)',
+      command: ['bun', 'run', 'lint'],
+      requiredInModes: ['install', 'upgrade', 'repair'],
+    },
+    {
+      id: 'verify-migrations',
+      label: `Verify ${REQUIRED_MIGRATIONS.length} local D1 SQL migrations match bootstrap & SQL safety rules`,
+      command: ['bun', 'run', 'migrations:check'],
+      requiredInModes: ['install', 'upgrade', 'repair', 'migrate'],
+    },
+    {
+      id: 'wrangler-whoami',
+      label: 'Verify authenticated Cloudflare Wrangler session and account ownership',
+      command: ['bunx', '--no-install', 'wrangler', 'whoami'],
+      requiredInModes: ['install', 'upgrade', 'repair', 'migrate'],
+    },
+    {
+      id: 'inspect-secrets',
+      label: `Check required Worker Secret names for ${opts.env} without exposing values`,
+      command: ['bunx', '--no-install', 'wrangler', 'secret', 'list', '--format', 'json', ...envArgs],
+      requiredInModes: ['install', 'upgrade', 'repair'],
+    },
+  ];
+
+  if (!opts.skipBuild) {
+    steps.push({
+      id: 'build-bundle',
+      label: 'Build production frontend bundle with fail-closed artifact checks',
+      command: ['bun', 'run', 'build'],
+      requiredInModes: ['install', 'upgrade', 'repair'],
+    });
+  }
+
+  if (!opts.dryRun) {
+    steps.push({
+      id: 'wrangler-dry-run',
+      label: `Validate Worker bundle & bindings via Wrangler dry-run (${opts.env})`,
+      command: [
+        'bunx',
+        '--no-install',
+        'wrangler',
+        'deploy',
+        '--dry-run',
+        ...envArgs,
+        '--outdir',
+        '/tmp/clareos-wrangler-dry-run',
+      ],
+      requiredInModes: ['install', 'upgrade', 'repair'],
+    });
+  }
+
+  if (!opts.skipMigrate) {
+    steps.push({
+      id: 'apply-d1-migrations',
+      label: `Apply controlled remote D1 migrations to ${opts.databaseName} (${opts.env})`,
+      command: ['bunx', '--no-install', 'wrangler', 'd1', 'migrations', 'apply', opts.databaseName, '--remote', ...envArgs],
+      requiredInModes: ['install', 'upgrade', 'repair', 'migrate'],
+    });
+  }
+
+  steps.push({
+    id: 'deploy-worker',
+    label: `Deploy ClareOS Worker (${opts.env}, ${opts.profile} profile)`,
+    command: opts.dryRun
+      ? [
+          'bunx',
+          '--no-install',
+          'wrangler',
+          'deploy',
+          '--dry-run',
+          ...envArgs,
+          '--outdir',
+          '/tmp/clareos-wrangler-dry-run',
+        ]
+      : ['bunx', '--no-install', 'wrangler', 'deploy', ...envArgs],
+    requiredInModes: ['install', 'upgrade', 'repair'],
+  });
+
+  if (opts.mode === 'reset') {
+    steps.push({
+      id: 'reset-local-state',
+      label: 'Clear local development SQLite/KV artifacts under .data/',
+      command: [
+        'node',
+        '-e',
+        "require('fs').rmSync('.data', { recursive: true, force: true }); console.log('Cleared .data/');",
+      ],
+      requiredInModes: ['reset'],
+    });
+  }
+
+  return steps.filter((s) => s.requiredInModes.includes(opts.mode));
+}
+
+function runJsonCommand<T>(command: string, args: string[]): { ok: boolean; data?: T; stderr?: string } {
+  const res = spawnSync(command, args, {
+    encoding: 'utf8',
+    shell: false,
+  });
+  if (res.status !== 0) {
+    return { ok: false, stderr: (res.stderr || res.stdout || '').trim() };
+  }
+  const stdout = (res.stdout || '').trim();
+  if (!stdout) {
+    return { ok: false, stderr: 'Wrangler returned an empty response where JSON was required.' };
+  }
+  try {
+    return { ok: true, data: JSON.parse(stdout) as T };
+  } catch {
+    return { ok: false, stderr: 'Wrangler returned malformed JSON; refusing to continue with unverified Cloudflare resource or secret state.' };
+  }
+}
+
+function fetchRemoteCloudflareInventory(): {
+  d1Databases: CloudflareD1Record[];
+  kvNamespaces: CloudflareKvRecord[];
+} {
+  const d1ListRes = runJsonCommand<CloudflareD1Record[]>('bunx', ['--no-install', 'wrangler', 'd1', 'list', '--json']);
+  if (!d1ListRes.ok) {
+    throw new Error(
+      `Failed to query Cloudflare D1 databases via Wrangler (${d1ListRes.stderr || 'authentication required'}).`
+    );
+  }
+
+  const kvListRes = runJsonCommand<CloudflareKvRecord[]>('bunx', [
+    '--no-install',
+    'wrangler',
+    'kv',
+    'namespace',
+    'list',
+    '--json',
+  ]);
+  if (!kvListRes.ok) {
+    throw new Error(
+      `Failed to query Cloudflare KV namespaces via Wrangler (${kvListRes.stderr || 'authentication required'}).`
+    );
+  }
+
+  return {
+    d1Databases: Array.isArray(d1ListRes.data) ? d1ListRes.data : [],
+    kvNamespaces: Array.isArray(kvListRes.data) ? kvListRes.data : [],
+  };
+}
+
+function runProvisionCommand(command: string, args: string[]): { ok: boolean; output: string } {
+  const res = spawnSync(command, args, {
+    encoding: 'utf8',
+    shell: false,
+  });
+  const combined = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
+  return { ok: res.status === 0, output: combined };
+}
+
+function autoCreateMissingCloudflareResources(params: {
+  missingD1Name: string | null;
+  missingKvTitle: string | null;
+}): void {
+  if (params.missingD1Name) {
+    console.log(`[auto-provision] Creating missing D1 database "${params.missingD1Name}"...`);
+    const created = runProvisionCommand('bunx', ['--no-install', 'wrangler', 'd1', 'create', params.missingD1Name]);
+    // If a concurrent build created the exact same D1 database simultaneously,
+    // re-listing immediately afterward will resolve it if unique or fail closed if ambiguous.
+    if (!created.ok && !/already exists|7406/i.test(created.output)) {
+      throw new Error(
+        `Failed to auto-create D1 database "${params.missingD1Name}": ${created.output || 'unknown error'}`
+      );
+    }
+    console.log(`[auto-provision] Provisioned D1 database "${params.missingD1Name}".`);
+  }
+
+  if (params.missingKvTitle) {
+    console.log(`[auto-provision] Creating missing KV namespace "${params.missingKvTitle}"...`);
+    const created = runProvisionCommand('bunx', [
+      '--no-install',
+      'wrangler',
+      'kv',
+      'namespace',
+      'create',
+      params.missingKvTitle,
+    ]);
+    // If another parallel build created the exact same namespace simultaneously ([code: 10014]),
+    // re-listing immediately afterward will resolve it if unique or fail closed if ambiguous.
+    if (!created.ok && !/10014|already exists/i.test(created.output)) {
+      throw new Error(
+        `Failed to auto-create KV namespace "${params.missingKvTitle}": ${created.output || 'unknown error'}`
+      );
+    }
+    console.log(`[auto-provision] Provisioned KV namespace "${params.missingKvTitle}".`);
+  }
+}
+
+const OPTIONAL_DEPLOY_SECRET_KEYS = [
+  'RESEND_API_KEY',
+  'EMAIL_FROM',
+  'EMAIL_WEBHOOK_URL',
+  'EMAIL_WEBHOOK_SECRET',
+  'CLOUDFLARE_OAUTH_CLIENT_ID',
+  'CLOUDFLARE_OAUTH_CLIENT_SECRET',
+  'AUTH_GOOGLE_CLIENT_ID',
+  'AUTH_GOOGLE_CLIENT_SECRET',
+  'AUTH_GITHUB_CLIENT_ID',
+  'AUTH_GITHUB_CLIENT_SECRET',
+  'AUTH_MICROSOFT_CLIENT_ID',
+  'AUTH_MICROSOFT_CLIENT_SECRET',
+  'GITHUB_INTEGRATION_CLIENT_ID',
+  'GITHUB_INTEGRATION_CLIENT_SECRET',
+  'GEMINI_API_KEY',
+] as const;
+
+export interface PlannedSecretProvision {
+  name: string;
+  value: string;
+  source: 'env' | 'generated' | 'deployed-url';
+}
+
+export function extractDeployedWorkerUrl(wranglerOutput: string, workerName?: string | null): string | null {
+  const matches = wranglerOutput.match(/https:\/\/[a-z0-9.-]+/gi) || [];
+  const normalizedCandidates: string[] = [];
+  for (const raw of matches) {
+    try {
+      const url = new URL(raw);
+      if (url.protocol === 'https:') {
+        normalizedCandidates.push(url.origin);
+      }
+    } catch {
+      // ignore invalid URL fragments
+    }
+  }
+  if (normalizedCandidates.length === 0) return null;
+
+  if (workerName) {
+    const exactWorkersDev = normalizedCandidates.find((u) => {
+      const host = new URL(u).hostname.toLowerCase();
+      return host.startsWith(`${workerName.toLowerCase()}.`) && host.endsWith('.workers.dev');
+    });
+    if (exactWorkersDev) return exactWorkersDev;
+  }
+
+  const anyWorkersDev = normalizedCandidates.find((u) => new URL(u).hostname.toLowerCase().endsWith('.workers.dev'));
+  if (anyWorkersDev) return anyWorkersDev;
+
+  const nonCloudflareApi = normalizedCandidates.find(
+    (u) => !['developers.cloudflare.com', 'dash.cloudflare.com', 'api.cloudflare.com'].includes(new URL(u).hostname)
+  );
+  return nonCloudflareApi || null;
+}
+
+export function planOneClickSecrets(input: {
+  env: DeployEnvironment;
+  existingSecretNames: string[];
+  envVars: Record<string, string | undefined>;
+  appUrlOverride?: string | null;
+  deployedWorkerUrl?: string | null;
+  allowKeyGeneration: boolean;
+}): { toProvision: PlannedSecretProvision[]; resolvedAppUrl: string | null; errors: string[] } {
+  const present = new Set(input.existingSecretNames);
+  const toProvision: PlannedSecretProvision[] = [];
+  const errors: string[] = [];
+
+  if (!present.has('ENCRYPTION_KEY')) {
+    const suppliedKey = input.envVars.ENCRYPTION_KEY?.trim();
+    if (suppliedKey) {
+      const check = validateEncryptionKeyMaterial(suppliedKey, { strictProduction: true });
+      if (!check.valid) {
+        errors.push(
+          `[${input.env}] Supplied ENCRYPTION_KEY is invalid (${check.error || 'must be 32-byte base64 or 64-char hex'}).`
+        );
+      } else {
+        toProvision.push({ name: 'ENCRYPTION_KEY', value: suppliedKey, source: 'env' });
+      }
+    } else if (input.allowKeyGeneration) {
+      toProvision.push({
+        name: 'ENCRYPTION_KEY',
+        value: crypto.randomBytes(32).toString('base64'),
+        source: 'generated',
+      });
+    } else {
+      errors.push(
+        `[${input.env}] Missing required Cloudflare Worker secret ENCRYPTION_KEY. Provide ENCRYPTION_KEY in the environment or pass --auto-secrets only for fresh installations.`
+      );
+    }
+  }
+
+  if (!present.has('SESSION_SECRET')) {
+    const suppliedSession = input.envVars.SESSION_SECRET?.trim();
+    if (suppliedSession) {
+      toProvision.push({ name: 'SESSION_SECRET', value: suppliedSession, source: 'env' });
+    } else if (input.allowKeyGeneration) {
+      toProvision.push({
+        name: 'SESSION_SECRET',
+        value: crypto.randomBytes(32).toString('base64'),
+        source: 'generated',
+      });
+    }
+  }
+
+  const envAppUrl = input.appUrlOverride?.trim() || input.envVars.APP_URL?.trim() || null;
+  const candidateAppUrl = envAppUrl || input.deployedWorkerUrl || null;
+  let resolvedAppUrl: string | null = null;
+  if (candidateAppUrl) {
+    try {
+      const parsed = new URL(candidateAppUrl);
+      if (input.env === 'production' && parsed.protocol !== 'https:') {
+        errors.push(`[production] APP_URL must use https:// (got ${parsed.protocol}).`);
+      } else if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        resolvedAppUrl = parsed.origin;
+      }
+    } catch {
+      errors.push(`[${input.env}] Candidate APP_URL is not a valid URL.`);
+    }
+  }
+
+  if (!present.has('APP_URL')) {
+    if (resolvedAppUrl) {
+      toProvision.push({
+        name: 'APP_URL',
+        value: resolvedAppUrl,
+        source: envAppUrl ? 'env' : 'deployed-url',
+      });
+    } else if (input.env === 'production') {
+      errors.push(
+        `[production] Could not determine canonical APP_URL for Worker secret setup. Pass --app-url=https://your-domain.com or set APP_URL.`
+      );
+    }
+  }
+
+  for (const key of OPTIONAL_DEPLOY_SECRET_KEYS) {
+    if (present.has(key)) continue;
+    const val = input.envVars[key]?.trim();
+    if (val) {
+      toProvision.push({ name: key, value: val, source: 'env' });
+    }
+  }
+
+  return { toProvision, resolvedAppUrl, errors };
+}
+
+function putWorkerSecret(params: {
+  name: string;
+  value: string;
+  env: DeployEnvironment;
+  resolvedConfigPath: string | null;
+}): void {
+  const envArgs = params.env === 'production' ? [] : ['--env', params.env];
+  const cfgArgs = params.resolvedConfigPath ? ['--config', params.resolvedConfigPath] : [];
+  const res = spawnSync(
+    'bunx',
+    ['--no-install', 'wrangler', 'secret', 'put', params.name, ...cfgArgs, ...envArgs],
+    {
+      input: params.value,
+      encoding: 'utf8',
+      shell: false,
+    }
+  );
+  if (res.status !== 0) {
+    throw new Error(
+      `Failed to set Worker secret "${params.name}" for "${params.env}": ${(res.stderr || res.stdout || '').trim() || 'unknown error'}`
+    );
+  }
+}
+
+function listWorkerSecrets(params: {
+  env: DeployEnvironment;
+  resolvedConfigPath: string | null;
+}): { ok: boolean; names: string[]; stderr?: string } {
+  const envArgs = ['--env', params.env === 'production' ? '' : params.env];
+  const cfgArgs = params.resolvedConfigPath ? ['--config', params.resolvedConfigPath] : [];
+  const res = runJsonCommand<Array<{ name: string }>>('bunx', [
+    '--no-install',
+    'wrangler',
+    'secret',
+    'list',
+    '--format',
+    'json',
+    ...cfgArgs,
+    ...envArgs,
+  ]);
+  if (!res.ok) {
+    return { ok: false, names: [], stderr: res.stderr };
+  }
+  return {
+    ok: true,
+    names: Array.isArray(res.data) ? res.data.map((s) => s.name) : [],
+  };
+}
+
+async function verifyLiveHealthEndpoint(baseUrl: string): Promise<void> {
+  const healthUrl = `${baseUrl.replace(/\/+$/, '')}/api/health`;
+  const delaysMs = [0, 2000, 3500];
+  let lastStatus = 0;
+  let lastDetail = '';
+
+  for (const waitMs of delaysMs) {
+    if (waitMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+    try {
+      const res = await fetch(healthUrl, { method: 'GET' });
+      lastStatus = res.status;
+      if (res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { ok?: boolean };
+        if (body.ok === true) {
+          console.log(`[health-check] Verified live deployment healthy: GET ${healthUrl} -> HTTP ${res.status}`);
+          return;
+        }
+      }
+      lastDetail = `HTTP ${res.status}`;
+    } catch (err) {
+      lastDetail = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  console.warn(
+    `[health-check] Post-deploy probe to ${healthUrl} did not confirm ready yet (${lastDetail || `HTTP ${lastStatus}`}). If DNS or Workers propagation is still finishing, re-check in a few seconds.`
+  );
+}
+
+async function provisionAndVerifyRequiredSecrets(params: {
+  opts: DeployCliOptions;
+  resolvedConfig: WranglerEnvironmentConfig;
+  resolvedConfigPath: string | null;
+  d1Databases: CloudflareD1Record[];
+  kvNamespaces: CloudflareKvRecord[];
+  deployedWorkerUrl: string | null;
+  workerExistedBefore: boolean;
+}): Promise<string | null> {
+  const secretList = listWorkerSecrets({
+    env: params.opts.env,
+    resolvedConfigPath: params.resolvedConfigPath,
+  });
+  if (!secretList.ok) {
+    throw new Error(
+      `Failed to verify Worker secrets after deployment for "${params.opts.env}": ${secretList.stderr || 'unknown error'}`
+    );
+  }
+
+  const plan = planOneClickSecrets({
+    env: params.opts.env,
+    existingSecretNames: secretList.names,
+    envVars: process.env,
+    appUrlOverride: params.opts.appUrl,
+    deployedWorkerUrl: params.deployedWorkerUrl,
+    allowKeyGeneration: params.opts.autoSecrets || !params.workerExistedBefore || params.opts.mode === 'install',
+  });
+
+  if (plan.errors.length > 0) {
+    throw new Error(plan.errors.join('\n'));
+  }
+
+  for (const item of plan.toProvision) {
+    putWorkerSecret({
+      name: item.name,
+      value: item.value,
+      env: params.opts.env,
+      resolvedConfigPath: params.resolvedConfigPath,
+    });
+    const sourceLabel =
+      item.source === 'generated'
+        ? 'auto-generated 256-bit key'
+        : item.source === 'deployed-url'
+          ? `auto-detected Worker origin (${item.value})`
+          : 'configured from environment';
+    console.log(`[secret-provision] Configured Worker secret ${item.name} (${sourceLabel}).`);
+  }
+
+  const verifiedList = listWorkerSecrets({
+    env: params.opts.env,
+    resolvedConfigPath: params.resolvedConfigPath,
+  });
+  if (!verifiedList.ok) {
+    throw new Error(
+      `Failed to confirm provisioned Worker secrets for "${params.opts.env}": ${verifiedList.stderr || 'unknown error'}`
+    );
+  }
+
+  const finalCheck = validateRemoteResourcesAndSecrets({
+    config: params.resolvedConfig,
+    expectedAccountId: process.env.CLOUDFLARE_ACCOUNT_ID?.trim() || undefined,
+    d1Databases: params.d1Databases,
+    kvNamespaces: params.kvNamespaces,
+    kvTitle: params.opts.kvTitle,
+    secretNames: verifiedList.names,
+  });
+
+  if (!finalCheck.valid) {
+    throw new Error(finalCheck.errors.join('\n'));
+  }
+
+  console.log(
+    `[secret-check] Confirmed required secrets active on "${params.opts.env}" (${verifiedList.names.join(', ') || 'none'}).`
+  );
+
+  return plan.resolvedAppUrl || params.deployedWorkerUrl;
+}
+
+function resolveAndVerifyLiveEnvironment(
+  opts: DeployCliOptions,
+  wranglerTomlPath: string,
+  allEnvs: Record<DeployEnvironment, WranglerEnvironmentConfig>
+): {
+  resolvedConfigPath: string | null;
+  resolvedConfig: WranglerEnvironmentConfig;
+  d1Databases: CloudflareD1Record[];
+  kvNamespaces: CloudflareKvRecord[];
+  workerExistedBefore: boolean;
+} {
+  let { d1Databases, kvNamespaces } = fetchRemoteCloudflareInventory();
+  const baseEnvConfig = allEnvs[opts.env];
+
+  let resolved = resolveMissingResourceIdsFromRemote({
+    config: baseEnvConfig,
+    d1Databases,
+    kvNamespaces,
+    kvTitle: opts.kvTitle,
+  });
+
+  if (opts.autoCreate && (resolved.missingD1Name || resolved.missingKvTitle)) {
+    const blockingErrors = resolved.errors.filter(
+      (msg) => !msg.startsWith(`[${opts.env}] No existing D1 database`) && !msg.startsWith(`[${opts.env}] No existing KV namespace`)
+    );
+    if (blockingErrors.length > 0) {
+      throw new Error(blockingErrors.join('\n'));
+    }
+
+    autoCreateMissingCloudflareResources({
+      missingD1Name: resolved.missingD1Name,
+      missingKvTitle: resolved.missingKvTitle,
+    });
+
+    ({ d1Databases, kvNamespaces } = fetchRemoteCloudflareInventory());
+    resolved = resolveMissingResourceIdsFromRemote({
+      config: baseEnvConfig,
+      d1Databases,
+      kvNamespaces,
+      kvTitle: opts.kvTitle,
+    });
+  }
+
+  if (resolved.errors.length > 0) {
+    throw new Error(resolved.errors.join('\n'));
+  }
+
+  const resolvedEnvs: Record<DeployEnvironment, WranglerEnvironmentConfig> = {
+    ...allEnvs,
+    [opts.env]: resolved.config,
+  };
+
+  const explicitCheck = validateExplicitResourceIds(resolved.config, { requireIds: true });
+  if (!explicitCheck.valid) {
+    throw new Error(`Cloudflare resource binding validation failed:\n  - ${explicitCheck.errors.join('\n  - ')}`);
+  }
+
+  const isolationCheck = validateEnvironmentIsolation(resolvedEnvs);
+  if (!isolationCheck.valid) {
+    throw new Error(`Environment isolation check failed:\n  - ${isolationCheck.errors.join('\n  - ')}`);
+  }
+
+  let resolvedConfigPath: string | null = null;
+  if (resolved.resolvedFromRemote) {
+    const rawToml = fs.readFileSync(wranglerTomlPath, 'utf8');
+    const updatedToml = injectResolvedResourceIdsIntoToml(rawToml, opts.env, {
+      databaseId: resolved.config.databaseId,
+      kvNamespaceId: resolved.config.kvNamespaceId,
+      projectRoot: path.dirname(wranglerTomlPath),
+    });
+    resolvedConfigPath = path.join(os.tmpdir(), `clareos-wrangler-${opts.env}-${process.pid}.toml`);
+    fs.writeFileSync(resolvedConfigPath, updatedToml, 'utf8');
+    console.log(
+      `[resource-resolve] Bound Cloudflare resources for "${opts.env}" without duplication: ` +
+        `D1(${resolved.config.databaseName})=${resolved.config.databaseId}, KV(${opts.kvTitle})=${resolved.config.kvNamespaceId}`
+    );
+  }
+
+  const secretsList = listWorkerSecrets({ env: opts.env, resolvedConfigPath });
+  let workerExistedBefore = true;
+  let secretNames: string[] | undefined;
+  const deferSecretProvisioning = opts.autoSecrets || opts.mode === 'install';
+
+  if (!secretsList.ok) {
+    if (isWorkerScriptNotFoundError(secretsList.stderr) && (deferSecretProvisioning || opts.autoCreate)) {
+      workerExistedBefore = false;
+      console.log(
+        `[secret-check] Worker "${resolved.config.workerName || 'clareos'}" is not yet deployed on Cloudflare; required secrets will be automatically provisioned right after initial Worker creation.`
+      );
+      secretNames = undefined;
+    } else {
+      if (resolvedConfigPath) fs.rmSync(resolvedConfigPath, { force: true });
+      throw new Error(
+        `Failed to inspect Worker secrets for "${opts.env}" (${secretsList.stderr || 'secret check failed'}).`
+      );
+    }
+  } else {
+    secretNames = deferSecretProvisioning ? undefined : secretsList.names;
+  }
+
+  const validation = validateRemoteResourcesAndSecrets({
+    config: resolved.config,
+    expectedAccountId: process.env.CLOUDFLARE_ACCOUNT_ID?.trim() || undefined,
+    d1Databases,
+    kvNamespaces,
+    kvTitle: opts.kvTitle,
+    secretNames,
+  });
+
+  if (!validation.valid) {
+    if (resolvedConfigPath) fs.rmSync(resolvedConfigPath, { force: true });
+    throw new Error(validation.errors.join('\n'));
+  }
+
+  console.log(
+    `[resource-check] Verified D1 (${resolved.config.databaseName} -> ${resolved.config.databaseId}), KV (APP_KV -> ${resolved.config.kvNamespaceId})${secretNames ? `, and required secret names` : ''} for "${opts.env}".`
+  );
+  return {
+    resolvedConfigPath,
+    resolvedConfig: resolved.config,
+    d1Databases,
+    kvNamespaces,
+    workerExistedBefore,
+  };
+}
+
+function syncWranglerTomlFromRemote(wranglerTomlPath: string): void {
+  const check = inspectWranglerConfig(wranglerTomlPath);
+  if (!check.exists) {
+    throw new Error('wrangler.toml not found in current working directory.');
+  }
+  const { d1Databases, kvNamespaces } = fetchRemoteCloudflareInventory();
+  let tomlText = fs.readFileSync(wranglerTomlPath, 'utf8');
+  let changed = false;
+
+  for (const envName of ['production', 'staging', 'preview'] as DeployEnvironment[]) {
+    const cfg = check.environments[envName];
+    const resolved = resolveMissingResourceIdsFromRemote({ config: cfg, d1Databases, kvNamespaces });
+    if (resolved.resolvedFromRemote) {
+      tomlText = injectResolvedResourceIdsIntoToml(tomlText, envName, {
+        databaseId: resolved.config.databaseId,
+        kvNamespaceId: resolved.config.kvNamespaceId,
+      });
+      changed = true;
+      console.log(
+        `[sync-wrangler] Updated [${envName}] -> D1=${resolved.config.databaseId}, KV=${resolved.config.kvNamespaceId}`
+      );
+    } else if (resolved.errors.length > 0) {
+      console.warn(`[sync-wrangler] Skipped [${envName}]: ${resolved.errors.join(' | ')}`);
+    } else {
+      console.log(`[sync-wrangler] [${envName}] already has explicit IDs configured.`);
+    }
+  }
+
+  if (changed) {
+    fs.writeFileSync(wranglerTomlPath, tomlText, 'utf8');
+  }
+}
+
+function printHelp(): void {
+  console.log(`ClareOS Deployment & Lifecycle Manager (Bun-first)
+
+Usage:
+  bun run deploy:one-click -- [options]
+  bun run deploy -- [options]
+  bun run deploy:setup -- [options]
+  bun run deploy:sync-ids
+
+Options:
+  --mode=<mode>         Lifecycle mode: install (default), upgrade, repair, migrate, reset
+  --profile=<profile>   Setup profile: quick (Workers Free compatible, default) or advanced (R2/Queues)
+  --env=<env>           Target environment: production (default), staging, preview
+  --db-name=<name>      Cloudflare D1 database name (default: clareos-db or clareos-db-<env>)
+  --kv-title=<title>    Cloudflare KV namespace title (default: clareos-app-kv)
+  --app-url=<origin>    Canonical HTTPS origin for APP_URL secret (defaults to deployed *.workers.dev URL)
+  --auto-secrets        Auto-generate/configure missing ENCRYPTION_KEY, SESSION_SECRET & APP_URL after deploy
+  --no-auto-secrets     Fail instead of auto-provisioning missing Worker secrets
+  --skip-build          Skip running vite build before deploying (when already built in prior step)
+  --skip-migrate        Skip remote \`wrangler d1 migrations apply\` step (not recommended with DISABLE_RUNTIME_MIGRATIONS=true)
+  --dry-run             Run local gates + Wrangler dry-run without remote mutations
+  --no-auto-create      Fail instead of auto-creating missing D1 databases or KV namespaces
+  --sync-wrangler       Query existing Cloudflare D1/KV resources and write their IDs into wrangler.toml
+  --confirm-reset       Required confirmation flag when running --mode=reset
+  --help, -h            Show this help message
+
+Required Production Secrets (auto-configured by \`deploy:one-click\` or set via \`wrangler secret put\`):
+  - ENCRYPTION_KEY      32-byte AES-256-GCM master key (e.g. \`openssl rand -base64 32\`)
+  - APP_URL             Canonical HTTPS origin (e.g. https://clareos.your-domain.com)
+  - SESSION_SECRET      Recommended HMAC-SHA256 session secret
+`);
+}
+
+function withResolvedConfigArgs(command: string[], resolvedConfigPath: string | null): string[] {
+  if (!resolvedConfigPath) return command;
+  if (command[0] === 'bunx' && command.includes('wrangler')) {
+    return [...command, '--config', resolvedConfigPath];
+  }
+  return command;
+}
+
+function runStep(
+  step: DeployPlanStep,
+  dryRun: boolean,
+  resolvedConfigPath: string | null
+): { output: string } {
+  const effectiveCommand = withResolvedConfigArgs(step.command, resolvedConfigPath);
+  const cmdStr = effectiveCommand.join(' ');
+  console.log(`\n==> [${step.id}] ${step.label}`);
+  console.log(`    $ ${cmdStr}`);
+
+  if (dryRun && step.id === 'inspect-secrets') {
+    console.log('    (skipped remote secret list in --dry-run)');
+    return { output: '' };
+  }
+  if (dryRun && (step.id === 'wrangler-whoami' || step.id === 'apply-d1-migrations')) {
+    console.log('    (skipped remote call in --dry-run)');
+    return { output: '' };
+  }
+
+  if (step.id === 'inspect-secrets') {
+    return { output: '' };
+  }
+
+  const captureOutput = step.id === 'deploy-worker' && !dryRun;
+  const result = spawnSync(effectiveCommand[0], effectiveCommand.slice(1), {
+    stdio: captureOutput ? ['inherit', 'pipe', 'pipe'] : 'inherit',
+    encoding: captureOutput ? 'utf8' : undefined,
+    shell: false,
+  });
+
+  let captured = '';
+  if (captureOutput) {
+    const out = typeof result.stdout === 'string' ? result.stdout : '';
+    const err = typeof result.stderr === 'string' ? result.stderr : '';
+    if (out) process.stdout.write(out);
+    if (err) process.stderr.write(err);
+    captured = `${out}\n${err}`.trim();
+  }
+
+  if (step.id === 'wrangler-dry-run' || (dryRun && step.id === 'deploy-worker')) {
+    fs.rmSync('/tmp/clareos-wrangler-dry-run', { recursive: true, force: true });
+  }
+
+  if (result.status !== 0) {
+    throw new Error(`Step "${step.id}" failed with exit code ${result.status ?? 'unknown'}`);
+  }
+
+  return { output: captured };
+}
+
+async function main(): Promise<void> {
+  const opts = parseDeployArgs(process.argv.slice(2));
+  if (opts.help) {
+    printHelp();
+    return;
+  }
+
+  const wranglerTomlPath = path.resolve(process.cwd(), 'wrangler.toml');
+  if (opts.syncWrangler) {
+    syncWranglerTomlFromRemote(wranglerTomlPath);
+    return;
+  }
+
+  const wranglerCheck = inspectWranglerConfig(wranglerTomlPath);
+  if (!wranglerCheck.exists) {
+    throw new Error('wrangler.toml not found in current working directory.');
+  }
+
+  const targetEnvConfig = wranglerCheck.environments[opts.env];
+  const isolation = validateEnvironmentIsolation(wranglerCheck.environments);
+  if (!isolation.valid) {
+    throw new Error(`Environment isolation check failed:\n  - ${isolation.errors.join('\n  - ')}`);
+  }
+
+  // In dry-run mode or before live Cloudflare resolution, inspect explicit IDs as warnings;
+  // live deploy/migrate steps resolve exact existing IDs (failing closed if missing or duplicated).
+  const idValidation = validateExplicitResourceIds(targetEnvConfig, {
+    requireIds: false,
+  });
+
+  console.log('ClareOS Deployment Inspection:');
+  console.log(`  Environment: ${opts.env}`);
+  console.log(`  Mode:        ${opts.mode}`);
+  console.log(`  Profile:     ${opts.profile}`);
+  console.log(
+    `  D1 Binding:  ${targetEnvConfig.hasD1 ? `configured (${targetEnvConfig.databaseName || opts.databaseName}, id=${targetEnvConfig.databaseId || 'RESOLVE_AT_DEPLOY'})` : 'MISSING'}`
+  );
+  console.log(
+    `  KV Binding:  ${targetEnvConfig.hasKv ? `configured (APP_KV, id=${targetEnvConfig.kvNamespaceId || 'RESOLVE_AT_DEPLOY'})` : 'MISSING'}`
+  );
+  console.log(`  R2 Storage:  ${targetEnvConfig.r2Enabled ? 'enabled (SOURCE_BUCKET)' : 'optional (D1/KV durable fallback active)'}`);
+  console.log(`  Queues:      ${targetEnvConfig.queuesEnabled ? 'enabled (DEPLOY_QUEUE)' : 'optional (ctx.waitUntil background mode active)'}`);
+  console.log(`  Broker:      CLAREOS_BROKER_ENABLED=${targetEnvConfig.vars.CLAREOS_BROKER_ENABLED ?? 'false'}`);
+
+  for (const w of idValidation.warnings) {
+    console.warn(`[warn] ${w}`);
+  }
+  if (!idValidation.valid) {
+    throw new Error(`Cloudflare resource binding validation failed:\n  - ${idValidation.errors.join('\n  - ')}`);
+  }
+
+  if (opts.profile === 'advanced' && (!targetEnvConfig.r2Enabled || !targetEnvConfig.queuesEnabled)) {
+    console.log(
+      '\n[note] Advanced profile selected: uncomment [[r2_buckets]] and [[queues]] in wrangler.toml when targeting Workers Paid.'
+    );
+  }
+
+  const plan = buildDeployPlan(opts);
+  let liveContext: ReturnType<typeof resolveAndVerifyLiveEnvironment> | null = null;
+  let deployedWorkerUrl: string | null = null;
+  try {
+    for (const step of plan) {
+      if (step.id === 'inspect-secrets' && !opts.dryRun) {
+        console.log(`\n==> [${step.id}] ${step.label}`);
+        liveContext = resolveAndVerifyLiveEnvironment(opts, wranglerTomlPath, wranglerCheck.environments);
+        continue;
+      }
+      const stepRes = runStep(step, opts.dryRun, liveContext?.resolvedConfigPath ?? null);
+      if (step.id === 'deploy-worker' && !opts.dryRun) {
+        deployedWorkerUrl = extractDeployedWorkerUrl(
+          stepRes.output,
+          liveContext?.resolvedConfig.workerName ?? targetEnvConfig.workerName
+        );
+      }
+    }
+
+    if (!opts.dryRun && liveContext && (opts.autoSecrets || !liveContext.workerExistedBefore || opts.mode === 'install')) {
+      const hasDeployStep = plan.some((s) => s.id === 'deploy-worker');
+      if (hasDeployStep) {
+        const verifiedUrl = await provisionAndVerifyRequiredSecrets({
+          opts,
+          resolvedConfig: liveContext.resolvedConfig,
+          resolvedConfigPath: liveContext.resolvedConfigPath,
+          d1Databases: liveContext.d1Databases,
+          kvNamespaces: liveContext.kvNamespaces,
+          deployedWorkerUrl,
+          workerExistedBefore: liveContext.workerExistedBefore,
+        });
+        if (verifiedUrl) {
+          await verifyLiveHealthEndpoint(verifiedUrl);
+        }
+      }
+    }
+  } finally {
+    if (liveContext?.resolvedConfigPath) {
+      fs.rmSync(liveContext.resolvedConfigPath, { force: true });
+    }
+  }
+
+  console.log(`\n[clareos deploy] Completed successfully (${opts.env}, mode=${opts.mode}).`);
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  main().catch((err) => {
+    console.error(`[clareos deploy] Error: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  });
+}

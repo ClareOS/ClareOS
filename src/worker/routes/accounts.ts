@@ -1,0 +1,2102 @@
+import { Hono, type Context } from 'hono';
+import { z } from 'zod';
+import {
+  CLOUDFLARE_OAUTH_AUTH_URL,
+  CloudflareApiClient,
+  CloudflareApiException,
+} from '../cloudflare-api';
+import {
+  encryptSecret,
+  generatePkcePair,
+  generateSecureToken,
+  generateUuid,
+  redactSecrets,
+  sha256Hex,
+} from '../crypto';
+import {
+  authMiddleware,
+  checkRateLimit,
+  decryptSecretWithEnv,
+  getClientIp,
+  getEncryptionKey,
+  isProductionRuntime,
+  recordAuditLog,
+  requirePermission,
+  requireVerifiedEmail,
+} from '../security';
+import { setNoncedHtmlSecurityHeaders } from '../security-headers';
+import { getAllowedHosts, isHostAllowed, resolveCanonicalAppBaseUrl } from '../trusted-proxy';
+import {
+  probeAccountPermissions,
+} from '../../integrations/cloudflare';
+import {
+  createBrokerClient,
+  resolveInstallationCredentials,
+  toBrokerCredentials,
+} from '../services/broker-installation';
+import {
+  resolveAccountToken,
+  sanitizeAccountForClient,
+  type CloudflareAccountRow,
+} from '../services/credentials';
+import { syncAccountInventory } from '../services/inventory';
+import type { AppVariables, WorkerEnv } from '../types';
+
+const accountRoutes = new Hono<{ Bindings: WorkerEnv; Variables: AppVariables }>();
+
+const connectTokenSchema = z.object({
+  accountName: z.string().min(1).max(120).optional(),
+  cfAccountId: z.string().regex(/^[a-f0-9]{32}$/i, 'Cloudflare Account ID must be a 32-character hex ID'),
+  apiToken: z.string().min(20).max(512),
+  alias: z.string().max(80).nullable().optional(),
+  labels: z.array(z.string().min(1).max(40)).max(15).optional(),
+  accountGroup: z.string().max(60).nullable().optional(),
+  isDefault: z.boolean().optional(),
+});
+
+const bulkImportSchema = z.object({
+  accounts: z
+    .array(
+      z.object({
+        accountName: z.string().min(1).max(120).optional(),
+        cfAccountId: z.string().regex(/^[a-f0-9]{32}$/i, 'Cloudflare Account ID must be 32-char hex'),
+        apiToken: z.string().min(20).max(512),
+        alias: z.string().max(80).optional(),
+        labels: z.array(z.string().min(1).max(40)).max(15).optional(),
+        accountGroup: z.string().max(60).optional(),
+      })
+    )
+    .min(1)
+    .max(50),
+  syncInventory: z.boolean().optional().default(true),
+});
+
+const oauthStartSchema = z.object({
+  redirectUri: z.string().url().optional(),
+  selectAccounts: z.boolean().optional(),
+  targetAccountId: z.string().uuid().optional(),
+});
+
+const oauthConfirmSchema = z.object({
+  pendingToken: z.string().min(16).max(256),
+  selectedCfAccountIds: z.array(z.string().regex(/^[a-f0-9]{32}$/i)).min(1).max(50),
+  targetAccountId: z.string().uuid().optional(),
+});
+
+const patchAccountSchema = z.object({
+  cfAccountId: z.string().regex(/^[a-f0-9]{32}$/i).optional(),
+  accountName: z.string().min(1).max(120).optional(),
+  apiToken: z.string().min(20).max(512).optional(),
+  alias: z.string().max(80).nullable().optional(),
+  labels: z.array(z.string().min(1).max(40)).max(15).optional(),
+  accountGroup: z.string().max(60).nullable().optional(),
+  isDefault: z.boolean().optional(),
+});
+
+const quickConnectSchema = z.object({
+  cfAccountId: z.string().regex(/^[a-f0-9]{32}$/i).optional(),
+  apiToken: z.string().min(20).max(512).optional(),
+  mode: z.enum(['auto', 'refresh', 'oauth']).optional().default('auto'),
+  redirectUri: z.string().url().optional(),
+});
+
+async function createOAuthAuthorizationFlow(
+  c: Context<{ Bindings: WorkerEnv; Variables: AppVariables }>,
+  auth: { organizationId: string; userId: string },
+  explicitRedirectUri?: string,
+  options?: { selectAccounts?: boolean; targetAccountId?: string }
+): Promise<
+  | { configured: false; redirectUri: string; scopes: string }
+  | { configured: true; url: string; redirectUri: string; scopes: string }
+> {
+  const clientId = c.env.CLOUDFLARE_OAUTH_CLIENT_ID || process.env.CLOUDFLARE_OAUTH_CLIENT_ID;
+  const scopes =
+    c.env.CLOUDFLARE_OAUTH_SCOPES ||
+    process.env.CLOUDFLARE_OAUTH_SCOPES ||
+    'openid profile email offline_access workers-platform.read workers-platform.write account:read';
+  const redirectUri = getOAuthRedirectUri(c, explicitRedirectUri);
+
+  if (!clientId) {
+    return { configured: false, redirectUri, scopes };
+  }
+
+  const state = generateSecureToken(24);
+  const stateHash = sha256Hex(state);
+  const pkce = await generatePkcePair();
+  const encKey = getEncryptionKey(c.env);
+  const encVerifier = await encryptSecret(pkce.codeVerifier, encKey, c.env.ENCRYPTION_KEY_VERSION || 'v1');
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + 10 * 60 * 1000).toISOString();
+
+  await c.env.DB.prepare(
+    `INSERT INTO oauth_states (
+      id, organization_id, user_id, state_hash, code_verifier_encrypted,
+      code_verifier_iv, redirect_uri, scopes, select_accounts, target_connection_id, expires_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(
+      generateUuid(),
+      auth.organizationId,
+      auth.userId,
+      stateHash,
+      encVerifier.ciphertext,
+      encVerifier.iv,
+      redirectUri,
+      scopes,
+      options?.selectAccounts ? 1 : 0,
+      options?.targetAccountId ?? null,
+      expiresAt,
+      now.toISOString()
+    )
+    .run();
+
+  const urlParams = new URLSearchParams({
+    client_id: clientId,
+    redirect_uri: redirectUri,
+    response_type: 'code',
+    scope: scopes,
+    state,
+    code_challenge: pkce.codeChallenge,
+    code_challenge_method: 'S256',
+  });
+
+  return {
+    configured: true,
+    url: `${CLOUDFLARE_OAUTH_AUTH_URL}?${urlParams.toString()}`,
+    redirectUri,
+    scopes,
+  };
+}
+
+function getOAuthRedirectUri(
+  c: { env: WorkerEnv; req: { url: string; raw?: Request; header: (name: string) => string | undefined } },
+  explicit?: string
+): string {
+  const canonicalBase = resolveCanonicalAppBaseUrl(c, { requireInProduction: true });
+  const envRedirect = (c.env.CLOUDFLARE_OAUTH_REDIRECT_URI || process.env.CLOUDFLARE_OAUTH_REDIRECT_URI || '').trim();
+
+  if (explicit) {
+    const parsedExplicit = new URL(explicit);
+    const expectedOrigin = new URL(canonicalBase).origin;
+    const envRedirectOrigin = envRedirect ? new URL(envRedirect).origin : null;
+    const validPath =
+      parsedExplicit.pathname === '/api/accounts/oauth/callback' ||
+      parsedExplicit.pathname === '/api/accounts/oauth/callback/' ||
+      parsedExplicit.pathname === '/api/integrations/cloudflare/callback' ||
+      parsedExplicit.pathname === '/api/integrations/cloudflare/callback/';
+    if (!validPath) {
+      throw new Error('Untrusted OAuth redirectUri');
+    }
+    const prod = isProductionRuntime(c.env);
+    const explicitlyAllowedHost =
+      getAllowedHosts(c.env).length > 0 &&
+      parsedExplicit.protocol === 'https:' &&
+      isHostAllowed(parsedExplicit.host, c.env);
+    if (prod) {
+      if (parsedExplicit.origin !== expectedOrigin && parsedExplicit.origin !== envRedirectOrigin && !explicitlyAllowedHost) {
+        throw new Error('Untrusted OAuth redirectUri');
+      }
+    } else {
+      const reqOrigin = new URL(c.req.url).origin;
+      if (
+        parsedExplicit.origin !== expectedOrigin &&
+        parsedExplicit.origin !== reqOrigin &&
+        parsedExplicit.origin !== envRedirectOrigin &&
+        !explicitlyAllowedHost
+      ) {
+        throw new Error('Untrusted OAuth redirectUri');
+      }
+    }
+    return parsedExplicit.toString();
+  }
+  if (envRedirect) {
+    const parsedEnv = new URL(envRedirect);
+    if (isProductionRuntime(c.env) && parsedEnv.protocol !== 'https:') {
+      throw new Error('CLOUDFLARE_OAUTH_REDIRECT_URI must use HTTPS in production');
+    }
+    return parsedEnv.toString();
+  }
+  return `${canonicalBase}/api/accounts/oauth/callback`;
+}
+
+accountRoutes.get('/api/accounts', authMiddleware(), requirePermission('accounts.read'), async (c) => {
+  const auth = c.get('auth');
+  const search = (c.req.query('search') || '').trim();
+  const status = (c.req.query('status') || '').trim();
+  const authType = (c.req.query('authType') || '').trim();
+  const accountGroup = (c.req.query('accountGroup') || '').trim();
+  const sortBy = c.req.query('sortBy') || 'created_at';
+  const sortOrder = c.req.query('sortOrder') === 'asc' ? 'ASC' : 'DESC';
+  const page = Math.max(1, Number(c.req.query('page') || 1));
+  const pageSize = Math.min(100, Math.max(1, Number(c.req.query('pageSize') || 25)));
+  const offset = (page - 1) * pageSize;
+
+  const allowedSortCols: Record<string, string> = {
+    account_name: 'account_name',
+    cf_account_id: 'cf_account_id',
+    status: 'status',
+    worker_count: 'worker_count',
+    last_synced_at: 'last_synced_at',
+    created_at: 'created_at',
+    account_group: 'account_group',
+  };
+  const orderCol = allowedSortCols[sortBy] || 'created_at';
+
+  const whereClauses = ['organization_id = ?'];
+  const params: unknown[] = [auth.organizationId];
+
+  if (search) {
+    whereClauses.push('(account_name LIKE ? OR cf_account_id LIKE ? OR alias LIKE ? OR account_group LIKE ?)');
+    params.push(`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`);
+  }
+  if (status) {
+    whereClauses.push('status = ?');
+    params.push(status);
+  }
+  if (authType) {
+    whereClauses.push('auth_type = ?');
+    params.push(authType);
+  }
+  if (accountGroup) {
+    whereClauses.push('account_group = ?');
+    params.push(accountGroup);
+  }
+
+  const whereSql = whereClauses.join(' AND ');
+
+  const totalRow = await c.env.DB.prepare(
+    `SELECT COUNT(*) AS total FROM cloudflare_accounts WHERE ${whereSql}`
+  )
+    .bind(...params)
+    .first<{ total: number }>();
+
+  const rows = await c.env.DB.prepare(
+    `SELECT * FROM cloudflare_accounts
+     WHERE ${whereSql}
+     ORDER BY is_default DESC, ${orderCol} ${sortOrder}
+     LIMIT ? OFFSET ?`
+  )
+    .bind(...params, pageSize, offset)
+    .all<CloudflareAccountRow>();
+
+  return c.json({
+    accounts: rows.results.map(sanitizeAccountForClient),
+    pagination: {
+      page,
+      pageSize,
+      total: totalRow?.total ?? 0,
+      totalPages: Math.max(1, Math.ceil((totalRow?.total ?? 0) / pageSize)),
+    },
+  });
+});
+
+accountRoutes.get('/api/accounts/health', authMiddleware(), requirePermission('accounts.read'), async (c) => {
+  const auth = c.get('auth');
+  const rows = await c.env.DB.prepare(
+    `SELECT * FROM cloudflare_accounts WHERE organization_id = ? ORDER BY is_default DESC, account_name ASC`
+  )
+    .bind(auth.organizationId)
+    .all<CloudflareAccountRow>();
+
+  const sanitized = rows.results.map(sanitizeAccountForClient);
+  const nowMs = Date.now();
+  const staleThresholdMs = 24 * 60 * 60 * 1000;
+
+  const summary = {
+    total: sanitized.length,
+    connected: sanitized.filter((a) => a.status === 'connected').length,
+    error: sanitized.filter((a) => a.status === 'error' || a.status === 'disconnected').length,
+    expired: sanitized.filter((a) => a.tokenHealth === 'expired').length,
+    expiringSoon: sanitized.filter((a) => a.tokenHealth === 'expiring_soon').length,
+    staleSync: sanitized.filter((a) => !a.lastSyncedAt || nowMs - new Date(a.lastSyncedAt).getTime() > staleThresholdMs).length,
+    defaultAccountId: sanitized.find((a) => a.isDefault)?.id ?? sanitized[0]?.id ?? null,
+    groups: Array.from(new Set(sanitized.map((a) => a.accountGroup).filter(Boolean))) as string[],
+  };
+
+  return c.json({ summary, accounts: sanitized });
+});
+
+accountRoutes.post('/api/accounts/token', authMiddleware(), requireVerifiedEmail('sensitive'), requirePermission('accounts.write'), async (c) => {
+  const auth = c.get('auth');
+  const ip = getClientIp(c);
+  const rl = await checkRateLimit(c.env, `acct_connect:${auth.organizationId}`, 20, 60);
+  if (rl.unavailable) {
+    return c.json({ error: 'Rate limiting service is temporarily unavailable' }, 503);
+  }
+  if (!rl.allowed) {
+    return c.json({ error: 'Rate limit exceeded for account connections' }, 429);
+  }
+
+  const body = await c.req.json().catch(() => null);
+  const parsed = connectTokenSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: 'Invalid Cloudflare account details', issues: parsed.error.flatten() }, 400);
+  }
+
+  const cfAccountId = parsed.data.cfAccountId.toLowerCase();
+  const cf = new CloudflareApiClient({ fetchFn: c.env.fetchImpl });
+
+  let verification;
+  try {
+    verification = await cf.verifyTokenAndAccount(parsed.data.apiToken, cfAccountId);
+  } catch (err) {
+    const message = redactSecrets(err instanceof Error ? err.message : 'Token verification failed');
+    const status = err instanceof CloudflareApiException && err.status >= 400 && err.status < 500 ? err.status : 400;
+    await recordAuditLog(c.env, {
+      organizationId: auth.organizationId,
+      actorUserId: auth.userId,
+      action: 'account.connect_token',
+      resourceType: 'cloudflare_account',
+      resourceId: cfAccountId,
+      status: 'failure',
+      ipAddress: ip,
+      details: { reason: message },
+    });
+    return c.json({ error: message }, status as 400 | 401 | 403);
+  }
+
+  const encKey = getEncryptionKey(c.env);
+  const keyVersion = c.env.ENCRYPTION_KEY_VERSION || 'v1';
+  const encrypted = await encryptSecret(parsed.data.apiToken, encKey, keyVersion);
+  const now = new Date().toISOString();
+  const accountName = parsed.data.accountName?.trim() || verification.account.name || cfAccountId;
+
+  const existing = await c.env.DB.prepare(
+    `SELECT id FROM cloudflare_accounts WHERE organization_id = ? AND cf_account_id = ?`
+  )
+    .bind(auth.organizationId, cfAccountId)
+    .first<{ id: string }>();
+
+  if (parsed.data.isDefault) {
+    await c.env.DB.prepare(`UPDATE cloudflare_accounts SET is_default = 0 WHERE organization_id = ?`)
+      .bind(auth.organizationId)
+      .run();
+  }
+
+  const aliasVal = parsed.data.alias !== undefined ? (parsed.data.alias?.trim() || null) : undefined;
+  const labelsVal = parsed.data.labels !== undefined ? JSON.stringify(parsed.data.labels) : undefined;
+  const groupVal = parsed.data.accountGroup !== undefined ? (parsed.data.accountGroup?.trim() || null) : undefined;
+
+  let accountId: string;
+  if (existing) {
+    accountId = existing.id;
+    await c.env.DB.prepare(
+      `UPDATE cloudflare_accounts SET
+        account_name = ?,
+        cf_account_type = ?,
+        auth_type = 'api_token',
+        status = 'connected',
+        status_message = 'Verified via Cloudflare API',
+        encrypted_api_token = ?,
+        api_token_iv = ?,
+        key_version = ?,
+        permissions_json = ?,
+        alias = COALESCE(?, alias),
+        labels_json = COALESCE(?, labels_json),
+        account_group = COALESCE(?, account_group),
+        is_default = CASE WHEN ? = 1 THEN 1 ELSE is_default END,
+        last_verified_at = ?,
+        updated_at = ?
+      WHERE id = ?`
+    )
+      .bind(
+        accountName,
+        verification.account.type ?? null,
+        encrypted.ciphertext,
+        encrypted.iv,
+        encrypted.keyVersion,
+        JSON.stringify(verification.permissions),
+        aliasVal ?? null,
+        labelsVal ?? null,
+        groupVal ?? null,
+        parsed.data.isDefault ? 1 : 0,
+        now,
+        now,
+        accountId
+      )
+      .run();
+  } else {
+    accountId = generateUuid();
+    await c.env.DB.prepare(
+      `INSERT INTO cloudflare_accounts (
+        id, organization_id, account_name, cf_account_id, cf_account_type,
+        auth_type, status, status_message, encrypted_api_token, api_token_iv,
+        key_version, permissions_json, alias, labels_json, account_group, is_default,
+        last_verified_at, created_by, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 'api_token', 'connected', 'Verified via Cloudflare API', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+      .bind(
+        accountId,
+        auth.organizationId,
+        accountName,
+        cfAccountId,
+        verification.account.type ?? null,
+        encrypted.ciphertext,
+        encrypted.iv,
+        encrypted.keyVersion,
+        JSON.stringify(verification.permissions),
+        aliasVal ?? null,
+        labelsVal ?? '[]',
+        groupVal ?? null,
+        parsed.data.isDefault ? 1 : 0,
+        now,
+        auth.userId,
+        now,
+        now
+      )
+      .run();
+  }
+
+  const row = await c.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+    .bind(accountId)
+    .first<CloudflareAccountRow>();
+
+  // Run initial inventory sync
+  if (row) {
+    await syncAccountInventory(c.env, row);
+  }
+
+  const updatedRow = await c.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+    .bind(accountId)
+    .first<CloudflareAccountRow>();
+
+  await recordAuditLog(c.env, {
+    organizationId: auth.organizationId,
+    actorUserId: auth.userId,
+    action: 'account.connect_token',
+    resourceType: 'cloudflare_account',
+    resourceId: accountId,
+    status: 'success',
+    ipAddress: ip,
+    details: { cfAccountId, permissions: verification.permissions },
+  });
+
+  return c.json({ account: updatedRow ? sanitizeAccountForClient(updatedRow) : null }, 201);
+});
+
+accountRoutes.post('/api/accounts/bulk-import', authMiddleware(), requireVerifiedEmail('sensitive'), requirePermission('accounts.write'), async (c) => {
+  const auth = c.get('auth');
+  const ip = getClientIp(c);
+  const rl = await checkRateLimit(c.env, `acct_bulk:${auth.organizationId}`, 10, 60);
+  if (rl.unavailable) {
+    return c.json({ error: 'Rate limiting service is temporarily unavailable' }, 503);
+  }
+  if (!rl.allowed) {
+    return c.json({ error: 'Rate limit exceeded for bulk account imports' }, 429);
+  }
+
+  const body = await c.req.json().catch(() => null);
+  const parsed = bulkImportSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: 'Invalid bulk import payload', issues: parsed.error.flatten() }, 400);
+  }
+
+  const cf = new CloudflareApiClient({ fetchFn: c.env.fetchImpl });
+  const encKey = getEncryptionKey(c.env);
+  const keyVersion = c.env.ENCRYPTION_KEY_VERSION || 'v1';
+
+  const results: Array<{
+    cfAccountId: string;
+    accountName?: string;
+    accountId?: string;
+    success: boolean;
+    error?: string;
+  }> = [];
+
+  for (const item of parsed.data.accounts) {
+    const cfAccountId = item.cfAccountId.toLowerCase();
+    try {
+      const verification = await cf.verifyTokenAndAccount(item.apiToken, cfAccountId);
+      const encrypted = await encryptSecret(item.apiToken, encKey, keyVersion);
+      const now = new Date().toISOString();
+      const accountName = item.accountName?.trim() || verification.account.name || cfAccountId;
+      const existing = await c.env.DB.prepare(
+        `SELECT id FROM cloudflare_accounts WHERE organization_id = ? AND cf_account_id = ?`
+      )
+        .bind(auth.organizationId, cfAccountId)
+        .first<{ id: string }>();
+
+      const acctId = existing?.id || generateUuid();
+      if (existing) {
+        await c.env.DB.prepare(
+          `UPDATE cloudflare_accounts SET
+            account_name = ?, cf_account_type = ?, auth_type = 'api_token', status = 'connected',
+            status_message = 'Verified via bulk import', encrypted_api_token = ?, api_token_iv = ?,
+            key_version = ?, permissions_json = ?,
+            alias = COALESCE(?, alias), labels_json = COALESCE(?, labels_json), account_group = COALESCE(?, account_group),
+            last_verified_at = ?, updated_at = ?
+          WHERE id = ?`
+        )
+          .bind(
+            accountName,
+            verification.account.type ?? null,
+            encrypted.ciphertext,
+            encrypted.iv,
+            encrypted.keyVersion,
+            JSON.stringify(verification.permissions),
+            item.alias?.trim() || null,
+            item.labels ? JSON.stringify(item.labels) : null,
+            item.accountGroup?.trim() || null,
+            now,
+            now,
+            acctId
+          )
+          .run();
+      } else {
+        await c.env.DB.prepare(
+          `INSERT INTO cloudflare_accounts (
+            id, organization_id, account_name, cf_account_id, cf_account_type,
+            auth_type, status, status_message, encrypted_api_token, api_token_iv,
+            key_version, permissions_json, alias, labels_json, account_group,
+            last_verified_at, created_by, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, 'api_token', 'connected', 'Verified via bulk import', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+          .bind(
+            acctId,
+            auth.organizationId,
+            accountName,
+            cfAccountId,
+            verification.account.type ?? null,
+            encrypted.ciphertext,
+            encrypted.iv,
+            encrypted.keyVersion,
+            JSON.stringify(verification.permissions),
+            item.alias?.trim() || null,
+            JSON.stringify(item.labels || []),
+            item.accountGroup?.trim() || null,
+            now,
+            auth.userId,
+            now,
+            now
+          )
+          .run();
+      }
+
+      if (parsed.data.syncInventory) {
+        const row = await c.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+          .bind(acctId)
+          .first<CloudflareAccountRow>();
+        if (row) {
+          await syncAccountInventory(c.env, row).catch(() => undefined);
+        }
+      }
+
+      results.push({ cfAccountId, accountId: acctId, accountName, success: true });
+    } catch (err) {
+      results.push({
+        cfAccountId,
+        accountName: item.accountName,
+        success: false,
+        error: redactSecrets(err instanceof Error ? err.message : 'Verification failed'),
+      });
+    }
+  }
+
+  await recordAuditLog(c.env, {
+    organizationId: auth.organizationId,
+    actorUserId: auth.userId,
+    action: 'account.bulk_import',
+    resourceType: 'cloudflare_account',
+    status: results.every((r) => r.success) ? 'success' : 'failure',
+    ipAddress: ip,
+    details: { total: results.length, succeeded: results.filter((r) => r.success).length },
+  });
+
+  return c.json({ results }, 201);
+});
+
+accountRoutes.get('/api/accounts/oauth/config', authMiddleware(), requirePermission('accounts.read'), async (c) => {
+  const clientId = c.env.CLOUDFLARE_OAUTH_CLIENT_ID || process.env.CLOUDFLARE_OAUTH_CLIENT_ID;
+  const clientSecret = c.env.CLOUDFLARE_OAUTH_CLIENT_SECRET || process.env.CLOUDFLARE_OAUTH_CLIENT_SECRET;
+  const scopes =
+    c.env.CLOUDFLARE_OAUTH_SCOPES ||
+    process.env.CLOUDFLARE_OAUTH_SCOPES ||
+    'openid profile email offline_access workers-platform.read workers-platform.write account:read';
+
+  return c.json({
+    configured: Boolean(clientId),
+    authMethod: clientSecret ? 'pkce_confidential' : 'pkce_public',
+    redirectUri: getOAuthRedirectUri(c),
+    scopes,
+  });
+});
+
+accountRoutes.post('/api/accounts/oauth/start', authMiddleware(), requireVerifiedEmail('sensitive'), requirePermission('accounts.write'), async (c) => {
+  const auth = c.get('auth');
+  const body = await c.req.json().catch(() => ({}));
+  const parsed = oauthStartSchema.safeParse(body);
+
+  let targetAccountId: string | undefined;
+  if (parsed.success && parsed.data.targetAccountId) {
+    const existingTarget = await c.env.DB.prepare(
+      `SELECT id FROM cloudflare_accounts WHERE id = ? AND organization_id = ?`
+    )
+      .bind(parsed.data.targetAccountId, auth.organizationId)
+      .first<{ id: string }>();
+    if (!existingTarget) {
+      return c.json({ error: 'Target Cloudflare account not found' }, 404);
+    }
+    targetAccountId = existingTarget.id;
+  }
+
+  let flow;
+  try {
+    flow = await createOAuthAuthorizationFlow(
+      c,
+      auth,
+      parsed.success ? parsed.data.redirectUri : undefined,
+      {
+        selectAccounts: parsed.success ? parsed.data.selectAccounts : undefined,
+        targetAccountId,
+      }
+    );
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Invalid OAuth redirectUri' }, 400);
+  }
+
+  if (!flow.configured) {
+    return c.json(
+      {
+        error:
+          'Cloudflare OAuth is not configured on this server. Set CLOUDFLARE_OAUTH_CLIENT_ID after registering a PKCE OAuth client in your Cloudflare Dashboard.',
+        configured: false,
+        redirectUri: flow.redirectUri,
+      },
+      400
+    );
+  }
+
+  return c.json({
+    url: flow.url,
+    redirectUri: flow.redirectUri,
+    scopes: flow.scopes,
+  });
+});
+
+async function upsertOAuthCloudflareAccount(params: {
+  env: WorkerEnv;
+  organizationId: string;
+  userId: string;
+  acct: { id: string; name?: string | null; type?: string | null };
+  accessToken: string;
+  encAccess: { ciphertext: string; iv: string; keyVersion: string };
+  encRefresh: { ciphertext: string; iv: string } | null;
+  expiresAt: string | null;
+  scopesStr: string;
+  redirectUri: string | null;
+  subjectEmail: string | null;
+  targetAccountRowId?: string;
+}): Promise<{ row: CloudflareAccountRow; hasWorkersRead: boolean }> {
+  const cf = new CloudflareApiClient({ fetchFn: params.env.fetchImpl });
+  const cfAccountId = params.acct.id.toLowerCase();
+  const grantedScopesList = params.scopesStr.split(/\s+/).filter(Boolean);
+
+  let hasWorkersRead = false;
+  try {
+    await cf.listWorkerScripts(params.accessToken, params.acct.id);
+    hasWorkersRead = true;
+  } catch {
+    hasWorkersRead = false;
+  }
+
+  const probe = await probeAccountPermissions(
+    params.env,
+    params.accessToken,
+    params.acct.id,
+    grantedScopesList
+  ).catch(() => null);
+
+  if (probe?.capabilities?.workers?.state === 'granted') {
+    hasWorkersRead = true;
+  }
+
+  const status = hasWorkersRead ? 'connected' : 'error';
+  const statusMessage = hasWorkersRead
+    ? 'Connected via Cloudflare OAuth'
+    : 'Account visible in OAuth grant, but Workers Scripts access was not granted for this account.';
+  const now = new Date().toISOString();
+
+  let acctId = params.targetAccountRowId;
+  if (!acctId) {
+    const existing = await params.env.DB.prepare(
+      `SELECT id FROM cloudflare_accounts WHERE organization_id = ? AND cf_account_id = ?`
+    )
+      .bind(params.organizationId, cfAccountId)
+      .first<{ id: string }>();
+    acctId = existing?.id;
+  }
+
+  if (acctId) {
+    await params.env.DB.prepare(
+      `UPDATE cloudflare_accounts SET
+        account_name = ?,
+        cf_account_type = ?,
+        auth_type = 'oauth',
+        connection_origin = 'direct',
+        status = ?,
+        status_message = ?,
+        encrypted_access_token = ?,
+        access_token_iv = ?,
+        encrypted_refresh_token = ?,
+        refresh_token_iv = ?,
+        key_version = ?,
+        token_expires_at = ?,
+        oauth_scopes = ?,
+        oauth_redirect_uri = ?,
+        granted_scopes_json = ?,
+        permission_probe_json = ?,
+        last_permission_check_at = ?,
+        oauth_subject_email = ?,
+        last_verified_at = ?,
+        updated_at = ?
+      WHERE id = ? AND organization_id = ?`
+    )
+      .bind(
+        params.acct.name || params.acct.id,
+        params.acct.type ?? null,
+        status,
+        statusMessage,
+        params.encAccess.ciphertext,
+        params.encAccess.iv,
+        params.encRefresh?.ciphertext ?? null,
+        params.encRefresh?.iv ?? null,
+        params.encAccess.keyVersion,
+        params.expiresAt,
+        params.scopesStr,
+        params.redirectUri,
+        JSON.stringify(grantedScopesList),
+        probe ? JSON.stringify(probe) : null,
+        probe ? now : null,
+        params.subjectEmail,
+        now,
+        now,
+        acctId,
+        params.organizationId
+      )
+      .run();
+  } else {
+    acctId = generateUuid();
+    await params.env.DB.prepare(
+      `INSERT INTO cloudflare_accounts (
+        id, organization_id, account_name, cf_account_id, cf_account_type,
+        auth_type, connection_origin, status, status_message,
+        encrypted_access_token, access_token_iv,
+        encrypted_refresh_token, refresh_token_iv,
+        key_version, token_expires_at, oauth_scopes, oauth_redirect_uri,
+        granted_scopes_json, permission_probe_json, last_permission_check_at,
+        oauth_subject_email, permissions_json, last_verified_at, created_by, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 'oauth', 'direct', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+      .bind(
+        acctId,
+        params.organizationId,
+        params.acct.name || params.acct.id,
+        cfAccountId,
+        params.acct.type ?? null,
+        status,
+        statusMessage,
+        params.encAccess.ciphertext,
+        params.encAccess.iv,
+        params.encRefresh?.ciphertext ?? null,
+        params.encRefresh?.iv ?? null,
+        params.encAccess.keyVersion,
+        params.expiresAt,
+        params.scopesStr,
+        params.redirectUri,
+        JSON.stringify(grantedScopesList),
+        probe ? JSON.stringify(probe) : null,
+        probe ? now : null,
+        params.subjectEmail,
+        JSON.stringify(grantedScopesList),
+        now,
+        params.userId,
+        now,
+        now
+      )
+      .run();
+  }
+
+  const row = await params.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+    .bind(acctId)
+    .first<CloudflareAccountRow>();
+
+  return { row: row!, hasWorkersRead };
+}
+
+async function handleOAuthCallback(c: Context<{ Bindings: WorkerEnv; Variables: AppVariables }>) {
+  const code = c.req.query('code');
+  const state = c.req.query('state');
+  const errorParam = c.req.query('error');
+  const errorDesc = c.req.query('error_description');
+
+  const renderPopupPayload = (payloadObj: Record<string, unknown>, title: string, heading: string, message: string) => {
+    const safeMsg = message.replace(/[<>&"']/g, (ch) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&#39;' }[ch] || ch));
+    const payload = JSON.stringify(payloadObj)
+      .replace(/</g, '\\u003c')
+      .replace(/>/g, '\\u003e')
+      .replace(/&/g, '\\u0026');
+    const nonce = generateSecureToken(16);
+    setNoncedHtmlSecurityHeaders(c, nonce);
+    return c.html(`<!doctype html>
+<html>
+  <head>
+    <title>${title}</title>
+    <style nonce="${nonce}">body{font-family:system-ui,sans-serif;padding:32px;background:#0f172a;color:#f8fafc}h2{margin-top:0}</style>
+  </head>
+  <body>
+    <h2>${heading}</h2>
+    <p>${safeMsg}</p>
+    <script nonce="${nonce}">
+      if (window.opener) {
+        window.opener.postMessage(${payload}, window.location.origin);
+        setTimeout(() => window.close(), 700);
+      }
+    </script>
+  </body>
+</html>`);
+  };
+
+  const renderPopupResult = (success: boolean, message: string, count = 0) => {
+    const safeMsg = message.replace(/[<>&"']/g, (ch) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&#39;' }[ch] || ch));
+    return renderPopupPayload(
+      {
+        type: success ? 'OAUTH_AUTH_SUCCESS' : 'OAUTH_AUTH_ERROR',
+        message: safeMsg,
+        accountsConnected: count,
+      },
+      'Cloudflare OAuth',
+      success ? 'Cloudflare Connected' : 'Authorization Failed',
+      message
+    );
+  };
+
+  if (errorParam) {
+    return renderPopupResult(false, errorDesc || errorParam);
+  }
+
+  if (!code || !state) {
+    return renderPopupResult(false, 'Missing OAuth code or state parameter.');
+  }
+
+  const stateHash = sha256Hex(state);
+  const oauthState = await c.env.DB.prepare(
+    `SELECT * FROM oauth_states WHERE state_hash = ?`
+  )
+    .bind(stateHash)
+    .first<{
+      id: string;
+      organization_id: string;
+      user_id: string;
+      code_verifier_encrypted: string;
+      code_verifier_iv: string;
+      redirect_uri: string;
+      scopes: string;
+      select_accounts?: number;
+      target_connection_id?: string | null;
+      expires_at: string;
+      consumed_at: string | null;
+    }>();
+
+  if (!oauthState || oauthState.consumed_at || new Date(oauthState.expires_at).getTime() <= Date.now()) {
+    return renderPopupResult(false, 'OAuth state is invalid, expired, or already used.');
+  }
+
+  // Mark state consumed immediately to prevent replay
+  await c.env.DB.prepare(`UPDATE oauth_states SET consumed_at = ? WHERE id = ?`)
+    .bind(new Date().toISOString(), oauthState.id)
+    .run();
+
+  const clientId = c.env.CLOUDFLARE_OAUTH_CLIENT_ID || process.env.CLOUDFLARE_OAUTH_CLIENT_ID;
+  const clientSecret = c.env.CLOUDFLARE_OAUTH_CLIENT_SECRET || process.env.CLOUDFLARE_OAUTH_CLIENT_SECRET || undefined;
+  if (!clientId) {
+    return renderPopupResult(false, 'OAuth client ID is missing on the server.');
+  }
+
+  const encKey = getEncryptionKey(c.env);
+  const codeVerifier = await decryptSecretWithEnv(
+    oauthState.code_verifier_encrypted,
+    oauthState.code_verifier_iv,
+    c.env
+  );
+
+  const cf = new CloudflareApiClient({ fetchFn: c.env.fetchImpl });
+
+  try {
+    const tokenRes = await cf.exchangeOAuthCode({
+      clientId,
+      clientSecret,
+      code,
+      redirectUri: oauthState.redirect_uri,
+      codeVerifier,
+    });
+
+    const userInfo = await cf.getOAuthUserInfo(tokenRes.access_token).catch(() => ({} as { email?: string }));
+    const { accounts } = await cf.listAccounts(tokenRes.access_token);
+
+    if (accounts.length === 0) {
+      return renderPopupResult(
+        false,
+        'OAuth succeeded, but no Cloudflare accounts were authorized by this grant. Ensure your user granted account access.'
+      );
+    }
+
+    const keyVersion = c.env.ENCRYPTION_KEY_VERSION || 'v1';
+    const encAccess = await encryptSecret(tokenRes.access_token, encKey, keyVersion);
+    const encRefresh = tokenRes.refresh_token
+      ? await encryptSecret(tokenRes.refresh_token, encKey, keyVersion)
+      : null;
+
+    const expiresAt = tokenRes.expires_in
+      ? new Date(Date.now() + tokenRes.expires_in * 1000).toISOString()
+      : null;
+    const scopesStr = tokenRes.scope || oauthState.scopes;
+
+    let targetAccountRow: CloudflareAccountRow | null = null;
+    let accountsToProcess = accounts;
+    if (oauthState.target_connection_id) {
+      targetAccountRow = await c.env.DB.prepare(
+        `SELECT * FROM cloudflare_accounts WHERE id = ? AND organization_id = ?`
+      )
+        .bind(oauthState.target_connection_id, oauthState.organization_id)
+        .first<CloudflareAccountRow>();
+
+      if (!targetAccountRow) {
+        return renderPopupResult(false, 'Target ClareOS account could not be found.');
+      }
+
+      const matchedTarget = accounts.find(
+        (a) => a.id.toLowerCase() === targetAccountRow!.cf_account_id.toLowerCase()
+      );
+      if (!matchedTarget) {
+        return renderPopupResult(
+          false,
+          'Cloudflare account mismatch: authorized grant does not cover the selected ClareOS account.'
+        );
+      }
+      accountsToProcess = [matchedTarget];
+    } else if (oauthState.select_accounts === 1) {
+      const pendingToken = generateSecureToken(24);
+      const pendingExpiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+      const nowIso = new Date().toISOString();
+
+      await c.env.DB.prepare(
+        `INSERT INTO cloudflare_oauth_pending (
+          id, organization_id, user_id, token_hash,
+          encrypted_access_token, access_token_iv,
+          encrypted_refresh_token, refresh_token_iv,
+          key_version, token_expires_at, scopes, oauth_redirect_uri,
+          subject_email, accounts_json, expires_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+        .bind(
+          generateUuid(),
+          oauthState.organization_id,
+          oauthState.user_id,
+          sha256Hex(pendingToken),
+          encAccess.ciphertext,
+          encAccess.iv,
+          encRefresh?.ciphertext ?? null,
+          encRefresh?.iv ?? null,
+          keyVersion,
+          expiresAt,
+          scopesStr,
+          oauthState.redirect_uri,
+          userInfo.email ?? null,
+          JSON.stringify(accounts.map((a) => ({ id: a.id, name: a.name || a.id, type: a.type ?? null }))),
+          pendingExpiresAt,
+          nowIso
+        )
+        .run();
+
+      return renderPopupPayload(
+        {
+          type: 'OAUTH_SELECT_ACCOUNTS',
+          provider: 'cloudflare',
+          pendingToken,
+          accounts: accounts.map((a) => ({ id: a.id, name: a.name || a.id, type: a.type ?? null })),
+          scopes: scopesStr,
+          subjectEmail: userInfo.email ?? null,
+        },
+        'Select Cloudflare Accounts',
+        'Select Cloudflare Accounts',
+        `Authorized ${accounts.length} Cloudflare account(s). Return to ClareOS to confirm which account(s) to connect.`
+      );
+    }
+
+    let connectedCount = 0;
+    for (const acct of accountsToProcess) {
+      const { hasWorkersRead } = await upsertOAuthCloudflareAccount({
+        env: c.env,
+        organizationId: oauthState.organization_id,
+        userId: oauthState.user_id,
+        acct,
+        accessToken: tokenRes.access_token,
+        encAccess: { ...encAccess, keyVersion },
+        encRefresh,
+        expiresAt,
+        scopesStr,
+        redirectUri: oauthState.redirect_uri,
+        subjectEmail: userInfo.email ?? null,
+        targetAccountRowId: targetAccountRow?.id,
+      });
+
+      if (hasWorkersRead) {
+        connectedCount++;
+      }
+    }
+
+    await recordAuditLog(c.env, {
+      organizationId: oauthState.organization_id,
+      actorUserId: oauthState.user_id,
+      action: 'account.connect_oauth',
+      resourceType: 'cloudflare_account',
+      status: 'success',
+      details: { accountsCount: accountsToProcess.length, connectedCount },
+    });
+
+    return renderPopupResult(
+      true,
+      `Authorized ${connectedCount} of ${accountsToProcess.length} Cloudflare account(s). You may close this window.`,
+      connectedCount
+    );
+  } catch (err) {
+    const msg = redactSecrets(err instanceof Error ? err.message : 'OAuth exchange failed');
+    return renderPopupResult(false, msg);
+  }
+}
+
+accountRoutes.get('/api/accounts/oauth/callback', handleOAuthCallback);
+accountRoutes.get('/api/accounts/oauth/callback/', handleOAuthCallback);
+
+accountRoutes.get('/api/accounts/oauth/pending/:token', authMiddleware(), requirePermission('accounts.read'), async (c) => {
+  const auth = c.get('auth');
+  const token = c.req.param('token') || '';
+  if (!token) {
+    return c.json({ error: 'Pending OAuth token is required' }, 400);
+  }
+
+  const row = await c.env.DB.prepare(
+    `SELECT * FROM cloudflare_oauth_pending WHERE token_hash = ? AND organization_id = ?`
+  )
+    .bind(sha256Hex(token), auth.organizationId)
+    .first<{
+      id: string;
+      accounts_json: string;
+      subject_email: string | null;
+      scopes: string;
+      expires_at: string;
+      consumed_at: string | null;
+    }>();
+
+  if (!row || row.consumed_at || new Date(row.expires_at).getTime() <= Date.now()) {
+    return c.json({ error: 'Pending Cloudflare OAuth selection is invalid or expired' }, 404);
+  }
+
+  let accounts: Array<{ id: string; name: string; type?: string | null }> = [];
+  try {
+    accounts = JSON.parse(row.accounts_json || '[]');
+  } catch {
+    accounts = [];
+  }
+
+  return c.json({
+    pendingToken: token,
+    accounts,
+    subjectEmail: row.subject_email,
+    scopes: row.scopes,
+    expiresAt: row.expires_at,
+  });
+});
+
+accountRoutes.post('/api/accounts/oauth/confirm', authMiddleware(), requireVerifiedEmail('sensitive'), requirePermission('accounts.write'), async (c) => {
+  const auth = c.get('auth');
+  const body = await c.req.json().catch(() => null);
+  const parsed = oauthConfirmSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: 'Invalid OAuth account selection payload', issues: parsed.error.flatten() }, 400);
+  }
+
+  const tokenHash = sha256Hex(parsed.data.pendingToken);
+  const nowIso = new Date().toISOString();
+  const pendingPreview = await c.env.DB.prepare(
+    `SELECT * FROM cloudflare_oauth_pending
+     WHERE token_hash = ? AND organization_id = ? AND consumed_at IS NULL AND expires_at > ?`
+  )
+    .bind(tokenHash, auth.organizationId, nowIso)
+    .first<{
+      id: string;
+      organization_id: string;
+      user_id: string;
+      encrypted_access_token: string;
+      access_token_iv: string;
+      encrypted_refresh_token: string | null;
+      refresh_token_iv: string | null;
+      key_version: string;
+      token_expires_at: string | null;
+      scopes: string;
+      oauth_redirect_uri: string | null;
+      subject_email: string | null;
+      accounts_json: string;
+      expires_at: string;
+      consumed_at: string | null;
+    }>();
+
+  if (!pendingPreview) {
+    return c.json({ error: 'Pending Cloudflare OAuth selection is invalid, expired, or already used' }, 404);
+  }
+
+  let authorizedAccounts: Array<{ id: string; name?: string | null; type?: string | null }> = [];
+  try {
+    authorizedAccounts = JSON.parse(pendingPreview.accounts_json || '[]');
+  } catch {
+    authorizedAccounts = [];
+  }
+
+  const wantedIds = new Set(parsed.data.selectedCfAccountIds.map((x) => x.toLowerCase()));
+  const chosenAccounts = authorizedAccounts.filter((a) => wantedIds.has(a.id.toLowerCase()));
+  if (chosenAccounts.length === 0) {
+    return c.json({ error: 'None of the selected Cloudflare accounts were authorized by this OAuth grant' }, 400);
+  }
+
+  let targetRow: CloudflareAccountRow | null = null;
+  if (parsed.data.targetAccountId) {
+    targetRow = await c.env.DB.prepare(
+      `SELECT * FROM cloudflare_accounts WHERE id = ? AND organization_id = ?`
+    )
+      .bind(parsed.data.targetAccountId, auth.organizationId)
+      .first<CloudflareAccountRow>();
+
+    if (!targetRow) {
+      return c.json({ error: 'Target Cloudflare account not found' }, 404);
+    }
+
+    if (
+      chosenAccounts.length !== 1 ||
+      chosenAccounts[0].id.toLowerCase() !== targetRow.cf_account_id.toLowerCase()
+    ) {
+      return c.json(
+        {
+          error: 'Cloudflare account mismatch: selected account does not match the target ClareOS account.',
+          code: 'CLOUDFLARE_ACCOUNT_MISMATCH',
+        },
+        409
+      );
+    }
+  }
+
+  const consumed = await c.env.DB.prepare(
+    `UPDATE cloudflare_oauth_pending
+     SET consumed_at = ?
+     WHERE id = ? AND organization_id = ? AND consumed_at IS NULL AND expires_at > ?
+     RETURNING *`
+  )
+    .bind(nowIso, pendingPreview.id, auth.organizationId, nowIso)
+    .first<typeof pendingPreview>();
+
+  if (!consumed) {
+    return c.json({ error: 'Pending Cloudflare OAuth selection was already consumed or expired' }, 404);
+  }
+
+  const accessToken = await decryptSecretWithEnv(
+    consumed.encrypted_access_token,
+    consumed.access_token_iv,
+    c.env
+  );
+
+  await c.env.DB.prepare(
+    `UPDATE cloudflare_oauth_pending
+     SET encrypted_access_token = '[CONSUMED]', encrypted_refresh_token = NULL
+     WHERE id = ?`
+  )
+    .bind(consumed.id)
+    .run();
+
+  const encAccess = {
+    ciphertext: consumed.encrypted_access_token,
+    iv: consumed.access_token_iv,
+    keyVersion: consumed.key_version || (c.env.ENCRYPTION_KEY_VERSION || 'v1'),
+  };
+  const encRefresh =
+    consumed.encrypted_refresh_token && consumed.refresh_token_iv
+      ? { ciphertext: consumed.encrypted_refresh_token, iv: consumed.refresh_token_iv }
+      : null;
+
+  const upsertedRows: CloudflareAccountRow[] = [];
+  for (const acct of chosenAccounts) {
+    const { row } = await upsertOAuthCloudflareAccount({
+      env: c.env,
+      organizationId: auth.organizationId,
+      userId: auth.userId,
+      acct,
+      accessToken,
+      encAccess,
+      encRefresh,
+      expiresAt: consumed.token_expires_at,
+      scopesStr: consumed.scopes,
+      redirectUri: consumed.oauth_redirect_uri,
+      subjectEmail: consumed.subject_email,
+      targetAccountRowId: targetRow?.id,
+    });
+    upsertedRows.push(row);
+  }
+
+  await recordAuditLog(c.env, {
+    organizationId: auth.organizationId,
+    actorUserId: auth.userId,
+    action: 'account.connect_oauth_confirm',
+    resourceType: 'cloudflare_account',
+    status: 'success',
+    ipAddress: getClientIp(c),
+    details: { connectedCount: upsertedRows.length, cfAccountIds: chosenAccounts.map((a) => a.id) },
+  });
+
+  return c.json(
+    {
+      connectedCount: upsertedRows.length,
+      accounts: upsertedRows.map((r) => ({
+        ...sanitizeAccountForClient(r),
+        cf_account_id: r.cf_account_id,
+        permission_probe_json: r.permission_probe_json ?? null,
+      })),
+    },
+    201
+  );
+});
+
+accountRoutes.get('/api/accounts/:id', authMiddleware(), requirePermission('accounts.read'), async (c) => {
+  const auth = c.get('auth');
+  const id = c.req.param('id');
+  const row = await c.env.DB.prepare(
+    `SELECT * FROM cloudflare_accounts WHERE id = ? AND organization_id = ?`
+  )
+    .bind(id, auth.organizationId)
+    .first<CloudflareAccountRow>();
+
+  if (!row) {
+    return c.json({ error: 'Cloudflare account not found' }, 404);
+  }
+  return c.json({ account: sanitizeAccountForClient(row) });
+});
+
+accountRoutes.post('/api/accounts/:id/test', authMiddleware(), requireVerifiedEmail('sensitive'), requirePermission('accounts.write'), async (c) => {
+  const auth = c.get('auth');
+  const id = c.req.param('id');
+  const row = await c.env.DB.prepare(
+    `SELECT * FROM cloudflare_accounts WHERE id = ? AND organization_id = ?`
+  )
+    .bind(id, auth.organizationId)
+    .first<CloudflareAccountRow>();
+
+  if (!row) {
+    return c.json({ error: 'Cloudflare account not found' }, 404);
+  }
+
+  const cf = new CloudflareApiClient({ fetchFn: c.env.fetchImpl });
+  const now = new Date().toISOString();
+
+  try {
+    const token = await resolveAccountToken(c.env, row);
+    const verification = await cf.verifyTokenAndAccount(token, row.cf_account_id);
+    await c.env.DB.prepare(
+      `UPDATE cloudflare_accounts SET
+        status = 'connected',
+        status_message = 'Connection verified',
+        permissions_json = ?,
+        last_verified_at = ?,
+        updated_at = ?
+      WHERE id = ?`
+    )
+      .bind(JSON.stringify(verification.permissions), now, now, row.id)
+      .run();
+
+    const updated = await c.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+      .bind(row.id)
+      .first<CloudflareAccountRow>();
+
+    return c.json({
+      success: true,
+      permissions: verification.permissions,
+      account: updated ? sanitizeAccountForClient(updated) : null,
+    });
+  } catch (err) {
+    const msg = redactSecrets(err instanceof Error ? err.message : 'Verification failed');
+    await c.env.DB.prepare(
+      `UPDATE cloudflare_accounts SET status = 'error', status_message = ?, updated_at = ? WHERE id = ?`
+    )
+      .bind(msg, now, row.id)
+      .run();
+
+    return c.json({ success: false, error: msg }, 400);
+  }
+});
+
+accountRoutes.post('/api/accounts/:id/quick-connect', authMiddleware(), requireVerifiedEmail('sensitive'), requirePermission('accounts.write'), async (c) => {
+  const auth = c.get('auth');
+  const ip = getClientIp(c);
+  const rl = await checkRateLimit(c.env, `acct_quick_connect:${auth.organizationId}:${auth.userId}`, 20, 60);
+  if (rl.unavailable) {
+    return c.json({ error: 'Rate limiting service is temporarily unavailable' }, 503);
+  }
+  if (!rl.allowed) {
+    return c.json({ error: 'Rate limit exceeded for quick connect' }, 429);
+  }
+
+  const id = c.req.param('id');
+  const row = await c.env.DB.prepare(
+    `SELECT * FROM cloudflare_accounts WHERE id = ? AND organization_id = ?`
+  )
+    .bind(id, auth.organizationId)
+    .first<CloudflareAccountRow>();
+
+  if (!row) {
+    return c.json({ error: 'Cloudflare account not found' }, 404);
+  }
+
+  const rawBody = await c.req.json().catch(() => ({}));
+  const parsed = quickConnectSchema.safeParse(rawBody ?? {});
+  if (!parsed.success) {
+    return c.json({ error: 'Invalid quick connect request', issues: parsed.error.flatten() }, 400);
+  }
+
+  const { cfAccountId, apiToken, mode, redirectUri: explicitRedirectUri } = parsed.data;
+  if (cfAccountId && cfAccountId.toLowerCase() !== row.cf_account_id.toLowerCase()) {
+    return c.json(
+      {
+        error: 'Cloudflare account mismatch: cfAccountId does not match this ClareOS account.',
+        code: 'CLOUDFLARE_ACCOUNT_MISMATCH',
+      },
+      409
+    );
+  }
+
+  const clientId = c.env.CLOUDFLARE_OAUTH_CLIENT_ID || process.env.CLOUDFLARE_OAUTH_CLIENT_ID;
+  const clientSecret = c.env.CLOUDFLARE_OAUTH_CLIENT_SECRET || process.env.CLOUDFLARE_OAUTH_CLIENT_SECRET || undefined;
+  const oauthConfigured = Boolean(clientId);
+  const cf = new CloudflareApiClient({ fetchFn: c.env.fetchImpl });
+  const now = new Date().toISOString();
+
+  // Explicit OAuth re-authentication request for any account
+  if (mode === 'oauth' && !apiToken) {
+    let flow;
+    try {
+      flow = await createOAuthAuthorizationFlow(c, auth, explicitRedirectUri, {
+        targetAccountId: row.id,
+      });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : 'Invalid OAuth redirectUri' }, 400);
+    }
+    if (!flow.configured) {
+      return c.json(
+        {
+          error: 'Cloudflare OAuth is not configured on this server. Provide an API token to reconnect this account.',
+          oauthConfigured: false,
+        },
+        400
+      );
+    }
+    await recordAuditLog(c.env, {
+      organizationId: auth.organizationId,
+      actorUserId: auth.userId,
+      action: 'account.quick_connect_oauth_start',
+      resourceType: 'cloudflare_account',
+      resourceId: row.id,
+      status: 'success',
+      ipAddress: ip,
+      details: { cfAccountId: row.cf_account_id },
+    });
+    return c.json({
+      mode: 'reauth_oauth',
+      success: true,
+      oauthConfigured: true,
+      url: flow.url,
+      redirectUri: flow.redirectUri,
+      scopes: flow.scopes,
+      message: 'Authorize in the Cloudflare OAuth window to refresh access for this account.',
+      account: sanitizeAccountForClient(row),
+    });
+  }
+
+  // Re-authenticate with a replacement API token
+  if (apiToken) {
+    try {
+      const verification = await cf.verifyTokenAndAccount(apiToken, row.cf_account_id);
+      const enc = await encryptSecret(
+        apiToken,
+        getEncryptionKey(c.env),
+        c.env.ENCRYPTION_KEY_VERSION || 'v1'
+      );
+      await c.env.DB.prepare(
+        `UPDATE cloudflare_accounts SET
+          auth_type = 'api_token',
+          status = 'connected',
+          status_message = 'Re-authenticated via Quick Connect',
+          encrypted_api_token = ?,
+          api_token_iv = ?,
+          key_version = ?,
+          permissions_json = ?,
+          last_verified_at = ?,
+          updated_at = ?
+        WHERE id = ? AND organization_id = ?`
+      )
+        .bind(
+          enc.ciphertext,
+          enc.iv,
+          enc.keyVersion,
+          JSON.stringify(verification.permissions),
+          now,
+          now,
+          row.id,
+          auth.organizationId
+        )
+        .run();
+
+      const updated = await c.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+        .bind(row.id)
+        .first<CloudflareAccountRow>();
+
+      await recordAuditLog(c.env, {
+        organizationId: auth.organizationId,
+        actorUserId: auth.userId,
+        action: 'account.quick_connect_token',
+        resourceType: 'cloudflare_account',
+        resourceId: row.id,
+        status: 'success',
+        ipAddress: ip,
+        details: { cfAccountId: row.cf_account_id, permissions: verification.permissions },
+      });
+
+      return c.json({
+        mode: 'reauthenticated',
+        success: true,
+        oauthConfigured,
+        permissions: verification.permissions,
+        message: 'API token verified and rotated via Quick Connect.',
+        account: updated ? sanitizeAccountForClient(updated) : null,
+      });
+    } catch (err) {
+      const msg = redactSecrets(err instanceof Error ? err.message : 'Token verification failed');
+      const status = err instanceof CloudflareApiException && err.status >= 400 && err.status < 500 ? err.status : 400;
+      await c.env.DB.prepare(
+        `UPDATE cloudflare_accounts SET status = 'error', status_message = ?, updated_at = ? WHERE id = ? AND organization_id = ?`
+      )
+        .bind(msg, now, row.id, auth.organizationId)
+        .run();
+      await recordAuditLog(c.env, {
+        organizationId: auth.organizationId,
+        actorUserId: auth.userId,
+        action: 'account.quick_connect_token',
+        resourceType: 'cloudflare_account',
+        resourceId: row.id,
+        status: 'failure',
+        ipAddress: ip,
+        details: { cfAccountId: row.cf_account_id, reason: msg },
+      });
+      return c.json({ success: false, error: msg, oauthConfigured }, status as 400 | 401 | 403);
+    }
+  }
+
+  // OAuth account: attempt silent refresh token exchange first, then fall back to PKCE re-authorization URL
+  if (row.auth_type === 'oauth') {
+    if (oauthConfigured && clientId && row.encrypted_refresh_token && row.refresh_token_iv) {
+      try {
+        const refreshToken = await decryptSecretWithEnv(row.encrypted_refresh_token, row.refresh_token_iv, c.env);
+        const refreshed = await cf.refreshOAuthToken({ clientId, clientSecret, refreshToken });
+        await cf.listWorkerScripts(refreshed.access_token, row.cf_account_id);
+
+        const encKey = getEncryptionKey(c.env);
+        const keyVersion = c.env.ENCRYPTION_KEY_VERSION || 'v1';
+        const encAccess = await encryptSecret(refreshed.access_token, encKey, keyVersion);
+        const encRefresh = refreshed.refresh_token
+          ? await encryptSecret(refreshed.refresh_token, encKey, keyVersion)
+          : null;
+        const newExpiresAt = refreshed.expires_in
+          ? new Date(Date.now() + refreshed.expires_in * 1000).toISOString()
+          : row.token_expires_at;
+
+        await c.env.DB.prepare(
+          `UPDATE cloudflare_accounts SET
+            encrypted_access_token = ?,
+            access_token_iv = ?,
+            encrypted_refresh_token = COALESCE(?, encrypted_refresh_token),
+            refresh_token_iv = COALESCE(?, refresh_token_iv),
+            key_version = ?,
+            token_expires_at = ?,
+            status = 'connected',
+            status_message = 'OAuth token refreshed via Quick Connect',
+            last_verified_at = ?,
+            updated_at = ?
+          WHERE id = ? AND organization_id = ?`
+        )
+          .bind(
+            encAccess.ciphertext,
+            encAccess.iv,
+            encRefresh?.ciphertext ?? null,
+            encRefresh?.iv ?? null,
+            keyVersion,
+            newExpiresAt,
+            now,
+            now,
+            row.id,
+            auth.organizationId
+          )
+          .run();
+
+        const updated = await c.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+          .bind(row.id)
+          .first<CloudflareAccountRow>();
+
+        await recordAuditLog(c.env, {
+          organizationId: auth.organizationId,
+          actorUserId: auth.userId,
+          action: 'account.quick_connect_refresh',
+          resourceType: 'cloudflare_account',
+          resourceId: row.id,
+          status: 'success',
+          ipAddress: ip,
+          details: { cfAccountId: row.cf_account_id },
+        });
+
+        return c.json({
+          mode: 'refreshed',
+          success: true,
+          oauthConfigured: true,
+          message: 'Cloudflare OAuth token refreshed and verified.',
+          account: updated ? sanitizeAccountForClient(updated) : null,
+        });
+      } catch (err) {
+        const msg = redactSecrets(err instanceof Error ? err.message : 'OAuth refresh failed');
+        await c.env.DB.prepare(
+          `UPDATE cloudflare_accounts SET status = 'expired', status_message = ?, updated_at = ? WHERE id = ? AND organization_id = ?`
+        )
+          .bind(msg, now, row.id, auth.organizationId)
+          .run();
+      }
+    }
+
+    if (oauthConfigured) {
+      let flow;
+      try {
+        flow = await createOAuthAuthorizationFlow(c, auth, explicitRedirectUri, {
+          targetAccountId: row.id,
+        });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : 'Invalid OAuth redirectUri' }, 400);
+      }
+      if (flow.configured) {
+        const updated = await c.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+          .bind(row.id)
+          .first<CloudflareAccountRow>();
+        return c.json({
+          mode: 'reauth_oauth',
+          success: false,
+          oauthConfigured: true,
+          url: flow.url,
+          redirectUri: flow.redirectUri,
+          scopes: flow.scopes,
+          message: 'OAuth refresh unavailable or expired. Re-authorize with Cloudflare.',
+          account: updated ? sanitizeAccountForClient(updated) : sanitizeAccountForClient(row),
+        });
+      }
+    }
+
+    const updated = await c.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+      .bind(row.id)
+      .first<CloudflareAccountRow>();
+    return c.json({
+      mode: 'reauth_required',
+      success: false,
+      oauthConfigured: false,
+      message: 'Cloudflare OAuth client credentials are not configured on the server. Paste a scoped API token to reconnect this account.',
+      account: updated ? sanitizeAccountForClient(updated) : sanitizeAccountForClient(row),
+    });
+  }
+
+  // API token account without replacement token supplied: verify current token
+  try {
+    const token = await resolveAccountToken(c.env, row);
+    const verification = await cf.verifyTokenAndAccount(token, row.cf_account_id);
+    await c.env.DB.prepare(
+      `UPDATE cloudflare_accounts SET
+        status = 'connected',
+        status_message = 'Credentials verified via Quick Connect',
+        permissions_json = ?,
+        last_verified_at = ?,
+        updated_at = ?
+      WHERE id = ? AND organization_id = ?`
+    )
+      .bind(JSON.stringify(verification.permissions), now, now, row.id, auth.organizationId)
+      .run();
+
+    const updated = await c.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+      .bind(row.id)
+      .first<CloudflareAccountRow>();
+
+    await recordAuditLog(c.env, {
+      organizationId: auth.organizationId,
+      actorUserId: auth.userId,
+      action: 'account.quick_connect_verify',
+      resourceType: 'cloudflare_account',
+      resourceId: row.id,
+      status: 'success',
+      ipAddress: ip,
+      details: { cfAccountId: row.cf_account_id, permissions: verification.permissions },
+    });
+
+    return c.json({
+      mode: 'verified',
+      success: true,
+      oauthConfigured,
+      permissions: verification.permissions,
+      message: 'Existing API token verified successfully.',
+      account: updated ? sanitizeAccountForClient(updated) : null,
+    });
+  } catch (err) {
+    const msg = redactSecrets(err instanceof Error ? err.message : 'Verification failed');
+    await c.env.DB.prepare(
+      `UPDATE cloudflare_accounts SET status = 'error', status_message = ?, updated_at = ? WHERE id = ? AND organization_id = ?`
+    )
+      .bind(msg, now, row.id, auth.organizationId)
+      .run();
+
+    const updated = await c.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+      .bind(row.id)
+      .first<CloudflareAccountRow>();
+
+    await recordAuditLog(c.env, {
+      organizationId: auth.organizationId,
+      actorUserId: auth.userId,
+      action: 'account.quick_connect_verify',
+      resourceType: 'cloudflare_account',
+      resourceId: row.id,
+      status: 'failure',
+      ipAddress: ip,
+      details: { cfAccountId: row.cf_account_id, reason: msg },
+    });
+
+    return c.json({
+      mode: 'reauth_required',
+      success: false,
+      error: msg,
+      oauthConfigured,
+      message: 'Stored API token failed verification. Provide a replacement API token or switch to Cloudflare OAuth.',
+      account: updated ? sanitizeAccountForClient(updated) : sanitizeAccountForClient(row),
+    });
+  }
+});
+
+accountRoutes.post('/api/accounts/:id/sync', authMiddleware(), requireVerifiedEmail('sensitive'), requirePermission('accounts.write'), async (c) => {
+  const auth = c.get('auth');
+  const id = c.req.param('id');
+  const row = await c.env.DB.prepare(
+    `SELECT * FROM cloudflare_accounts WHERE id = ? AND organization_id = ?`
+  )
+    .bind(id, auth.organizationId)
+    .first<CloudflareAccountRow>();
+
+  if (!row) {
+    return c.json({ error: 'Cloudflare account not found' }, 404);
+  }
+
+  const result = await syncAccountInventory(c.env, row);
+  await recordAuditLog(c.env, {
+    organizationId: auth.organizationId,
+    actorUserId: auth.userId,
+    action: 'account.sync',
+    resourceType: 'cloudflare_account',
+    resourceId: row.id,
+    status: result.success ? 'success' : 'failure',
+    ipAddress: getClientIp(c),
+    details: { scriptsCount: result.scriptsCount, error: result.error },
+  });
+
+  return c.json({ result }, result.success ? 200 : 502);
+});
+
+accountRoutes.patch('/api/accounts/:id', authMiddleware(), requireVerifiedEmail('sensitive'), requirePermission('accounts.write'), async (c) => {
+  const auth = c.get('auth');
+  const id = c.req.param('id');
+  const row = await c.env.DB.prepare(
+    `SELECT * FROM cloudflare_accounts WHERE id = ? AND organization_id = ?`
+  )
+    .bind(id, auth.organizationId)
+    .first<CloudflareAccountRow>();
+
+  if (!row) {
+    return c.json({ error: 'Cloudflare account not found' }, 404);
+  }
+
+  const body = await c.req.json().catch(() => null);
+  const parsed = patchAccountSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: 'Invalid update payload', issues: parsed.error.flatten() }, 400);
+  }
+
+  if (parsed.data.cfAccountId && parsed.data.cfAccountId.toLowerCase() !== row.cf_account_id.toLowerCase()) {
+    return c.json(
+      {
+        error: 'Cloudflare account mismatch: cfAccountId cannot be changed to a different Cloudflare account.',
+        code: 'CLOUDFLARE_ACCOUNT_MISMATCH',
+      },
+      409
+    );
+  }
+
+  const now = new Date().toISOString();
+
+  if (parsed.data.isDefault === true) {
+    await c.env.DB.prepare(`UPDATE cloudflare_accounts SET is_default = 0 WHERE organization_id = ?`)
+      .bind(auth.organizationId)
+      .run();
+  }
+
+  if (parsed.data.apiToken) {
+    const cf = new CloudflareApiClient({ fetchFn: c.env.fetchImpl });
+    const verification = await cf.verifyTokenAndAccount(parsed.data.apiToken, row.cf_account_id);
+    const enc = await encryptSecret(
+      parsed.data.apiToken,
+      getEncryptionKey(c.env),
+      c.env.ENCRYPTION_KEY_VERSION || 'v1'
+    );
+
+    await c.env.DB.prepare(
+      `UPDATE cloudflare_accounts SET
+        account_name = COALESCE(?, account_name),
+        auth_type = 'api_token',
+        status = 'connected',
+        status_message = 'API token rotated and verified',
+        encrypted_api_token = ?,
+        api_token_iv = ?,
+        key_version = ?,
+        permissions_json = ?,
+        last_verified_at = ?,
+        updated_at = ?
+      WHERE id = ?`
+    )
+      .bind(
+        parsed.data.accountName?.trim() ?? null,
+        enc.ciphertext,
+        enc.iv,
+        enc.keyVersion,
+        JSON.stringify(verification.permissions),
+        now,
+        now,
+        row.id
+      )
+      .run();
+  }
+
+  const updates: string[] = ['updated_at = ?'];
+  const vals: unknown[] = [now];
+  if (parsed.data.accountName !== undefined && !parsed.data.apiToken) {
+    updates.push('account_name = ?');
+    vals.push(parsed.data.accountName.trim());
+  }
+  if (parsed.data.alias !== undefined) {
+    updates.push('alias = ?');
+    vals.push(parsed.data.alias?.trim() || null);
+  }
+  if (parsed.data.labels !== undefined) {
+    updates.push('labels_json = ?');
+    vals.push(JSON.stringify(parsed.data.labels));
+  }
+  if (parsed.data.accountGroup !== undefined) {
+    updates.push('account_group = ?');
+    vals.push(parsed.data.accountGroup?.trim() || null);
+  }
+  if (parsed.data.isDefault !== undefined) {
+    updates.push('is_default = ?');
+    vals.push(parsed.data.isDefault ? 1 : 0);
+  }
+
+  if (updates.length > 1) {
+    await c.env.DB.prepare(
+      `UPDATE cloudflare_accounts SET ${updates.join(', ')} WHERE id = ? AND organization_id = ?`
+    )
+      .bind(...vals, row.id, auth.organizationId)
+      .run();
+  }
+
+  const updated = await c.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+    .bind(row.id)
+    .first<CloudflareAccountRow>();
+
+  return c.json({ account: updated ? sanitizeAccountForClient(updated) : null });
+});
+
+accountRoutes.post('/api/accounts/:id/permissions/recheck', authMiddleware(), requireVerifiedEmail('sensitive'), requirePermission('accounts.write'), async (c) => {
+  const auth = c.get('auth');
+  const id = c.req.param('id');
+  const row = await c.env.DB.prepare(
+    `SELECT * FROM cloudflare_accounts WHERE id = ? AND organization_id = ?`
+  )
+    .bind(id, auth.organizationId)
+    .first<CloudflareAccountRow>();
+
+  if (!row) {
+    return c.json({ error: 'Cloudflare account not found' }, 404);
+  }
+
+  const now = new Date().toISOString();
+  let token: string;
+  try {
+    token = await resolveAccountToken(c.env, row);
+  } catch (err) {
+    const msg = redactSecrets(err instanceof Error ? err.message : 'Token unavailable');
+    await c.env.DB.prepare(
+      `UPDATE cloudflare_accounts SET status = 'expired', status_message = ?, updated_at = ? WHERE id = ? AND organization_id = ?`
+    )
+      .bind(msg, now, row.id, auth.organizationId)
+      .run();
+    return c.json({ error: msg }, 401);
+  }
+
+  let grantedScopes: string[] = [];
+  if (row.granted_scopes_json) {
+    try {
+      const parsed = JSON.parse(row.granted_scopes_json);
+      if (Array.isArray(parsed)) {
+        grantedScopes = parsed.filter((s): s is string => typeof s === 'string');
+      }
+    } catch {
+      grantedScopes = [];
+    }
+  } else if (row.oauth_scopes) {
+    grantedScopes = row.oauth_scopes.split(/\s+/).filter(Boolean);
+  }
+
+  const probe = await probeAccountPermissions(c.env, token, row.cf_account_id, grantedScopes);
+  const has401 = Object.values(probe.capabilities).some((cap) => cap.httpStatus === 401);
+
+  if (has401) {
+    await c.env.DB.prepare(
+      `UPDATE cloudflare_accounts SET
+        status = 'expired',
+        status_message = 'Cloudflare token expired or revoked',
+        permission_probe_json = ?,
+        last_permission_check_at = ?,
+        updated_at = ?
+      WHERE id = ? AND organization_id = ?`
+    )
+      .bind(JSON.stringify(probe), now, now, row.id, auth.organizationId)
+      .run();
+    return c.json(
+      {
+        error: 'Cloudflare token expired or revoked',
+        permissionProbe: probe,
+      },
+      401
+    );
+  }
+
+  await c.env.DB.prepare(
+    `UPDATE cloudflare_accounts SET
+      permission_probe_json = ?,
+      last_permission_check_at = ?,
+      updated_at = ?
+    WHERE id = ? AND organization_id = ?`
+  )
+    .bind(JSON.stringify(probe), now, now, row.id, auth.organizationId)
+    .run();
+
+  const updated = await c.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+    .bind(row.id)
+    .first<CloudflareAccountRow>();
+
+  return c.json({
+    permissionProbe: probe,
+    account: updated ? sanitizeAccountForClient(updated) : null,
+  });
+});
+
+accountRoutes.post('/api/accounts/:id/disconnect', authMiddleware(), requireVerifiedEmail('sensitive'), requirePermission('accounts.write'), async (c) => {
+  const auth = c.get('auth');
+  const id = c.req.param('id');
+  const row = await c.env.DB.prepare(
+    `SELECT * FROM cloudflare_accounts WHERE id = ? AND organization_id = ?`
+  )
+    .bind(id, auth.organizationId)
+    .first<CloudflareAccountRow>();
+
+  if (!row) {
+    return c.json({ error: 'Cloudflare account not found' }, 404);
+  }
+
+  await c.req.json().catch(() => ({}));
+  const now = new Date().toISOString();
+  let upstreamStatus = 'not_applicable';
+  let upstreamConfirmed = false;
+  let upstreamRevokedAt: string | null = null;
+  let upstreamError: string | null = null;
+
+  if (row.connection_origin === 'broker') {
+    let tokenToRevoke: string | null = null;
+    let tokenTypeHint: 'refresh_token' | 'access_token' = 'refresh_token';
+    if (row.encrypted_refresh_token && row.refresh_token_iv) {
+      tokenToRevoke = await decryptSecretWithEnv(row.encrypted_refresh_token, row.refresh_token_iv, c.env).catch(() => null);
+      tokenTypeHint = 'refresh_token';
+    }
+    if (!tokenToRevoke && row.encrypted_access_token && row.access_token_iv) {
+      tokenToRevoke = await decryptSecretWithEnv(row.encrypted_access_token, row.access_token_iv, c.env).catch(() => null);
+      tokenTypeHint = 'access_token';
+    }
+
+    if (tokenToRevoke) {
+      try {
+        const creds = await resolveInstallationCredentials(c.env, {
+          requireVerified: true,
+          expectedInstallationId: row.broker_installation_id || undefined,
+        });
+        const brokerClient = createBrokerClient(c.env);
+        const rev = await brokerClient.revokeCloudflareToken(toBrokerCredentials(creds), {
+          token: tokenToRevoke,
+          tokenTypeHint,
+          installationId: creds.installationId,
+          connectionId: row.id,
+          cloudflareAccountId: row.cf_account_id,
+        });
+        upstreamStatus = rev.upstreamStatus || (rev.upstreamConfirmed ? 'upstream_confirmed' : 'upstream_failed');
+        upstreamConfirmed = Boolean(rev.upstreamConfirmed || upstreamStatus === 'upstream_confirmed');
+        upstreamRevokedAt = rev.revokedAt || now;
+      } catch (err) {
+        upstreamStatus = 'upstream_failed';
+        upstreamError = redactSecrets(err instanceof Error ? err.message : 'Broker upstream revocation failed');
+      }
+    }
+  } else if (row.auth_type === 'oauth') {
+    const clientId = c.env.CLOUDFLARE_OAUTH_CLIENT_ID || process.env.CLOUDFLARE_OAUTH_CLIENT_ID;
+    const clientSecret = c.env.CLOUDFLARE_OAUTH_CLIENT_SECRET || process.env.CLOUDFLARE_OAUTH_CLIENT_SECRET || undefined;
+    if (clientId) {
+      let tokenToRevoke: string | null = null;
+      if (row.encrypted_access_token && row.access_token_iv) {
+        tokenToRevoke = await decryptSecretWithEnv(row.encrypted_access_token, row.access_token_iv, c.env).catch(() => null);
+      } else if (row.encrypted_refresh_token && row.refresh_token_iv) {
+        tokenToRevoke = await decryptSecretWithEnv(row.encrypted_refresh_token, row.refresh_token_iv, c.env).catch(() => null);
+      }
+      if (tokenToRevoke) {
+        try {
+          const cf = new CloudflareApiClient({ fetchFn: c.env.fetchImpl });
+          await cf.revokeOAuthToken({ clientId, clientSecret, token: tokenToRevoke });
+          upstreamStatus = 'upstream_confirmed';
+          upstreamConfirmed = true;
+          upstreamRevokedAt = now;
+        } catch (err) {
+          upstreamStatus = 'upstream_failed';
+          upstreamError = redactSecrets(err instanceof Error ? err.message : 'OAuth revocation failed');
+        }
+      }
+    }
+  }
+
+  await c.env.DB.prepare(
+    `UPDATE cloudflare_accounts SET
+      status = 'disconnected',
+      status_message = 'Disconnected by user',
+      encrypted_api_token = NULL,
+      api_token_iv = NULL,
+      encrypted_access_token = NULL,
+      access_token_iv = NULL,
+      encrypted_refresh_token = NULL,
+      refresh_token_iv = NULL,
+      token_expires_at = NULL,
+      upstream_revocation_status = ?,
+      upstream_revoked_at = ?,
+      upstream_revocation_error = ?,
+      updated_at = ?
+    WHERE id = ? AND organization_id = ?`
+  )
+    .bind(upstreamStatus, upstreamRevokedAt, upstreamError, now, row.id, auth.organizationId)
+    .run();
+
+  if (row.oauth_connection_id) {
+    await c.env.DB.prepare(
+      `UPDATE cloudflare_oauth_connections SET
+        status = 'disconnected',
+        status_message = 'Disconnected by user',
+        encrypted_access_token = NULL,
+        access_token_iv = NULL,
+        encrypted_refresh_token = NULL,
+        refresh_token_iv = NULL,
+        upstream_revocation_status = ?,
+        upstream_revoked_at = ?,
+        upstream_revocation_error = ?,
+        updated_at = ?
+      WHERE id = ? AND organization_id = ?`
+    )
+      .bind(upstreamStatus, upstreamRevokedAt, upstreamError, now, row.oauth_connection_id, auth.organizationId)
+      .run()
+      .catch(() => undefined);
+  }
+
+  const updated = await c.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+    .bind(row.id)
+    .first<CloudflareAccountRow>();
+
+  await recordAuditLog(c.env, {
+    organizationId: auth.organizationId,
+    actorUserId: auth.userId,
+    action: 'account.soft_disconnected',
+    resourceType: 'cloudflare_account',
+    resourceId: row.id,
+    status: 'success',
+    ipAddress: getClientIp(c),
+    details: { cfAccountId: row.cf_account_id, upstreamStatus, upstreamConfirmed },
+  });
+
+  return c.json({
+    account: updated ? sanitizeAccountForClient(updated) : null,
+    revocation: {
+      upstreamStatus,
+      upstreamConfirmed,
+      revokedAt: upstreamRevokedAt,
+      error: upstreamError,
+    },
+  });
+});
+
+accountRoutes.delete('/api/accounts/:id', authMiddleware(), requireVerifiedEmail('sensitive'), requirePermission('accounts.delete'), async (c) => {
+  const auth = c.get('auth');
+  const id = c.req.param('id');
+  const row = await c.env.DB.prepare(
+    `SELECT * FROM cloudflare_accounts WHERE id = ? AND organization_id = ?`
+  )
+    .bind(id, auth.organizationId)
+    .first<CloudflareAccountRow>();
+
+  if (!row) {
+    return c.json({ error: 'Cloudflare account not found' }, 404);
+  }
+
+  // Attempt OAuth token revocation if OAuth-connected and client ID exists
+  if (row.auth_type === 'oauth' && row.encrypted_access_token && row.access_token_iv) {
+    const clientId = c.env.CLOUDFLARE_OAUTH_CLIENT_ID || process.env.CLOUDFLARE_OAUTH_CLIENT_ID;
+    const clientSecret = c.env.CLOUDFLARE_OAUTH_CLIENT_SECRET || process.env.CLOUDFLARE_OAUTH_CLIENT_SECRET || undefined;
+    if (clientId) {
+      try {
+        const token = await decryptSecretWithEnv(row.encrypted_access_token, row.access_token_iv, c.env);
+        const cf = new CloudflareApiClient({ fetchFn: c.env.fetchImpl });
+        await cf.revokeOAuthToken({ clientId, clientSecret, token });
+      } catch {
+        // Non-fatal if remote token already expired
+      }
+    }
+  }
+
+  await c.env.DB.prepare(`DELETE FROM cloudflare_accounts WHERE id = ? AND organization_id = ?`)
+    .bind(id, auth.organizationId)
+    .run();
+
+  await recordAuditLog(c.env, {
+    organizationId: auth.organizationId,
+    actorUserId: auth.userId,
+    action: 'account.disconnected',
+    resourceType: 'cloudflare_account',
+    resourceId: id,
+    status: 'success',
+    ipAddress: getClientIp(c),
+    details: { cfAccountId: row.cf_account_id, authType: row.auth_type },
+  });
+
+  return c.json({ success: true });
+});
+
+export { accountRoutes };

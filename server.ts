@@ -1,0 +1,327 @@
+import 'dotenv/config';
+import crypto from 'node:crypto';
+import express from 'express';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { createServer as createViteServer, type ViteDevServer } from 'vite';
+import { LocalD1Database } from './src/runtime/d1-sqlite';
+import { LocalKVNamespace } from './src/runtime/kv-local';
+import { LocalQueue } from './src/runtime/queue-local';
+import { LocalR2Bucket } from './src/runtime/r2-local';
+import { createWorkerApp, handleQueueBatch, handleScheduledSync } from './src/worker/index';
+import { ensureAutoEncryptionKey } from './src/worker/security';
+import {
+  applySecurityHeadersToExpress,
+  generateCspNonce,
+  injectCspNonceIntoHtml,
+} from './src/worker/security-headers';
+import {
+  buildSanitizedExpressBridgeRequest,
+  resolveExpressSecurityContext,
+  resolveServerBindHost,
+} from './src/worker/trusted-proxy';
+import type { WorkerEnv } from './src/worker/types';
+
+async function bootstrap() {
+  const port = 3000;
+  const isProd = process.env.NODE_ENV === 'production';
+
+  const dataDir = path.resolve(process.cwd(), '.data');
+  const db = new LocalD1Database(path.join(dataDir, 'worker-manager.db'));
+  db.applyMigrations(path.resolve(process.cwd(), 'migrations'));
+
+  const bucket = new LocalR2Bucket(path.join(dataDir, 'r2'));
+  const kv = new LocalKVNamespace();
+  const queue = new LocalQueue();
+
+  const env: WorkerEnv = {
+    DB: db,
+    SOURCE_BUCKET: bucket,
+    APP_KV: kv,
+    DEPLOY_QUEUE: queue,
+    APP_URL: process.env.APP_URL,
+    ALLOWED_HOSTS: process.env.ALLOWED_HOSTS,
+    TRUSTED_PROXIES: process.env.TRUSTED_PROXIES,
+    ENVIRONMENT: process.env.ENVIRONMENT || (isProd ? 'production' : 'development'),
+    SESSION_SECRET: process.env.SESSION_SECRET,
+    ENCRYPTION_KEY: process.env.ENCRYPTION_KEY,
+    ENCRYPTION_KEY_VERSION: process.env.ENCRYPTION_KEY_VERSION || 'v1',
+    ENCRYPTION_KEY_PREVIOUS: process.env.ENCRYPTION_KEY_PREVIOUS,
+    ALLOW_AUTO_ENCRYPTION_KEY: process.env.ALLOW_AUTO_ENCRYPTION_KEY ?? 'true',
+    PROXY_STRICT_RATE_LIMIT: process.env.PROXY_STRICT_RATE_LIMIT,
+    RATE_LIMIT_STRICT: process.env.RATE_LIMIT_STRICT,
+    CSP_FRAME_ANCESTORS: process.env.CSP_FRAME_ANCESTORS,
+    RESEND_API_KEY: process.env.RESEND_API_KEY,
+    EMAIL_FROM: process.env.EMAIL_FROM,
+    EMAIL_WEBHOOK_URL: process.env.EMAIL_WEBHOOK_URL,
+    EMAIL_WEBHOOK_SECRET: process.env.EMAIL_WEBHOOK_SECRET,
+    CLOUDFLARE_OAUTH_CLIENT_ID: process.env.CLOUDFLARE_OAUTH_CLIENT_ID,
+    CLOUDFLARE_OAUTH_CLIENT_SECRET: process.env.CLOUDFLARE_OAUTH_CLIENT_SECRET,
+    CLOUDFLARE_OAUTH_REDIRECT_URI: process.env.CLOUDFLARE_OAUTH_REDIRECT_URI,
+    CLOUDFLARE_OAUTH_SCOPES: process.env.CLOUDFLARE_OAUTH_SCOPES,
+    AUTH_GOOGLE_CLIENT_ID: process.env.AUTH_GOOGLE_CLIENT_ID,
+    AUTH_GOOGLE_CLIENT_SECRET: process.env.AUTH_GOOGLE_CLIENT_SECRET,
+    AUTH_GITHUB_CLIENT_ID: process.env.AUTH_GITHUB_CLIENT_ID,
+    AUTH_GITHUB_CLIENT_SECRET: process.env.AUTH_GITHUB_CLIENT_SECRET,
+    AUTH_MICROSOFT_CLIENT_ID: process.env.AUTH_MICROSOFT_CLIENT_ID,
+    AUTH_MICROSOFT_CLIENT_SECRET: process.env.AUTH_MICROSOFT_CLIENT_SECRET,
+    GITHUB_INTEGRATION_CLIENT_ID: process.env.GITHUB_INTEGRATION_CLIENT_ID,
+    GITHUB_INTEGRATION_CLIENT_SECRET: process.env.GITHUB_INTEGRATION_CLIENT_SECRET,
+    GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+    DEPLOY_MAX_CONCURRENCY: process.env.DEPLOY_MAX_CONCURRENCY || '5',
+    DEPLOY_MAX_RETRIES: process.env.DEPLOY_MAX_RETRIES || '3',
+  };
+
+  if (!env.ENCRYPTION_KEY) {
+    fs.mkdirSync(dataDir, { recursive: true });
+    const localKeyPath = path.join(dataDir, 'local-encryption.key');
+    let localKey = '';
+    if (fs.existsSync(localKeyPath)) {
+      localKey = fs.readFileSync(localKeyPath, 'utf8').trim();
+    }
+    if (!/^[0-9a-f]{64}$/i.test(localKey)) {
+      localKey = crypto.randomBytes(32).toString('hex');
+      fs.writeFileSync(localKeyPath, localKey, { encoding: 'utf8', mode: 0o600 });
+    }
+    env.ENCRYPTION_KEY = localKey;
+    process.env.ENCRYPTION_KEY = localKey;
+  }
+
+  // Fail closed on startup if encryption key cannot be validated/initialized
+  await ensureAutoEncryptionKey(env);
+
+  queue.setConsumer(async (messages) => {
+    await handleQueueBatch(
+      {
+        messages: messages.map((body) => ({ body })),
+      },
+      env
+    );
+  });
+
+  const workerApp = createWorkerApp();
+  const expressApp = express();
+  expressApp.disable('x-powered-by');
+  const httpServer = http.createServer(expressApp);
+
+  // Bridge /api/* and /_proxy-gateway/* requests directly to the Hono Cloudflare Worker app
+  const MAX_BRIDGE_BODY_BYTES = 15 * 1024 * 1024;
+  const bridgeToWorker: express.RequestHandler = async (req, res, next) => {
+    try {
+      let bodyBuffer: Buffer | undefined;
+      if (!['GET', 'HEAD'].includes(req.method.toUpperCase())) {
+        const declaredLen = Number(req.headers['content-length'] || 0);
+        if (Number.isFinite(declaredLen) && declaredLen > MAX_BRIDGE_BODY_BYTES) {
+          res.status(413).json({ error: 'Payload Too Large' });
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        for await (const chunk of req) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          totalBytes += buf.length;
+          if (totalBytes > MAX_BRIDGE_BODY_BYTES) {
+            res.status(413).json({ error: 'Payload Too Large' });
+            return;
+          }
+          chunks.push(buf);
+        }
+        if (chunks.length > 0) {
+          bodyBuffer = Buffer.concat(chunks);
+        }
+      }
+
+      const bridged = buildSanitizedExpressBridgeRequest({
+        method: req.method,
+        originalUrl: req.originalUrl,
+        headers: req.headers,
+        remoteAddress: req.socket?.remoteAddress,
+        socketEncrypted: Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted),
+        port,
+        bodyBuffer,
+        env,
+      });
+      if (bridged.ok === false) {
+        res.status(bridged.status).json({ error: bridged.error });
+        return;
+      }
+
+      const webResponse = await workerApp.fetch(bridged.request, env);
+      res.status(webResponse.status);
+
+      webResponse.headers.forEach((value, key) => {
+        if (key.toLowerCase() === 'set-cookie') {
+          res.append('Set-Cookie', value);
+        } else {
+          res.setHeader(key, value);
+        }
+      });
+
+      const contentType = (webResponse.headers.get('content-type') || '').toLowerCase();
+      if (contentType.includes('text/event-stream') && webResponse.body) {
+        res.flushHeaders?.();
+        const reader = webResponse.body.getReader();
+        let clientClosed = false;
+        const onClose = () => {
+          clientClosed = true;
+          reader.cancel().catch(() => undefined);
+        };
+        req.on('close', onClose);
+        try {
+          while (!clientClosed) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength > 0 && !clientClosed) {
+              res.write(Buffer.from(value));
+            }
+          }
+        } catch {
+          // Stream aborted by client or upstream
+        } finally {
+          req.off('close', onClose);
+          if (!res.writableEnded) {
+            res.end();
+          }
+        }
+        return;
+      }
+
+      const arrayBuf = await webResponse.arrayBuffer();
+      res.send(Buffer.from(arrayBuf));
+    } catch (err) {
+      next(err);
+    }
+  };
+  expressApp.use('/api', bridgeToWorker);
+  expressApp.use('/_proxy-gateway', bridgeToWorker);
+
+  expressApp.use((req, res, next) => {
+    const secCtx = resolveExpressSecurityContext(req, env);
+    if (!secCtx.hostValid) {
+      res.status(403).json({ error: 'Invalid or disallowed Host header' });
+      return;
+    }
+    next();
+  });
+
+  let viteServer: ViteDevServer | null = null;
+  if (!isProd) {
+    expressApp.use((req, res, next) => {
+      applySecurityHeadersToExpress(req, res, {
+        isDevViteServer: true,
+        frameAncestorsOverride: process.env.CSP_FRAME_ANCESTORS,
+      });
+      next();
+    });
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+      },
+      appType: 'spa',
+    });
+    viteServer = vite;
+    expressApp.use(async (req, res, next) => {
+      if (
+        req.method === 'GET' &&
+        !req.path.startsWith('/api/') &&
+        !req.path.startsWith('/_proxy-gateway/') &&
+        !req.path.startsWith('/@') &&
+        !req.path.startsWith('/src/') &&
+        !req.path.startsWith('/node_modules/')
+      ) {
+        try {
+          decodeURIComponent(req.path);
+        } catch {
+          try {
+            const rawHtml = fs.readFileSync(path.resolve(process.cwd(), 'index.html'), 'utf8');
+            const html = await vite.transformIndexHtml('/', rawHtml);
+            res.status(200).type('html').send(html);
+            return;
+          } catch (err) {
+            next(err);
+            return;
+          }
+        }
+      }
+      next();
+    });
+    expressApp.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    const sendProdSpa = (req: express.Request, res: express.Response) => {
+      const indexFile = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexFile)) {
+        const nonce = generateCspNonce();
+        applySecurityHeadersToExpress(req, res, {
+          isDevViteServer: false,
+          styleNonce: nonce,
+          frameAncestorsOverride: process.env.CSP_FRAME_ANCESTORS,
+        });
+        const html = injectCspNonceIntoHtml(fs.readFileSync(indexFile, 'utf8'), nonce);
+        res.status(200).type('html').send(html);
+      } else {
+        res.status(404).send('Production build not found. Run npm run build.');
+      }
+    };
+    expressApp.use((req, res, next) => {
+      if (req.method === 'GET' && !req.path.startsWith('/api/') && !req.path.startsWith('/_proxy-gateway/')) {
+        try {
+          decodeURIComponent(req.path);
+        } catch {
+          sendProdSpa(req, res);
+          return;
+        }
+      }
+      next();
+    });
+    expressApp.use(
+      express.static(distDir, {
+        index: false,
+        setHeaders: (res, _filePath) => {
+          applySecurityHeadersToExpress(res.req, res, {
+            isDevViteServer: false,
+            frameAncestorsOverride: process.env.CSP_FRAME_ANCESTORS,
+          });
+        },
+      })
+    );
+    expressApp.get('*', sendProdSpa);
+  }
+
+  const bindHost = resolveServerBindHost({
+    ...process.env,
+    HOST: process.env.HOST || (process.env.ALLOW_LAN_ACCESS === 'false' ? '127.0.0.1' : '0.0.0.0'),
+  });
+  httpServer.listen(port, bindHost, () => {
+    console.log(`ClareOS running on http://${bindHost}:${port} (${isProd ? 'production' : 'development'})`);
+  });
+
+  // Periodic background synchronization every 15 minutes
+  const syncTimer = setInterval(() => {
+    handleScheduledSync(env).catch((err) => {
+      console.error('[Scheduled Sync Error]', err);
+    });
+  }, 15 * 60 * 1000);
+  syncTimer.unref?.();
+
+  const shutdown = () => {
+    clearInterval(syncTimer);
+    queue.shutdown();
+    Promise.resolve(viteServer ? viteServer.close() : undefined)
+      .catch(() => undefined)
+      .finally(() => {
+        httpServer.close(() => process.exit(0));
+        setTimeout(() => process.exit(0), 1500).unref();
+      });
+  };
+
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
+}
+
+bootstrap().catch((err) => {
+  console.error('Failed to start ClareOS server:', err);
+  process.exit(1);
+});

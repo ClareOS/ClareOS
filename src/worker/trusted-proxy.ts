@@ -1,0 +1,548 @@
+import type { Context } from 'hono';
+import type { Request as ExpressRequest } from 'express';
+import { isProductionRuntime } from './security';
+import type { WorkerEnv } from './types';
+
+export interface PeerRequestMetadata {
+  remoteAddress: string | null;
+  trustedProxy: boolean;
+  rawProtocol: 'http' | 'https';
+}
+
+const requestPeerMetaMap = new WeakMap<Request, PeerRequestMetadata>();
+
+export function attachRequestPeerMeta(request: Request, meta: PeerRequestMetadata): void {
+  requestPeerMetaMap.set(request, meta);
+}
+
+export function getRequestPeerMeta(request: Request): PeerRequestMetadata | undefined {
+  return requestPeerMetaMap.get(request);
+}
+
+function getEnvVar(
+  env: Partial<WorkerEnv> | Record<string, string | undefined> | undefined,
+  key: string
+): string | undefined {
+  if (env && key in env) {
+    const fromEnv = (env as Record<string, unknown>)[key];
+    return typeof fromEnv === 'string' ? fromEnv : undefined;
+  }
+  if (typeof process !== 'undefined' && process.env) {
+    return process.env[key];
+  }
+  return undefined;
+}
+
+export function parseCsvConfig(raw?: string | null): string[] {
+  if (!raw || typeof raw !== 'string') return [];
+  return raw
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
+export function normalizeIpAddress(raw?: string | null): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  let ip = raw.trim().toLowerCase();
+  if (!ip) return null;
+
+  // Strip IPv6 zone ID if present (e.g., fe80::1%eth0)
+  const zoneIdx = ip.indexOf('%');
+  if (zoneIdx !== -1) {
+    ip = ip.slice(0, zoneIdx);
+  }
+
+  // Handle [ipv6]:port
+  if (ip.startsWith('[')) {
+    const closeIdx = ip.indexOf(']');
+    if (closeIdx === -1) return null;
+    ip = ip.slice(1, closeIdx);
+  } else if (ip.includes('.') && !ip.includes(':')) {
+    // Strip IPv4 :port if present
+    const colonIdx = ip.indexOf(':');
+    if (colonIdx !== -1) {
+      ip = ip.slice(0, colonIdx);
+    }
+  }
+
+  // Map IPv4-mapped IPv6 ::ffff:a.b.c.d -> a.b.c.d
+  const v4Mapped = ip.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+  if (v4Mapped) {
+    ip = v4Mapped[1];
+  }
+
+  return ip || null;
+}
+
+function parseIpv4Int(ip: string): number | null {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return null;
+  let num = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number(part);
+    if (n < 0 || n > 255) return null;
+    num = ((num << 8) | n) >>> 0;
+  }
+  return num >>> 0;
+}
+
+function parseIpv6BigInt(ip: string): bigint | null {
+  let clean = ip.toLowerCase();
+  const lastColon = clean.lastIndexOf(':');
+  if (lastColon === -1) return null;
+  const tail = clean.slice(lastColon + 1);
+  if (tail.includes('.')) {
+    const v4 = parseIpv4Int(tail);
+    if (v4 === null) return null;
+    const hi = ((v4 >>> 16) & 0xffff).toString(16);
+    const lo = (v4 & 0xffff).toString(16);
+    clean = `${clean.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const halves = clean.split('::');
+  if (halves.length > 2) return null;
+  let groups: string[];
+  if (halves.length === 2) {
+    const left = halves[0] ? halves[0].split(':') : [];
+    const right = halves[1] ? halves[1].split(':') : [];
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    groups = [...left, ...Array(missing).fill('0'), ...right];
+  } else {
+    groups = clean.split(':');
+  }
+
+  if (groups.length !== 8 || groups.some((g) => !/^[0-9a-f]{1,4}$/.test(g))) {
+    return null;
+  }
+
+  let acc = 0n;
+  for (const g of groups) {
+    acc = (acc << 16n) | BigInt(parseInt(g, 16));
+  }
+  return acc;
+}
+
+export function isIpInCidrOrList(rawIp: string | null | undefined, entries: string[]): boolean {
+  const normalizedIp = normalizeIpAddress(rawIp);
+  if (!normalizedIp || entries.length === 0) return false;
+
+  const expandedEntries = entries.flatMap((entry) =>
+    entry.toLowerCase() === 'loopback' ? ['127.0.0.0/8', '::1/128'] : [entry]
+  );
+
+  for (const rawEntry of expandedEntries) {
+    const entry = rawEntry.trim();
+    if (!entry) continue;
+
+    const slashIdx = entry.indexOf('/');
+    if (slashIdx === -1) {
+      const normalizedEntry = normalizeIpAddress(entry);
+      if (!normalizedEntry) continue;
+      if (normalizedEntry === normalizedIp) return true;
+      const ip6 = normalizedIp.includes(':') ? parseIpv6BigInt(normalizedIp) : null;
+      const entry6 = normalizedEntry.includes(':') ? parseIpv6BigInt(normalizedEntry) : null;
+      if (ip6 !== null && entry6 !== null && ip6 === entry6) return true;
+      continue;
+    }
+
+    const baseRaw = normalizeIpAddress(entry.slice(0, slashIdx));
+    const prefix = Number(entry.slice(slashIdx + 1));
+    if (!baseRaw || !Number.isInteger(prefix) || prefix < 0) continue;
+
+    if (!baseRaw.includes(':') && !normalizedIp.includes(':')) {
+      if (prefix > 32) continue;
+      const baseInt = parseIpv4Int(baseRaw);
+      const ipInt = parseIpv4Int(normalizedIp);
+      if (baseInt === null || ipInt === null) continue;
+      const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+      if ((baseInt & mask) === (ipInt & mask)) return true;
+    } else if (baseRaw.includes(':') && normalizedIp.includes(':')) {
+      if (prefix > 128) continue;
+      const baseBig = parseIpv6BigInt(baseRaw);
+      const ipBig = parseIpv6BigInt(normalizedIp);
+      if (baseBig === null || ipBig === null) continue;
+      const shift = BigInt(128 - prefix);
+      if (prefix === 0 || (baseBig >> shift) === (ipBig >> shift)) return true;
+    }
+  }
+
+  return false;
+}
+
+export function getTrustedProxyList(
+  env?: Partial<WorkerEnv> | Record<string, string | undefined>
+): string[] {
+  return parseCsvConfig(getEnvVar(env, 'TRUSTED_PROXIES'));
+}
+
+export function isTrustedProxyPeer(
+  remoteAddress: string | null | undefined,
+  env?: Partial<WorkerEnv> | Record<string, string | undefined>
+): boolean {
+  const trusted = getTrustedProxyList(env);
+  if (trusted.length === 0) return false;
+  if (!remoteAddress) return false;
+  return isIpInCidrOrList(remoteAddress, trusted);
+}
+
+export function isValidHostHeaderValue(rawHost?: string | null): boolean {
+  if (!rawHost || typeof rawHost !== 'string') return false;
+  const host = rawHost.trim().toLowerCase();
+  if (!host || host.length > 255) return false;
+  if (/[\s/@\\?#\x00-\x1f\x7f]/.test(host)) return false;
+
+  if (host.startsWith('[')) {
+    const m = host.match(/^(\[[0-9a-f:]+\])(?::(\d{1,5}))?$/);
+    if (!m) return false;
+    if (m[2]) {
+      const port = Number(m[2]);
+      if (port < 1 || port > 65535) return false;
+    }
+    return true;
+  }
+
+  const m = host.match(/^([a-z0-9.-]+)(?::(\d{1,5}))?$/);
+  if (!m) return false;
+  if (m[1].startsWith('.') || m[1].endsWith('.') || m[1].includes('..')) return false;
+  if (m[2]) {
+    const port = Number(m[2]);
+    if (port < 1 || port > 65535) return false;
+  }
+  return true;
+}
+
+export function extractHostnameFromHost(host: string): string {
+  const clean = host.trim().toLowerCase();
+  if (clean.startsWith('[')) {
+    const end = clean.indexOf(']');
+    return end !== -1 ? clean.slice(0, end + 1) : clean;
+  }
+  return clean.replace(/:\d+$/, '');
+}
+
+export function getAllowedHosts(
+  env?: Partial<WorkerEnv> | Record<string, string | undefined>
+): string[] {
+  return parseCsvConfig(getEnvVar(env, 'ALLOWED_HOSTS')).map((h) => h.toLowerCase());
+}
+
+export function isHostAllowed(
+  rawHost: string,
+  env?: Partial<WorkerEnv> | Record<string, string | undefined>
+): boolean {
+  if (!isValidHostHeaderValue(rawHost)) return false;
+  const allowlist = getAllowedHosts(env);
+  if (allowlist.length === 0) return true;
+
+  const cleanHost = rawHost.trim().toLowerCase();
+  const hostnameOnly = extractHostnameFromHost(cleanHost);
+
+  for (const allowed of allowlist) {
+    if (allowed === cleanHost || allowed === hostnameOnly) {
+      return true;
+    }
+    if (allowed.startsWith('*.') && allowed.length > 2) {
+      const suffix = allowed.slice(1); // '.example.com'
+      if (hostnameOnly.endsWith(suffix) && hostnameOnly.length > suffix.length) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function readHeaderValue(
+  headers: Headers | Record<string, string | string[] | undefined>,
+  name: string
+): string | undefined {
+  if (headers instanceof Headers) {
+    return headers.get(name) ?? undefined;
+  }
+  const lower = name.toLowerCase();
+  const raw = headers[lower] ?? headers[name];
+  if (Array.isArray(raw)) return raw[0];
+  return raw;
+}
+
+function isValidIpLiteral(ip: string): boolean {
+  const norm = normalizeIpAddress(ip);
+  if (!norm) return false;
+  if (norm.includes(':')) return parseIpv6BigInt(norm) !== null;
+  return parseIpv4Int(norm) !== null;
+}
+
+export function resolveRequestTransport(params: {
+  request?: Request;
+  url: string;
+  headers: Headers | Record<string, string | string[] | undefined>;
+  remoteAddress?: string | null;
+  env?: Partial<WorkerEnv> | Record<string, string | undefined>;
+}): {
+  protocol: 'http' | 'https';
+  host: string;
+  isHttps: boolean;
+  trustedProxy: boolean;
+  clientIp: string;
+} {
+  const peerMeta = params.request ? getRequestPeerMeta(params.request) : undefined;
+  const effectiveRemote = params.remoteAddress ?? peerMeta?.remoteAddress ?? null;
+
+  // Determine whether forwarded headers may be trusted:
+  // - When running behind Node/Express bridge (peerMeta or remoteAddress present),
+  //   only trust forwarded headers when the direct socket peer matches TRUSTED_PROXIES.
+  // - When running directly on Cloudflare Workers (!peerMeta && !effectiveRemote),
+  //   trust TRUSTED_PROXIES only if cf-connecting-ip matches TRUSTED_PROXIES (or edge-native HTTPS).
+  const cfConnectingIp = readHeaderValue(params.headers, 'cf-connecting-ip')?.trim();
+  const trustedProxy =
+    peerMeta !== undefined
+      ? peerMeta.trustedProxy
+      : effectiveRemote !== null
+        ? isTrustedProxyPeer(effectiveRemote, params.env)
+        : Boolean(cfConnectingIp && isTrustedProxyPeer(cfConnectingIp, params.env));
+
+  let parsedUrlProtocol: 'http' | 'https' = 'http';
+  let parsedUrlHost = 'localhost:3000';
+  try {
+    const parsed = new URL(params.url);
+    parsedUrlProtocol = parsed.protocol === 'https:' ? 'https' : 'http';
+    if (parsed.host) parsedUrlHost = parsed.host.toLowerCase();
+  } catch {
+    // Keep safe defaults
+  }
+
+  let protocol: 'http' | 'https' = peerMeta?.rawProtocol ?? parsedUrlProtocol;
+  if (trustedProxy) {
+    const fwdProto = readHeaderValue(params.headers, 'x-forwarded-proto')
+      ?.split(',')[0]
+      ?.trim()
+      .toLowerCase();
+    if (fwdProto === 'https' || fwdProto === 'http') {
+      protocol = fwdProto;
+    }
+  } else if (!peerMeta) {
+    protocol = parsedUrlProtocol;
+  }
+
+  const directHostHeader = readHeaderValue(params.headers, 'host')?.split(',')[0]?.trim().toLowerCase();
+  let host = isValidHostHeaderValue(directHostHeader) ? directHostHeader! : parsedUrlHost;
+  if (trustedProxy) {
+    const fwdHost = readHeaderValue(params.headers, 'x-forwarded-host')?.split(',')[0]?.trim().toLowerCase();
+    if (isValidHostHeaderValue(fwdHost)) {
+      host = fwdHost!;
+    }
+  }
+
+  let clientIp = 'unknown';
+  if (peerMeta !== undefined || effectiveRemote !== null) {
+    if (trustedProxy) {
+      const fwdFor = readHeaderValue(params.headers, 'x-forwarded-for')?.split(',')[0]?.trim();
+      const cand = cfConnectingIp || fwdFor || effectiveRemote || '';
+      clientIp = isValidIpLiteral(cand) ? normalizeIpAddress(cand)! : normalizeIpAddress(effectiveRemote) || 'unknown';
+    } else {
+      clientIp = normalizeIpAddress(effectiveRemote) || 'unknown';
+    }
+  } else {
+    // Cloudflare Workers runtime / Hono test harness
+    if (cfConnectingIp && isValidIpLiteral(cfConnectingIp)) {
+      clientIp = normalizeIpAddress(cfConnectingIp)!;
+    } else if (trustedProxy) {
+      const fwdFor = readHeaderValue(params.headers, 'x-forwarded-for')?.split(',')[0]?.trim();
+      if (fwdFor && isValidIpLiteral(fwdFor)) {
+        clientIp = normalizeIpAddress(fwdFor)!;
+      }
+    }
+  }
+
+  return {
+    protocol,
+    host,
+    isHttps: protocol === 'https',
+    trustedProxy,
+    clientIp,
+  };
+}
+
+export function buildSanitizedExpressBridgeRequest(params: {
+  method: string;
+  originalUrl: string;
+  headers: Record<string, string | string[] | undefined>;
+  remoteAddress?: string | null;
+  socketEncrypted?: boolean;
+  port: number;
+  bodyBuffer?: Buffer;
+  env?: Partial<WorkerEnv> | Record<string, string | undefined>;
+}): { ok: true; request: Request } | { ok: false; status: number; error: string } {
+  const rawHostHeader = readHeaderValue(params.headers, 'host')?.split(',')[0]?.trim().toLowerCase();
+  if (rawHostHeader && !isValidHostHeaderValue(rawHostHeader)) {
+    return { ok: false, status: 400, error: 'Invalid Host header' };
+  }
+
+  const trustedProxy = isTrustedProxyPeer(params.remoteAddress, params.env);
+  const rawProtocol: 'http' | 'https' = params.socketEncrypted ? 'https' : 'http';
+
+  let effectiveProto: 'http' | 'https' = rawProtocol;
+  let effectiveHost = rawHostHeader || `localhost:${params.port}`;
+
+  if (trustedProxy) {
+    const fwdProto = readHeaderValue(params.headers, 'x-forwarded-proto')
+      ?.split(',')[0]
+      ?.trim()
+      .toLowerCase();
+    if (fwdProto === 'https' || fwdProto === 'http') {
+      effectiveProto = fwdProto;
+    }
+    const fwdHost = readHeaderValue(params.headers, 'x-forwarded-host')
+      ?.split(',')[0]
+      ?.trim()
+      .toLowerCase();
+    if (fwdHost) {
+      if (!isValidHostHeaderValue(fwdHost)) {
+        return { ok: false, status: 400, error: 'Invalid X-Forwarded-Host header' };
+      }
+      effectiveHost = fwdHost;
+    }
+  }
+
+  if (getAllowedHosts(params.env).length > 0 && !isHostAllowed(effectiveHost, params.env)) {
+    return { ok: false, status: 403, error: 'Host not permitted by ALLOWED_HOSTS policy' };
+  }
+
+  const pathPart = params.originalUrl.startsWith('/') ? params.originalUrl : `/${params.originalUrl}`;
+  const fullUrl = `${effectiveProto}://${effectiveHost}${pathPart}`;
+
+  const webHeaders = new Headers();
+  const spoofableForwardHeaders = new Set([
+    'x-forwarded-host',
+    'x-forwarded-proto',
+    'x-forwarded-for',
+    'x-real-ip',
+    'forwarded',
+    'cf-connecting-ip',
+  ]);
+
+  for (const [key, val] of Object.entries(params.headers)) {
+    if (val === undefined) continue;
+    const lowerKey = key.toLowerCase();
+    if (!trustedProxy && spoofableForwardHeaders.has(lowerKey)) {
+      continue;
+    }
+    if (Array.isArray(val)) {
+      for (const v of val) webHeaders.append(key, v);
+    } else {
+      webHeaders.set(key, val);
+    }
+  }
+
+  const request = new Request(fullUrl, {
+    method: params.method,
+    headers: webHeaders,
+    body: params.bodyBuffer ? new Uint8Array(params.bodyBuffer) : undefined,
+  });
+
+  attachRequestPeerMeta(request, {
+    remoteAddress: params.remoteAddress ?? null,
+    trustedProxy,
+    rawProtocol,
+  });
+
+  return { ok: true, request };
+}
+
+export function resolveExpressSecurityContext(
+  req: ExpressRequest,
+  env?: Partial<WorkerEnv> | Record<string, string | undefined>
+): { protocol: 'http' | 'https'; host: string; trustedProxy: boolean; hostValid: boolean } {
+  const remoteAddress = req.socket?.remoteAddress ?? null;
+  const trustedProxy = isTrustedProxyPeer(remoteAddress, env);
+  const socketEncrypted = Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted);
+  const rawProtocol: 'http' | 'https' = socketEncrypted ? 'https' : 'http';
+
+  let protocol: 'http' | 'https' = rawProtocol;
+  const directHost = typeof req.headers.host === 'string' ? req.headers.host.split(',')[0].trim().toLowerCase() : '';
+  let host = directHost || 'localhost:3000';
+
+  if (trustedProxy) {
+    const fwdProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    if (fwdProto === 'https' || fwdProto === 'http') {
+      protocol = fwdProto;
+    }
+    const fwdHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim().toLowerCase();
+    if (fwdHost) {
+      host = fwdHost;
+    }
+  }
+
+  const hostValid = isValidHostHeaderValue(host) && isHostAllowed(host, env);
+  return {
+    protocol,
+    host: isValidHostHeaderValue(host) ? host : 'localhost:3000',
+    trustedProxy,
+    hostValid,
+  };
+}
+
+export function resolveCanonicalAppBaseUrl(
+  c: { env: Partial<WorkerEnv>; req: { url: string; raw?: Request; header: (name: string) => string | undefined } },
+  options?: { requireInProduction?: boolean }
+): string {
+  const configured = getEnvVar(c.env, 'APP_URL')?.trim();
+  if (configured && !configured.includes('MY_APP_URL')) {
+    try {
+      const parsed = new URL(configured);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.origin;
+      }
+    } catch {
+      // Ignore invalid APP_URL and fall through to strict validation
+    }
+  }
+
+  const headers = c.req.raw?.headers ?? new Headers();
+  const transport = resolveRequestTransport({
+    request: c.req.raw,
+    url: c.req.url,
+    headers,
+    env: c.env,
+  });
+
+  const prod = isProductionRuntime(c.env as WorkerEnv);
+  if (prod && options?.requireInProduction !== false) {
+    const allowlist = getAllowedHosts(c.env);
+    if (allowlist.length > 0 && isHostAllowed(transport.host, c.env)) {
+      return `https://${transport.host}`;
+    }
+    throw new Error('APP_URL or ALLOWED_HOSTS must be configured in production for trusted origin resolution.');
+  }
+
+  if (getAllowedHosts(c.env).length > 0 && !isHostAllowed(transport.host, c.env)) {
+    throw new Error('Request Host is not permitted by ALLOWED_HOSTS policy.');
+  }
+
+  const originHeader = readHeaderValue(headers, 'origin');
+  if (originHeader) {
+    try {
+      const parsedOrigin = new URL(originHeader);
+      if (parsedOrigin.host.toLowerCase() === transport.host) {
+        return parsedOrigin.origin;
+      }
+    } catch {
+      // ignore invalid origin header
+    }
+  }
+
+  const hostOnly = extractHostnameFromHost(transport.host);
+  const isLocalHost = hostOnly === 'localhost' || hostOnly === '127.0.0.1' || hostOnly === '0.0.0.0' || hostOnly.endsWith('.local');
+  const proto = transport.isHttps || (prod && !isLocalHost) ? 'https' : transport.protocol;
+  return `${proto}://${transport.host}`;
+}
+
+export function resolveServerBindHost(env: Record<string, string | undefined> = process.env): string {
+  const explicit = env.HOST?.trim();
+  if (explicit) return explicit;
+  if (env.ALLOW_LAN_ACCESS?.trim().toLowerCase() === 'true') {
+    return '0.0.0.0';
+  }
+  return '127.0.0.1';
+}

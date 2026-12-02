@@ -1,0 +1,25 @@
+# ClareOS Cloudflare Worker Environment Variables & Secrets Template
+# Used by local `wrangler dev` (.dev.vars) and Cloudflare's "Deploy to Cloudflare" one-click setup.
+# Only uncommented keys below are prompted during one-click template setup.
+
+# REQUIRED in production: 256-bit AES-256-GCM master encryption key (`openssl rand -base64 32`)
+ENCRYPTION_KEY=
+
+# REQUIRED in production: Canonical HTTPS origin for OAuth callbacks, passkeys, and email links
+# Example: https://clareos.<your-subdomain>.workers.dev
+APP_URL=
+
+# RECOMMENDED: 256-bit HMAC session signing key (`openssl rand -base64 32`)
+SESSION_SECRET=
+
+# Optional Email Delivery (Resend or HTTPS Webhook)
+# RESEND_API_KEY=
+# EMAIL_FROM=
+
+# Optional Cloudflare OAuth 2.0 App (Public PKCE client: only CLIENT_ID and REDIRECT_URI required)
+# CLOUDFLARE_OAUTH_CLIENT_ID=
+# CLOUDFLARE_OAUTH_REDIRECT_URI=
+# CLOUDFLARE_OAUTH_CLIENT_SECRET=
+
+# Optional Gemini AI Studio Assistance
+# GEMINI_API_KEY=
