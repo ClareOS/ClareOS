@@ -3667,7 +3667,9 @@ describe('Security Hardening & Regression Suite', () => {
     expect(pkg.scripts.deploy).not.toContain('npx');
     expect(pkg.scripts.deploy).toContain('scripts/one-click-deploy.ts');
     expect(pkg.scripts['deploy:migrate']).not.toContain('npx');
-    expect(pkg.scripts['deploy:migrate']).toContain('wrangler d1 migrations apply');
+    expect(pkg.scripts['deploy:migrate']).toContain('scripts/one-click-deploy.ts');
+    expect(pkg.scripts['deploy:migrate']).toContain('--mode=migrate');
+    expect(pkg.scripts['deploy:migrate']).toContain('--no-auto-create');
     expect(pkg.scripts['security:scan-history']).toContain('scripts/scan-git-history.ts');
 
     const gitignore = fs.readFileSync(path.join(rootDir, '.gitignore'), 'utf8');
