@@ -72,7 +72,7 @@ Follow this exact sequence to rotate `ENCRYPTION_KEY` without breaking active ac
 
 ## Applying Database Migrations
 
-- **Local Node.js (`server.ts`)**: Migrations in `migrations/` (`0001_initial.sql` through `0012_security_and_reliability_hardening.sql`) apply automatically on server start via `LocalD1Database.applyMigrations('migrations')` unless `DISABLE_RUNTIME_MIGRATIONS="true"`.
+- **Local Node.js (`server.ts`)**: Migrations in `migrations/` (`0001_initial.sql` through `0037_phaseE_integrity_closeout.sql`) apply automatically on server start via `LocalD1Database.applyMigrations('migrations')` unless `DISABLE_RUNTIME_MIGRATIONS="true"`.
 - **Cloudflare D1 Production**: Run migrations explicitly before deploying new Worker releases (required when `DISABLE_RUNTIME_MIGRATIONS="true"`):
   ```bash
   npx wrangler d1 migrations apply clareos-db --remote

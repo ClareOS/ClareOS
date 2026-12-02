@@ -90,22 +90,20 @@ Open `http://localhost:3000` and register an organization and Super Admin user.
 
 ## One-Click Deploy to Cloudflare
 
-ClareOS is pre-configured for zero-config Cloudflare deployment with automatic provisioning and assignment of **D1 (`DB`)**, **R2 (`SOURCE_BUCKET`)**, and **KV (`APP_KV`)** — compatible with both **Workers Free** and **Workers Paid** plans:
+ClareOS is pre-configured for installation-independent Cloudflare deployment with automatic provisioning and assignment of **D1 (`DB`)**, **R2 (`SOURCE_BUCKET`)**, and **KV (`APP_KV`)** — compatible with both **Workers Free** and **Workers Paid** plans, and supporting self-hosted Node.js (`npm run build && npm start`) out of the box:
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ClareOS/ClareOS)
+*(Fork this repository and point a Cloudflare Deploy button at your fork's repository URL to deploy from the Cloudflare Dashboard, or use the CLI workflow below.)*
 
-*(Fork or point `url=` at your Git repository to deploy directly from the Cloudflare Dashboard.)*
-
-Or run the **one-click CLI deploy** from your terminal, which verifies TypeScript, builds `./dist`, checks D1 migrations and Wrangler auth, auto-provisions D1/R2/KV bindings, and automatically creates `ENCRYPTION_KEY`, `SESSION_SECRET`, and `APP_URL` secrets if missing:
+Run the **one-click CLI deploy** from your terminal, which audits installation independence, builds `./dist`, verifies all 37 D1 migrations and Wrangler auth, auto-provisions D1/R2/KV bindings, applies remote D1 migrations, provisions `ENCRYPTION_KEY`, `SESSION_SECRET`, and `APP_URL` **only when missing** (never overwriting existing keys), and probes `GET /api/health`:
 
 ```bash
 npm install
-npx wrangler login          # once per machine
-npm run deploy:check        # optional: verify all requirements first
-npm run deploy              # builds, deploys, and provisions all required secrets
+npx --no-install wrangler login   # once per machine
+npm run deploy:check              # optional: verify all requirements + dry-run first
+npm run deploy                    # preflight, build, migrate, deploy, and init missing secrets
 ```
 
-On first request, ClareOS automatically initializes all D1 schema tables (`ensureD1SchemaBootstrapped`) and routes `/api/*` and `/_proxy-gateway/*` ahead of SPA static assets (`run_worker_first`). In production, `ENCRYPTION_KEY` is mandatory and fails closed if unset (unless `ALLOW_AUTO_ENCRYPTION_KEY="true"` is set with `DB` bound). Deployment jobs run asynchronously via `ctx.waitUntil` on Workers Free or `DEPLOY_QUEUE` on Workers Paid. See [DEPLOYMENT.md](./DEPLOYMENT.md) and [docs/getting-started/installation.md](./docs/getting-started/installation.md) for full setup details.
+On Cloudflare Workers, `/api/*`, `/_proxy-gateway/*`, and `/.well-known/*` always execute before SPA static assets (`run_worker_first`), `APP_URL` is auto-detected for `*.workers.dev` deployments when unset, and optional integrations (AI, email delivery, external OAuth, broker) degrade cleanly without blocking user registration or sign-in. See [DEPLOYMENT.md](./DEPLOYMENT.md) and [docs/getting-started/installation.md](./docs/getting-started/installation.md) for full Cloudflare and self-hosted setup details.
 
 ## Documentation
 
@@ -119,9 +117,9 @@ On first request, ClareOS automatically initializes all D1 schema tables (`ensur
 - [Troubleshooting Guides](./docs/troubleshooting/common-problems.md) — Diagnosing auth, deployment, proxy, Cloudflare API, and config issues
 - [FAQ](./docs/faq.md) & [Glossary](./docs/glossary.md)
 
-### Earlier Root Technical Docs (`0001`–`0003` Era)
+### Root Technical Reference Docs
 
-*Note: The root technical documents below reflect the initial `0001`–`0003` schema release; consult [docs/README.md](./docs/README.md) for comprehensive coverage through migrations `0001`–`0012`.*
+*Note: Consult [docs/README.md](./docs/README.md) alongside the architecture documents below for full schema coverage across migrations `0001`–`0037`.*
 
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — System architecture, module boundaries, and queue pipeline
 - [DATABASE.md](./DATABASE.md) — D1 relational schema and migration guide

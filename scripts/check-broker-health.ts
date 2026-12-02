@@ -75,7 +75,28 @@ async function main(): Promise<void> {
   const args = new Set(process.argv.slice(2));
   const strict = args.has('--strict');
   const brokerEnabled = String(process.env.CLAREOS_BROKER_ENABLED ?? 'false').trim().toLowerCase() === 'true';
-  const rawBaseUrl = process.env.CLAREOS_BROKER_BASE_URL || 'https://auth.clareos.workers.dev';
+  const rawBaseUrl = process.env.CLAREOS_BROKER_BASE_URL?.trim() || '';
+  if (!rawBaseUrl) {
+    console.log(
+      JSON.stringify(
+        {
+          brokerBaseUrl: null,
+          brokerEnabled,
+          strict,
+          status: 'NOT_CONFIGURED',
+          probes: [],
+        },
+        null,
+        2
+      )
+    );
+    if (strict || brokerEnabled) {
+      console.error('[broker:check] FAILED: CLAREOS_BROKER_BASE_URL is required when --strict or CLAREOS_BROKER_ENABLED=true.');
+      process.exit(1);
+    }
+    console.log('[broker:check] Skipped: CLAREOS_BROKER_BASE_URL is not configured and CLAREOS_BROKER_ENABLED=false.');
+    return;
+  }
   const allowLocalHttp =
     String(process.env.CLAREOS_BROKER_ALLOW_LOCAL_HTTP ?? 'false').trim().toLowerCase() === 'true';
   const isProduction = String(process.env.ENVIRONMENT ?? '').trim().toLowerCase() === 'production';

@@ -2,14 +2,17 @@
 # Used by local `wrangler dev` (.dev.vars) and Cloudflare's "Deploy to Cloudflare" one-click setup.
 # Only uncommented keys below are prompted during one-click template setup.
 
-# REQUIRED in production: 256-bit AES-256-GCM master encryption key (`openssl rand -base64 32`)
+# REQUIRED in production: 256-bit AES-256-GCM master encryption key (`openssl rand -hex 32`)
+# (`npm run deploy` auto-generates and uploads ENCRYPTION_KEY only when missing; existing keys are never overwritten)
 ENCRYPTION_KEY=
 
-# REQUIRED in production: Canonical HTTPS origin for OAuth callbacks, passkeys, and email links
-# Example: https://clareos.<your-subdomain>.workers.dev
+# RECOMMENDED in production: Canonical HTTPS origin for OAuth callbacks, passkeys, and email links
+# Auto-detected from request origin for `https://*.workers.dev` deployments; required for custom domains.
+# Example: https://clareos.your-domain.com
 APP_URL=
 
-# RECOMMENDED: 256-bit HMAC session signing key (`openssl rand -base64 32`)
+# RECOMMENDED: 256-bit HMAC session signing key (`openssl rand -hex 32`)
+# (`npm run deploy` auto-generates and uploads SESSION_SECRET only when missing)
 SESSION_SECRET=
 
 # Optional Email Delivery (Resend or HTTPS Webhook)

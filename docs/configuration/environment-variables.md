@@ -9,13 +9,13 @@ This guide covers how ClareOS reads environment variables across `.env` (Node.js
 | Variable | `.env.example` Default | `wrangler.toml` `[vars]` Default | Production Requirement |
 | --- | --- | --- | --- |
 | `ENVIRONMENT` | `"development"` | `"production"` | Set `"production"` on public/prod hosts; enables fail-closed key & production policy checks |
-| `APP_URL` | `"http://localhost:3000"` | *(Set as secret/var)* | Set exact origin URL (no trailing slash) for OAuth callbacks & WebAuthn `rpId` |
+| `APP_URL` | `""` (`http://localhost:3000` auto-local) | *(Auto-detected on `*.workers.dev` or set via secret)* | Auto-detected from canonical `https://*.workers.dev` URL; required via secret/var for custom domains |
 | `PORT` | *(Unset; Node default `3000`)* | N/A (Workers runtime) | Express listen port in `server.ts` |
-| `ENCRYPTION_KEY` | `""` | *(Set via `wrangler secret put`)* | **Mandatory in production** (`>=16` chars, 32-byte random base64 recommended) |
+| `ENCRYPTION_KEY` | `""` | *(Auto-provisioned once by `npm run deploy` if missing)* | **Mandatory in production** (`>=16` chars, 32-byte hex/base64; persisted once in `.data/` locally) |
 | `ENCRYPTION_KEY_PREVIOUS` | `""` | *(Optional secret)* | Comma-separated previous keys accepted during zero-downtime key rotation |
 | `ENCRYPTION_KEY_VERSION` | `"v1"` | `"v1"` | Tag recorded alongside newly encrypted rows |
 | `ALLOW_AUTO_ENCRYPTION_KEY` | `"false"` | *(Unset)* | Keep `"false"` in production; only allows DB-coordinated auto-key when `"true"` and `DB` is bound |
-| `SESSION_SECRET` | `""` | *(Set via `wrangler secret put`)* | Recommended 32-byte HMAC secret |
+| `SESSION_SECRET` | `""` | *(Auto-provisioned once by `npm run deploy` if missing)* | Recommended 32-byte HMAC secret (persisted once in `.data/` locally when unset) |
 | `CSP_FRAME_ANCESTORS` | `""` | *(Unset)* | Leave empty for strict `'none'` (API) / `'self'` (HTML), or supply safe origin list |
 | `PLATFORM_CURATOR_USER_IDS` | `""` | *(Optional secret/var)* | Comma-separated verified `users.id` UUIDs granted platform catalog curator access (overridden by DB `revoked` entries) |
 
@@ -31,7 +31,7 @@ This guide covers how ClareOS reads environment variables across `.env` (Node.js
 | `WEBHOOK_RETENTION_DAYS` | `14` (clamped `1–365`) | Retention days for deduplicated `github_webhook_deliveries` records |
 | `PROXY_LOG_RETENTION_DAYS` | `30` (clamped `1–3650`) | Retention days for `worker_proxy_logs` telemetry rows |
 | `INCIDENT_RETENTION_HOLD` | `"false"` | When `"true"`, skips `cleanupExpiredOperationalRecords` pruning to preserve forensic evidence during incidents |
-| `DISABLE_RUNTIME_MIGRATIONS` | `"false"` | When `"true"`, disables runtime DDL bootstrap and fails closed if any D1 migration is missing |
+| `DISABLE_RUNTIME_MIGRATIONS` | `"true"` in `wrangler.toml`, `"false"` locally | When `"true"`, skips runtime DDL bootstrap and fails closed (`503 D1_MIGRATIONS_PENDING`) until SQL migrations in `migrations/` are applied |
 | `RATE_LIMIT_STRICT` | `.env.example`: `"false"`; `wrangler.toml`: `"true"` | Fails closed (`503`) if proxy rate limiter storage is unavailable |
 | `PROXY_STRICT_RATE_LIMIT` | Alias of `RATE_LIMIT_STRICT` | Checked alongside `RATE_LIMIT_STRICT` in proxy router & bundle builder |
 

@@ -4,7 +4,7 @@ import { generateSecureToken, redactSecrets, sha256Hex, toBase64Url } from '../.
 
 const textEncoder = new TextEncoder();
 
-export const DEFAULT_CLAREOS_BROKER_BASE_URL = 'https://auth.clareos.workers.dev';
+export const DEFAULT_CLAREOS_BROKER_BASE_URL = '';
 export const MAX_BROKER_RESPONSE_BYTES = 1024 * 1024; // 1 MiB
 export const DEFAULT_BROKER_TIMEOUT_MS = 10_000;
 
@@ -322,6 +322,13 @@ export function normalizeBrokerBaseUrl(
   options?: { allowLocalHttp?: boolean; isProduction?: boolean }
 ): string {
   const candidate = (rawUrl || DEFAULT_CLAREOS_BROKER_BASE_URL).trim().replace(/\/+$/, '');
+  if (!candidate) {
+    throw new BrokerClientError({
+      message: 'CLAREOS_BROKER_BASE_URL is not configured.',
+      status: 500,
+      code: 'INVALID_BROKER_URL',
+    });
+  }
   let parsed: URL;
   try {
     parsed = new URL(candidate);

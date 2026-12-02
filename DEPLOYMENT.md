@@ -1,49 +1,72 @@
-# Production Deployment Guide (Cloudflare Workers)
+# Production Deployment Guide (Cloudflare Workers & Self-Hosted)
 
-**ClareOS** runs natively on **Cloudflare Workers** backed by **D1**, **R2**, **KV**, **Cron Triggers**, **Worker Secrets**, and optional **Cloudflare Queues**.
+**ClareOS** runs natively on **Cloudflare Workers** backed by **D1**, **R2**, **KV**, **Cron Triggers**, **Worker Secrets**, and optional **Cloudflare Queues**, as well as **self-hosted Node.js** (`server.ts`). Every deployment automatically detects or configures its own `APP_URL`, generates missing cryptographic secrets safely without overwriting existing keys, and operates independently of any maintainer-hosted services.
 
 ---
 
-## Option A: One-Click Deploy (`npm run deploy`) (Recommended)
+## Option A: One-Click Cloudflare Deploy (`npm run deploy`) (Recommended)
 
-`wrangler.toml` omits static resource IDs (`database_id` and KV `id`) and uses default resource names (`clareos-db` and `clareos-source-bucket`) so Cloudflare automatically creates, reuses, provisions, and binds:
-- **D1 Database** (`DB`) — with automatic runtime schema bootstrap on the first request/cron/queue invocation (`src/worker/d1-bootstrap.ts`), so no manual `wrangler d1 create` or `migrations apply` is needed before first launch.
+`wrangler.toml` omits static resource IDs (`account_id`, `database_id`, and KV `id`) and uses environment-scoped resource names (`clareos-db`, `clareos-db-staging`, `clareos-db-preview`) so Cloudflare automatically creates, reuses, provisions, and isolates bindings per target environment:
+- **D1 Database** (`DB`) — `npm run deploy` runs preflight checks, resolves/creates the target D1 database, and applies all SQL migrations (`0001_initial.sql` through `0037_phaseE_integrity_closeout.sql`) remotely before deploying the Worker (`DISABLE_RUNTIME_MIGRATIONS = "true"` in `wrangler.toml` prevents concurrent runtime DDL mutations).
 - **R2 Bucket** (`SOURCE_BUCKET`) — automatically provisioned and bound for Worker source bundles and revision snapshots.
-- **KV Namespace** (`APP_KV`) — automatically provisioned and bound for temporary OAuth/proxy state caching and local development key coordination.
-- **SPA + API Routing** — `[assets]` serves the React dashboard with `run_worker_first = ["/api/*", "/_proxy-gateway/*"]` so API routes and proxy health checks always execute in the Worker before SPA fallback, and `src/worker/cloudflare-entry.ts` injects per-request CSP nonces on HTML responses and enforces CSP/HSTS/clickjacking headers across static and API responses.
+- **KV Namespace** (`APP_KV`) — automatically provisioned and bound for temporary OAuth/proxy state caching and rate limiting.
+- **SPA + API Routing** — `[assets]` serves the React dashboard with `run_worker_first = ["/api/*", "/_proxy-gateway/*", "/.well-known/*"]` so API routes, proxy health checks, and domain verification endpoints always execute in the Worker before SPA fallback, and `src/worker/cloudflare-entry.ts` enforces nonce-based CSP/HSTS/clickjacking headers across static and API responses.
 - **Workers Free & Paid Compatible** — `[[queues]]` are disabled by default in `wrangler.toml`; when `DEPLOY_QUEUE` is unbound, ClareOS executes deployments cleanly via `ctx.waitUntil` / inline tasks.
+- **Environment Isolation** — deploy independently to production (`npm run deploy`), staging (`npx tsx scripts/one-click-deploy.ts --env staging`), or preview (`npx tsx scripts/one-click-deploy.ts --env preview`).
 
 ### 1. One-Click CLI Deploy (Checks & Provisions All Requirements)
 
-ClareOS pins **`wrangler`** directly in `package.json` (`devDependencies`) and includes `scripts/one-click-deploy.ts` to verify all build/schema requirements and provision missing production secrets automatically:
+ClareOS pins **`wrangler`** directly in `package.json` (`devDependencies`) and includes `scripts/one-click-deploy.ts` (plus `scripts/cloudflare-deploy.ts`) to audit installation independence, build `./dist`, apply remote D1 migrations, deploy the Worker, provision **only missing** `ENCRYPTION_KEY`, `SESSION_SECRET`, and `APP_URL` secrets (never overwriting existing secrets), and verify `GET /api/health`:
 
 ```bash
 # 1. Install dependencies (including pinned wrangler)
 bun install --frozen-lockfile   # or: npm install
 
-# 2. Authenticate with Cloudflare once (using pinned local wrangler)
-bunx --no-install wrangler login   # or: ./node_modules/.bin/wrangler login
+# 2. Authenticate with Cloudflare once (or export CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID in CI)
+npx --no-install wrangler login
 
-# 3. Optional: verify all requirements without deploying
+# 3. Optional: verify preflight checks, migrations, and wrangler dry-run without deploying
 npm run deploy:check
 
-# 4. Run full check + build + deploy + secret provisioning in one command
+# 4. Run preflight + build + D1/KV/R2 resolution + remote D1 migrations + deploy + secret init + health probe
 npm run deploy
 ```
 
 ### 2. Deploy via Cloudflare Dashboard Button
 
-Click **Deploy to Cloudflare** from your Git repository:
+Fork this repository and point the **Deploy to Cloudflare** button at your own Git repository URL:
 
 ```markdown
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ClareOS/ClareOS)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/<your-org>/<your-fork>)
 ```
 
-Cloudflare builds the project (`npm run build`), provisions D1 (`DB`), R2 (`SOURCE_BUCKET`), and KV (`APP_KV`), assigns all bindings, and deploys `clareos`.
+Because `wrangler.toml` sets `DISABLE_RUNTIME_MIGRATIONS = "true"`, after a fresh Cloudflare Dashboard template deploy you should either run `npm run deploy:migrate` once against your new D1 database or set `DISABLE_RUNTIME_MIGRATIONS = "false"` temporarily for automatic first-request bootstrap, then configure `ENCRYPTION_KEY`, `SESSION_SECRET`, and `APP_URL` (auto-detected on `*.workers.dev`, required as a Worker Secret for custom domains).
 
 ---
 
-## Option B: Production Hardening & Pre-Release Checklist
+## Option B: Self-Hosted Node.js Deployment (`server.ts`)
+
+ClareOS can also run on any Linux VM, container, or PaaS using Node.js 22+ with persistent local SQLite/storage under `./.data`:
+
+```bash
+# 1. Install dependencies & build the Vite frontend bundle
+npm install
+npm run build
+
+# 2. Optional: customize .env (do NOT overwrite existing .data/ keys)
+# Export APP_URL=https://clareos.your-domain.com when behind a reverse proxy or custom domain.
+# ENCRYPTION_KEY and SESSION_SECRET are automatically generated ONCE into .data/ if missing,
+# and existing key files are always preserved verbatim across restarts and upgrades.
+
+# 3. Start production server (default port 3000; honors PORT and HOST)
+PORT=3000 HOST=127.0.0.1 npm start
+```
+
+When running behind Nginx/Caddy/Cloudflare Tunnel, configure `TRUSTED_PROXIES` (CIDR/IP of your reverse proxy) and `APP_URL=https://clareos.your-domain.com`. Verify readiness with `GET /api/health`.
+
+---
+
+## Option C: Production Hardening & Pre-Release Checklist
 
 ### 1. Pre-Release Git History Secret Scan
 
@@ -67,24 +90,26 @@ If any secret, token, private key, or internal artifact is found in history:
 Production Workers (`ENVIRONMENT = "production"` in `wrangler.toml` or HTTPS non-local `APP_URL`) **fail closed** if `ENCRYPTION_KEY` is unset:
 
 ```bash
-openssl rand -base64 32 | bunx --no-install wrangler secret put ENCRYPTION_KEY
-openssl rand -base64 32 | bunx --no-install wrangler secret put SESSION_SECRET
-echo "https://clareos.your-domain.com" | bunx --no-install wrangler secret put APP_URL
+openssl rand -hex 32 | npx --no-install wrangler secret put ENCRYPTION_KEY
+openssl rand -hex 32 | npx --no-install wrangler secret put SESSION_SECRET
+echo "https://clareos.your-domain.com" | npx --no-install wrangler secret put APP_URL
 ```
+
+**Important Secret Preservation Guarantee:** `npm run deploy` checks existing Worker secrets via `wrangler secret list` and **never overwrites** an existing `ENCRYPTION_KEY`, `SESSION_SECRET`, or `APP_URL`. Self-hosted `server.ts` likewise persists `.data/local-encryption.key` and `.data/local-session.secret` (`0600`) only when missing and refuses to overwrite existing keys.
 
 Note on KV-only environments: automatic key bootstrap in KV-only environments (without `DB` D1 `_wm_system_secrets`) is **not atomic** due to Cloudflare KV's eventual consistency. Production deployments must always configure an explicit `ENCRYPTION_KEY` Worker Secret (and never run production without `ENCRYPTION_KEY`).
 
 To rotate `ENCRYPTION_KEY` without breaking existing encrypted credentials or TOTP secrets:
 1. Move the current `ENCRYPTION_KEY` into `ENCRYPTION_KEY_PREVIOUS` (comma-separated if multiple legacy keys are still in use):
-   `bunx --no-install wrangler secret put ENCRYPTION_KEY_PREVIOUS`
-2. Set the new key via `bunx --no-install wrangler secret put ENCRYPTION_KEY` and bump `ENCRYPTION_KEY_VERSION` (e.g., `v2`).
+   `npx --no-install wrangler secret put ENCRYPTION_KEY_PREVIOUS`
+2. Set the new key via `npx --no-install wrangler secret put ENCRYPTION_KEY` and bump `ENCRYPTION_KEY_VERSION` (e.g., `v2`).
 3. New writes encrypt with `ENCRYPTION_KEY`; reads transparently decrypt with `ENCRYPTION_KEY` first and fall back to `ENCRYPTION_KEY_PREVIOUS`.
 
-To enable password reset and email verification delivery, configure either Resend or an HTTPS webhook:
+To enable optional password reset and email verification delivery, configure either Resend or an HTTPS webhook (when unconfigured, user registration and session creation remain fully functional):
 
 ```bash
-bunx --no-install wrangler secret put RESEND_API_KEY
-echo "security@your-domain.com" | bunx --no-install wrangler secret put EMAIL_FROM
+npx --no-install wrangler secret put RESEND_API_KEY
+echo "security@your-domain.com" | npx --no-install wrangler secret put EMAIL_FROM
 # Or configure EMAIL_WEBHOOK_URL (and optional EMAIL_WEBHOOK_SECRET)
 ```
 
@@ -94,26 +119,27 @@ For high-concurrency bulk deployments across 50–100+ accounts with dead-letter
 
 1. Create the queues:
 ```bash
-bunx --no-install wrangler queues create clareos-deploy-dlq
-bunx --no-install wrangler queues create clareos-deploy-queue
+npx --no-install wrangler queues create clareos-deploy-dlq
+npx --no-install wrangler queues create clareos-deploy-queue
 ```
 2. Uncomment the `[[queues.producers]]` and `[[queues.consumers]]` sections in `wrangler.toml`.
-3. Re-deploy with `bun run deploy`.
+3. Re-deploy with `npm run deploy`.
 
 - **Production Fail-Closed Outbox (`ALLOW_NON_DURABLE_QUEUE`)**: In production (`ENVIRONMENT=production`), when `DEPLOY_QUEUE` is unbound and `ALLOW_NON_DURABLE_QUEUE` is not `"true"`, deployment batches fail closed into the durable `Queued` outbox (`outbox_status = 'pending_queue'`) rather than relying on best-effort `ctx.waitUntil()` isolate execution. Once `DEPLOY_QUEUE` is bound (or `ALLOW_NON_DURABLE_QUEUE="true"` is set intentionally for single-isolate/Free-plan deployments), pending jobs execute safely.
 - **Leases & Dead-Letter Replay**: Queue consumers acquire single-active fencing leases (`lease_token`), expire stale leases on scheduled cleanup, move exhausted jobs to `dlq`, and support operator replay via `POST /api/deployments/:id/replay`.
 
 ### 4. Apply Manual D1 Migrations & Fail-Closed Migration Gate (`DISABLE_RUNTIME_MIGRATIONS`)
 
-Runtime bootstrap keeps auto-assigned D1 databases up to date automatically unless disabled. For strict production rollouts where schema changes are managed in CI/CD:
+For strict production rollouts where schema changes are managed in CI/CD (or alongside `npm run deploy`):
 
 ```bash
-# Apply SQL migrations (0001_initial.sql through 0012_security_and_reliability_hardening.sql)
-bun run deploy:migrate
-# Or check parity directly with scripts/migrate-d1.ts
+# Apply SQL migrations (0001_initial.sql through 0037_phaseE_integrity_closeout.sql)
+npm run deploy:migrate
+# Verify local migration manifest & SQL safety:
+npm run migrations:check
 ```
 
-When `DISABLE_RUNTIME_MIGRATIONS="true"` is configured in `[vars]`, `ensureD1SchemaBootstrapped()` skips runtime DDL mutations and **fails closed** with an error if any required migration from `migrations/` has not yet been applied.
+When `DISABLE_RUNTIME_MIGRATIONS="true"` is configured in `[vars]`, `ensureD1SchemaBootstrapped()` skips runtime DDL mutations and `cloudflare-entry.ts` / `GET /api/health` fail closed with HTTP `503` (`D1_MIGRATIONS_PENDING`) until pending migrations from `migrations/` have been applied.
 
 ### 4a. AI Quotas & Operational Retention Variables
 
@@ -125,16 +151,16 @@ Optional `[vars]` controls available for production governance:
 ### 5. Register Cloudflare OAuth 2.0 Application (Optional for OAuth Account Connections)
 
 1. Open your Cloudflare Dashboard -> **Manage Account** -> **OAuth clients** (or register your OAuth 2.0 application).
-2. Register the exact Authorized Redirect URI(s) for your environment:
-   - **Development Preview**: `https://ais-dev-5mac5joeoapolngtt7iwvo-228018365095.asia-east1.run.app/api/accounts/oauth/callback`
-   - **Shared Preview**: `https://ais-pre-5mac5joeoapolngtt7iwvo-228018365095.asia-east1.run.app/api/accounts/oauth/callback`
-   - **Your Cloudflare Production Domain**: `https://clareos.your-domain.com/api/accounts/oauth/callback`
+2. Register the exact Authorized Redirect URI(s) for your deployment installation:
+   - **Local Development**: `http://localhost:3000/api/integrations/cloudflare/callback`
+   - **Cloudflare Workers / Custom Domain**: `<YOUR_APP_URL>/api/integrations/cloudflare/callback` (and `<YOUR_APP_URL>/api/accounts/oauth/callback` if using the legacy callback route)
 3. Configure requested scopes:
    `openid profile email offline_access workers-platform.read workers-platform.write account:read`
 4. Store OAuth credentials as Worker Secrets:
 ```bash
-bunx --no-install wrangler secret put CLOUDFLARE_OAUTH_CLIENT_ID
-bunx --no-install wrangler secret put CLOUDFLARE_OAUTH_CLIENT_SECRET
+npx --no-install wrangler secret put CLOUDFLARE_OAUTH_CLIENT_ID
+# Optional for confidential clients (omitted for public PKCE S256 clients):
+npx --no-install wrangler secret put CLOUDFLARE_OAUTH_CLIENT_SECRET
 ```
 
 ### 6. API Token Permissions for Target Cloudflare Accounts
@@ -157,5 +183,5 @@ For the **Primary Gateway Account** (hosting the centralized Proxy Worker and pu
 
 ### 8. Custom Domain Setup
 
-Add routes or a custom domain in `wrangler.toml` or Cloudflare Dashboard -> **Workers & Pages** -> **clareos** -> **Settings** -> **Domains & Routes**. Update the `APP_URL` secret to match your custom domain.
+Add routes or a custom domain in `wrangler.toml` or Cloudflare Dashboard -> **Workers & Pages** -> `<your-worker-name>` -> **Settings** -> **Domains & Routes**. Configure `APP_URL` as a Worker Secret matching your custom domain (`https://clareos.your-domain.com`).
 

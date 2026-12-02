@@ -158,17 +158,60 @@ describe('F-02 & F-03: Trusted Proxy / Host Spoofing & Fail-Closed SSRF / DNS Re
       { ...ctx.env, APP_URL: 'https://canonical.clareos.example.com' }
     );
     expect(providersRes.status).toBe(200);
-    const providersBody = (await providersRes.json()) as { providers: Array<{ redirectUri: string }> };
+    const providersBody = (await providersRes.json()) as {
+      providers: Array<{ id: string; configured: boolean; redirectUri: string | null }>;
+      appUrlConfigured?: boolean;
+    };
     expect(providersBody.providers[0].redirectUri).toBe(
       'https://canonical.clareos.example.com/api/auth/oauth/google/callback'
     );
 
-    // Production fails closed when APP_URL and ALLOWED_HOSTS are both missing
+    // Unconfigured OAuth discovery degrades cleanly on arbitrary production hosts without crashing
     const noAppUrlRes = await ctx.app.fetch(
       new Request('https://arbitrary.example.com/api/auth/oauth/providers'),
       { ...ctx.env, ENVIRONMENT: 'production', APP_URL: undefined, ALLOWED_HOSTS: undefined }
     );
-    expect(noAppUrlRes.status).toBe(500);
+    expect(noAppUrlRes.status).toBe(200);
+    const noAppUrlBody = (await noAppUrlRes.json()) as {
+      providers: Array<{ id: string; redirectUri: string | null }>;
+      appUrlConfigured: boolean;
+    };
+    expect(noAppUrlBody.appUrlConfigured).toBe(false);
+    expect(noAppUrlBody.providers.every((p) => p.redirectUri === null)).toBe(true);
+
+    // Configured OAuth login initiation still fails closed (503) when APP_URL is missing on arbitrary host
+    const noAppUrlStartRes = await ctx.app.fetch(
+      new Request('https://arbitrary.example.com/api/auth/oauth/google/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://arbitrary.example.com' },
+      }),
+      {
+        ...ctx.env,
+        ENVIRONMENT: 'production',
+        APP_URL: undefined,
+        ALLOWED_HOSTS: undefined,
+        AUTH_GOOGLE_CLIENT_ID: 'google-client-id',
+        AUTH_GOOGLE_CLIENT_SECRET: 'google-client-secret',
+      }
+    );
+    expect(noAppUrlStartRes.status).toBe(503);
+
+    // Direct *.workers.dev Worker URLs auto-detect canonical APP_URL without trusting spoofed headers
+    const workersDevRes = await ctx.app.fetch(
+      new Request('https://clareos.acme-corp.workers.dev/api/auth/oauth/providers', {
+        headers: { Host: 'spoofed.attacker.com', 'X-Forwarded-Host': 'spoofed.attacker.com' },
+      }),
+      { ...ctx.env, ENVIRONMENT: 'production', APP_URL: undefined, ALLOWED_HOSTS: undefined }
+    );
+    expect(workersDevRes.status).toBe(200);
+    const workersDevBody = (await workersDevRes.json()) as {
+      providers: Array<{ redirectUri: string | null }>;
+      appUrlConfigured: boolean;
+    };
+    expect(workersDevBody.appUrlConfigured).toBe(true);
+    expect(workersDevBody.providers[0].redirectUri).toBe(
+      'https://clareos.acme-corp.workers.dev/api/auth/oauth/google/callback'
+    );
   });
 
   it('F-03.1 blocks multi-record DNS rebinding, fails closed on DNS unavailability, and strips DNS-rebinding proxy 3xx Location', async () => {

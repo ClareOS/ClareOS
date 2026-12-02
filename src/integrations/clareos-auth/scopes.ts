@@ -1,6 +1,6 @@
 /**
- * Canonical Cloudflare OAuth scopes and capability presets supported by ClareOS Auth
- * (`https://auth.clareos.workers.dev`). Verified against `ClareOS/auth` scope catalogue.
+ * Canonical Cloudflare OAuth scopes and capability presets supported by the
+ * optional external ClareOS Auth broker (`CLAREOS_BROKER_BASE_URL`).
  */
 
 export const DEFAULT_BROKER_MINIMAL_SCOPES = [

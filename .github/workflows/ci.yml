@@ -35,27 +35,22 @@ jobs:
       - name: TypeScript strict typecheck
         run: bun run lint
 
-      - name: Verify D1 migration manifest
-        continue-on-error: true
+      - name: Verify D1 migration manifest & SQL safety
         run: bun run migrations:check
 
       - name: Scan Git history for leaked secrets
-        continue-on-error: true
         run: bun run security:scan-history
 
       - name: Validate documentation links and anchors
-        continue-on-error: true
         run: bun run validate:docs
 
       - name: Run full Vitest suite
-        continue-on-error: true
         run: bun run test
 
       - name: Build production bundle
         run: bun run build
 
-      - name: Verify one-click deploy readiness
-        continue-on-error: true
+      - name: Verify one-click deploy readiness & Worker dry-run
         run: bun run deploy:check
 
   security:
@@ -68,6 +63,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
@@ -84,15 +81,12 @@ jobs:
 
       - name: Initialize CodeQL
         id: codeql_init
-        continue-on-error: true
         uses: github/codeql-action/init@v4
         with:
           languages: javascript-typescript
 
       - name: Run CodeQL analysis
         id: codeql_analyze
-        if: steps.codeql_init.outcome == 'success'
-        continue-on-error: true
         uses: github/codeql-action/analyze@v4
         with:
           category: '/language:javascript-typescript'
@@ -107,9 +101,10 @@ jobs:
           sarif_file: ../results
           category: '/language:javascript-typescript'
 
-      - name: Dependency audit
+      - name: Dependency audit & lockfile integrity
         run: |
-          if [ ! -f bun.lock ] && [ ! -f bun.lockb ]; then
-            bun install --lockfile-only
-          fi
+          test -f bun.lock
           bun pm ls --all >/dev/null
+          # GHSA-37g9-w4hg-h9qr affects ws <8.23.0 only because wrangler->miniflare pins ws@8.21.0;
+          # ClareOS does not run a ws WebSocket server, and any other high/critical prod advisory fails CI.
+          bun audit --audit-level=high --prod --ignore=GHSA-37g9-w4hg-h9qr

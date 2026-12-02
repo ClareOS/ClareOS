@@ -7,14 +7,14 @@ ClareOS maintains a strict boundary between **ClareOS User Authentication** (who
 | Concern | Mechanism | Storage |
 | --- | --- | --- |
 | ClareOS User Sign-In | Email/Password (Argon2id), Magic Link, Email OTP, Google/GitHub/Microsoft OAuth, Passkeys (WebAuthn), TOTP, `wm_session` | `users`, `sessions`, `user_oauth_accounts`, `organizations`, `organization_members` |
-| Central Broker OAuth (`ClareOS/auth`) | Installation-bound S2S broker (`auth.clareos.workers.dev`) with domain verification, HKDF-SHA256 HMAC signing, PKCE `S256`, and `clareos_broker_bind` CSRF binding | `broker_installations`, `broker_oauth_states`, `broker_oauth_pending`, `cloudflare_accounts` |
+| Central Broker OAuth (`CLAREOS_BROKER_BASE_URL`) | Installation-bound S2S broker (configured via `CLAREOS_BROKER_BASE_URL`) with domain verification, HKDF-SHA256 HMAC signing, PKCE `S256`, and `clareos_broker_bind` CSRF binding | `broker_installations`, `broker_oauth_states`, `broker_oauth_pending`, `cloudflare_accounts` |
 | Direct Cloudflare OAuth 2.0 (Fallback) | Self-hosted Cloudflare OAuth app (`dash.cloudflare.com/oauth2/*`) with PKCE `S256` | `cloudflare_accounts`, `oauth_states`, `cloudflare_oauth_connections` |
 | Scoped API Tokens | Cloudflare account-scoped API tokens (`verifyTokenAndAccount`) | `cloudflare_accounts` |
 | Zero Trust Admin Gate (Optional) | Cloudflare Access (`Cf-Access-Jwt-Assertion` verified via team JWKS) | Request-scoped Zero Trust context |
 
 **Identity Separation Rules**:
 - Cloudflare OAuth (`purpose: 'login'`) is strictly prohibited (`403 IDENTITY_SEPARATION_FORBIDDEN`) and never creates ClareOS users, mints `wm_session`, auto-links users by email, or handles local ClareOS sign-in.
-- Local ClareOS authentication never depends on `CLAREOS_BROKER_ENABLED` or `auth.clareos.workers.dev` reachability.
+- Local ClareOS authentication never depends on `CLAREOS_BROKER_ENABLED` or `CLAREOS_BROKER_BASE_URL` reachability.
 
 ---
 
@@ -25,7 +25,7 @@ ClareOS maintains a strict boundary between **ClareOS User Authentication** (who
 A broker installation is bound **once per deployment origin** (`https://<app-origin>`):
 
 1. **Registration (`POST /api/integrations/broker/register`, `org_admin` + `security.manage`)**:
-   - Registers the canonical origin and exact callback URL (`${origin}/api/v1/installation/cloudflare/callback`) with `CLAREOS_BROKER_BASE_URL` (default `https://auth.clareos.workers.dev`).
+   - Registers the canonical origin and exact callback URL (`${origin}/api/v1/installation/cloudflare/callback`) with your configured `CLAREOS_BROKER_BASE_URL` (no maintainer URL is hardcoded by default).
    - Encrypts the issued `installationSecret` (`clsec_*`) and `verificationToken` using AES-256-GCM before storing them in `broker_installations`.
    - Any existing `verified` installation for the same origin **remains operational** while a new registration is `pending_verification`; superseded only after the new registration passes domain verification.
 2. **Proof of Domain Control**:

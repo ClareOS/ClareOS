@@ -483,6 +483,24 @@ export function resolveExpressSecurityContext(
   };
 }
 
+export function isTrustedWorkersDevRequestUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (
+      parsed.protocol === 'https:' &&
+      host.endsWith('.workers.dev') &&
+      host.length > '.workers.dev'.length &&
+      isValidHostHeaderValue(parsed.host)
+    ) {
+      return parsed.origin;
+    }
+  } catch {
+    // Ignore invalid URL
+  }
+  return null;
+}
+
 export function resolveCanonicalAppBaseUrl(
   c: { env: Partial<WorkerEnv>; req: { url: string; raw?: Request; header: (name: string) => string | undefined } },
   options?: { requireInProduction?: boolean }
@@ -513,6 +531,13 @@ export function resolveCanonicalAppBaseUrl(
     if (allowlist.length > 0 && isHostAllowed(transport.host, c.env)) {
       return `https://${transport.host}`;
     }
+    const peerMeta = c.req.raw ? getRequestPeerMeta(c.req.raw) : undefined;
+    if (!peerMeta) {
+      const workersDevOrigin = isTrustedWorkersDevRequestUrl(c.req.url);
+      if (workersDevOrigin) {
+        return workersDevOrigin;
+      }
+    }
     throw new Error('APP_URL or ALLOWED_HOSTS must be configured in production for trusted origin resolution.');
   }
 
@@ -536,6 +561,17 @@ export function resolveCanonicalAppBaseUrl(
   const isLocalHost = hostOnly === 'localhost' || hostOnly === '127.0.0.1' || hostOnly === '0.0.0.0' || hostOnly.endsWith('.local');
   const proto = transport.isHttps || (prod && !isLocalHost) ? 'https' : transport.protocol;
   return `${proto}://${transport.host}`;
+}
+
+export function tryResolveCanonicalAppBaseUrl(
+  c: { env: Partial<WorkerEnv>; req: { url: string; raw?: Request; header: (name: string) => string | undefined } },
+  options?: { requireInProduction?: boolean }
+): { ok: true; origin: string } | { ok: false; error: string } {
+  try {
+    return { ok: true, origin: resolveCanonicalAppBaseUrl(c, options) };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Unable to resolve canonical APP_URL' };
+  }
 }
 
 export function resolveServerBindHost(env: Record<string, string | undefined> = process.env): string {

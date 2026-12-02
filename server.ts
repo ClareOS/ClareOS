@@ -1,5 +1,4 @@
 import 'dotenv/config';
-import crypto from 'node:crypto';
 import express from 'express';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -7,9 +6,14 @@ import path from 'node:path';
 import { createServer as createViteServer, type ViteDevServer } from 'vite';
 import { LocalD1Database } from './src/runtime/d1-sqlite';
 import { LocalKVNamespace } from './src/runtime/kv-local';
+import {
+  resolveOrInitializeLocalEncryptionKey,
+  resolveOrInitializeLocalSessionSecret,
+} from './src/runtime/local-secrets';
 import { LocalQueue } from './src/runtime/queue-local';
 import { LocalR2Bucket } from './src/runtime/r2-local';
 import { createWorkerApp, handleQueueBatch, handleScheduledSync } from './src/worker/index';
+import { logWorkerEvent } from './src/worker/logger';
 import { ensureAutoEncryptionKey } from './src/worker/security';
 import {
   applySecurityHeadersToExpress,
@@ -24,10 +28,12 @@ import {
 import type { WorkerEnv } from './src/worker/types';
 
 async function bootstrap() {
-  const port = 3000;
+  const port = Number(process.env.PORT) || 3000;
   const isProd = process.env.NODE_ENV === 'production';
 
-  const dataDir = path.resolve(process.cwd(), '.data');
+  const dataDir = process.env.CLAREOS_DATA_DIR
+    ? path.resolve(process.env.CLAREOS_DATA_DIR)
+    : path.resolve(process.cwd(), '.data');
   const db = new LocalD1Database(path.join(dataDir, 'worker-manager.db'));
   db.applyMigrations(path.resolve(process.cwd(), 'migrations'));
 
@@ -69,23 +75,46 @@ async function bootstrap() {
     GITHUB_INTEGRATION_CLIENT_ID: process.env.GITHUB_INTEGRATION_CLIENT_ID,
     GITHUB_INTEGRATION_CLIENT_SECRET: process.env.GITHUB_INTEGRATION_CLIENT_SECRET,
     GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+    CLAREOS_BROKER_BASE_URL: process.env.CLAREOS_BROKER_BASE_URL,
+    CLAREOS_BROKER_ENABLED: process.env.CLAREOS_BROKER_ENABLED,
+    CLAREOS_BROKER_ALLOW_LOCAL_HTTP: process.env.CLAREOS_BROKER_ALLOW_LOCAL_HTTP,
     DEPLOY_MAX_CONCURRENCY: process.env.DEPLOY_MAX_CONCURRENCY || '5',
     DEPLOY_MAX_RETRIES: process.env.DEPLOY_MAX_RETRIES || '3',
   };
 
-  if (!env.ENCRYPTION_KEY) {
-    fs.mkdirSync(dataDir, { recursive: true });
-    const localKeyPath = path.join(dataDir, 'local-encryption.key');
-    let localKey = '';
-    if (fs.existsSync(localKeyPath)) {
-      localKey = fs.readFileSync(localKeyPath, 'utf8').trim();
-    }
-    if (!/^[0-9a-f]{64}$/i.test(localKey)) {
-      localKey = crypto.randomBytes(32).toString('hex');
-      fs.writeFileSync(localKeyPath, localKey, { encoding: 'utf8', mode: 0o600 });
-    }
-    env.ENCRYPTION_KEY = localKey;
-    process.env.ENCRYPTION_KEY = localKey;
+  const resolvedEnc = resolveOrInitializeLocalEncryptionKey({
+    dataDir,
+    configuredKey: env.ENCRYPTION_KEY,
+    strictProduction: isProd,
+  });
+  env.ENCRYPTION_KEY = resolvedEnc.value;
+  process.env.ENCRYPTION_KEY = resolvedEnc.value;
+  if (resolvedEnc.source === 'generated') {
+    logWorkerEvent(
+      {
+        level: 'info',
+        event: 'server.encryption_key.generated',
+        details: { path: '.data/local-encryption.key' },
+      },
+      env
+    );
+  }
+
+  const resolvedSession = resolveOrInitializeLocalSessionSecret({
+    dataDir,
+    configuredSecret: env.SESSION_SECRET,
+  });
+  env.SESSION_SECRET = resolvedSession.value;
+  process.env.SESSION_SECRET = resolvedSession.value;
+  if (resolvedSession.source === 'generated') {
+    logWorkerEvent(
+      {
+        level: 'info',
+        event: 'server.session_secret.generated',
+        details: { path: '.data/local-session.secret' },
+      },
+      env
+    );
   }
 
   // Fail closed on startup if encryption key cannot be validated/initialized

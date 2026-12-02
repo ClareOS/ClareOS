@@ -3662,7 +3662,7 @@ describe('Security Hardening & Regression Suite', () => {
     expect(pkg.devDependencies.wrangler).toBeDefined();
     expect(pkg.devDependencies.wrangler).toMatch(/^\d+\.\d+\.\d+$/);
     expect(pkg.scripts.deploy).not.toContain('npx');
-    expect(pkg.scripts.deploy).toContain('wrangler deploy');
+    expect(pkg.scripts.deploy).toContain('scripts/one-click-deploy.ts');
     expect(pkg.scripts['deploy:migrate']).not.toContain('npx');
     expect(pkg.scripts['deploy:migrate']).toContain('wrangler d1 migrations apply');
     expect(pkg.scripts['security:scan-history']).toContain('scripts/scan-git-history.ts');

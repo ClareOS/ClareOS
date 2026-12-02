@@ -1,6 +1,10 @@
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
-import { redactSecrets } from './crypto';
+import { generateUuid, redactSecrets } from './crypto';
+import { REQUIRED_MIGRATIONS } from './d1-bootstrap';
+import { logWorkerEvent, toSafePublicError } from './logger';
+import { isEmailDeliveryConfigured } from './services/email';
+import { isBrokerIntegrationEnabled } from './services/broker-installation';
 import { accountRoutes } from './routes/accounts';
 import { agencyRoutes } from './routes/agency';
 import { aiRoutes } from './routes/ai';
@@ -110,8 +114,11 @@ export function createWorkerApp() {
     })
   );
 
-  // Ensure ALLOWED_HOSTS validation, fail-closed encryption key initialization, & consistent browser security headers
+  // Ensure ALLOWED_HOSTS validation, request IDs, fail-closed encryption key initialization, & consistent browser security headers
   app.use('*', async (c, next) => {
+    const requestId = c.req.header('X-Request-Id')?.trim().slice(0, 64) || generateUuid();
+    c.set('requestId', requestId);
+
     if (c.env && getAllowedHosts(c.env).length > 0) {
       const transport = resolveRequestTransport({
         request: c.req.raw,
@@ -121,6 +128,7 @@ export function createWorkerApp() {
       });
       if (!isHostAllowed(transport.host, c.env)) {
         applySecurityHeadersToHonoContext(c, { isApiOrDynamic: true });
+        c.header('X-Request-Id', requestId);
         return c.json({ error: 'Host not permitted by ALLOWED_HOSTS policy' }, 403);
       }
     }
@@ -129,11 +137,12 @@ export function createWorkerApp() {
         await ensureAutoEncryptionKey(c.env);
       } catch (err) {
         applySecurityHeadersToHonoContext(c, { isApiOrDynamic: true });
+        c.header('X-Request-Id', requestId);
         if (c.req.path.startsWith('/api/auth/')) {
           c.header('Cache-Control', 'no-store');
         }
         const safeMsg = redactSecrets(err instanceof Error ? err.message : 'Encryption configuration error');
-        return c.json({ error: safeMsg }, 503);
+        return c.json({ error: safeMsg, code: 'ENCRYPTION_NOT_READY', requestId }, 503);
       }
     }
     await next();
@@ -165,13 +174,102 @@ export function createWorkerApp() {
       });
     }
     applySecurityHeadersToHonoContext(c, { isApiOrDynamic: true });
+    c.header('X-Request-Id', requestId);
     if (c.req.path.startsWith('/api/auth/') && !c.res.headers.has('Cache-Control')) {
       c.header('Cache-Control', 'no-store');
     }
   });
 
-  app.get('/api/health', (c) => {
-    return c.json({ ok: true, service: 'clareos', timestamp: new Date().toISOString() });
+  app.get('/api/health', async (c) => {
+    const requestId = c.get('requestId');
+    let dbOk = false;
+    let appliedCount = 0;
+    const requiredCount = REQUIRED_MIGRATIONS.length;
+    try {
+      await c.env.DB.prepare('SELECT 1 AS ok').first();
+      const wmMig = await c.env.DB.prepare(`SELECT COUNT(*) AS cnt FROM _wm_migrations`)
+        .first<{ cnt: number }>()
+        .catch(() => null);
+      if (wmMig && typeof wmMig.cnt === 'number' && wmMig.cnt > 0) {
+        appliedCount = Number(wmMig.cnt);
+      } else {
+        const d1Mig = await c.env.DB.prepare(`SELECT COUNT(*) AS cnt FROM d1_migrations`)
+          .first<{ cnt: number }>()
+          .catch(() => null);
+        appliedCount = Number(d1Mig?.cnt ?? 0);
+      }
+      dbOk = true;
+    } catch (err) {
+      logWorkerEvent(
+        {
+          level: 'error',
+          event: 'health.database_check_failed',
+          requestId,
+          method: c.req.method,
+          path: c.req.path,
+          status: 503,
+          error: err instanceof Error ? err.message : String(err),
+        },
+        c.env
+      );
+      return c.json(
+        {
+          ok: false,
+          service: 'clareos',
+          status: 'unhealthy',
+          database: 'unavailable',
+          requestId,
+          timestamp: new Date().toISOString(),
+        },
+        503
+      );
+    }
+
+    const migrationsReady = appliedCount >= requiredCount;
+    const procEnv = typeof process !== 'undefined' ? process.env : undefined;
+    const aiConfigured = Boolean(c.env.GEMINI_API_KEY?.trim() || procEnv?.GEMINI_API_KEY?.trim());
+    const oauthConfigured = Boolean(
+      (c.env.CLOUDFLARE_OAUTH_CLIENT_ID?.trim() || procEnv?.CLOUDFLARE_OAUTH_CLIENT_ID?.trim()) ||
+        (c.env.AUTH_GOOGLE_CLIENT_ID?.trim() || procEnv?.AUTH_GOOGLE_CLIENT_ID?.trim()) ||
+        (c.env.AUTH_GITHUB_CLIENT_ID?.trim() || procEnv?.AUTH_GITHUB_CLIENT_ID?.trim()) ||
+        (c.env.AUTH_MICROSOFT_CLIENT_ID?.trim() || procEnv?.AUTH_MICROSOFT_CLIENT_ID?.trim())
+    );
+    const sessionSecretConfigured = Boolean(
+      c.env.SESSION_SECRET?.trim() || procEnv?.SESSION_SECRET?.trim()
+    );
+
+    if (!dbOk || !migrationsReady) {
+      return c.json(
+        {
+          ok: false,
+          service: 'clareos',
+          status: 'degraded',
+          database: 'migrations_pending',
+          migrations: { required: requiredCount, applied: appliedCount },
+          requestId,
+          timestamp: new Date().toISOString(),
+        },
+        503
+      );
+    }
+
+    return c.json({
+      ok: true,
+      service: 'clareos',
+      status: 'healthy',
+      database: 'ready',
+      migrations: { required: requiredCount, applied: appliedCount },
+      encryption: 'ready',
+      sessionSecretConfigured,
+      optionalServices: {
+        ai: aiConfigured,
+        email: isEmailDeliveryConfigured(c.env),
+        oauth: oauthConfigured,
+        broker: isBrokerIntegrationEnabled(c.env),
+      },
+      requestId,
+      timestamp: new Date().toISOString(),
+    });
   });
 
   app.route('/', authRoutes);
@@ -201,10 +299,26 @@ export function createWorkerApp() {
   app.route('/', installationRoutes);
 
   app.onError((err, c) => {
-    const safeMsg = redactSecrets(err.message || 'Internal server error');
-    console.error('[ClareOS API Error]', safeMsg);
+    const requestId = c.get('requestId') || generateUuid();
+    logWorkerEvent(
+      {
+        level: 'error',
+        event: 'api.unhandled_error',
+        requestId,
+        method: c.req.method,
+        path: c.req.path,
+        status: 500,
+        error: err.message || 'Internal server error',
+      },
+      c.env
+    );
+    const safePublic = toSafePublicError(err, { requestId, env: c.env });
     applySecurityHeadersToHonoContext(c, { isApiOrDynamic: true });
-    return c.json({ error: safeMsg }, 500);
+    c.header('X-Request-Id', requestId);
+    if (c.req.path.startsWith('/api/auth/')) {
+      c.header('Cache-Control', 'no-store');
+    }
+    return c.json(safePublic, 500);
   });
 
   return app;

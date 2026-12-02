@@ -1,5 +1,6 @@
 import { ensureD1SchemaBootstrapped } from './d1-bootstrap';
 import { createWorkerApp, handleQueueBatch, handleScheduledSync } from './index';
+import { logWorkerEvent, toSafePublicError } from './logger';
 import { generateCspNonce, injectCspNonceIntoHtml, withSecurityHeaders } from './security-headers';
 import type { DeployQueueMessage, WorkerEnv } from './types';
 
@@ -21,12 +22,57 @@ export default {
     ctx?: CloudflareExecutionContext
   ): Promise<Response> {
     const url = new URL(request.url);
-    const isBackendRoute = url.pathname.startsWith('/api/') || url.pathname.startsWith('/_proxy-gateway/');
+    const isBackendRoute =
+      url.pathname.startsWith('/api/') ||
+      url.pathname.startsWith('/_proxy-gateway/') ||
+      url.pathname.startsWith('/.well-known/');
 
     if (isBackendRoute || !env.ASSETS) {
-      await ensureD1SchemaBootstrapped(env.DB, {
-        disableRuntimeMutations: env.DISABLE_RUNTIME_MIGRATIONS === 'true',
-      });
+      try {
+        await ensureD1SchemaBootstrapped(env.DB, {
+          disableRuntimeMutations: env.DISABLE_RUNTIME_MIGRATIONS === 'true',
+        });
+      } catch (err) {
+        const requestId = crypto.randomUUID();
+        const safeErr = toSafePublicError(err, { requestId, env });
+        logWorkerEvent(
+          {
+            level: 'error',
+            event: 'worker.d1_bootstrap_failed',
+            requestId,
+            method: request.method,
+            path: url.pathname,
+            status: 503,
+            code: safeErr.code,
+            error: err instanceof Error ? err.message : String(err),
+          },
+          env
+        );
+        const body = JSON.stringify({
+          ok: false,
+          status: 'unhealthy',
+          database: 'not_ready',
+          error: safeErr.error,
+          code: safeErr.code,
+          requestId,
+        });
+        return withSecurityHeaders(
+          new Response(body, {
+            status: 503,
+            headers: {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Retry-After': '10',
+              'X-Request-Id': requestId,
+            },
+          }),
+          request,
+          {
+            isApiOrDynamic: true,
+            frameAncestorsOverride: env.CSP_FRAME_ANCESTORS,
+            env,
+          }
+        );
+      }
       const boundEnv: CloudflareExecutionEnv = ctx
         ? { ...env, waitUntil: (p) => ctx.waitUntil(p) }
         : env;

@@ -73,7 +73,7 @@ export function AuthView({
   const [orgSelectionToken, setOrgSelectionToken] = useState('');
   const [pendingOrgs, setPendingOrgs] = useState<OrganizationMembership[]>([]);
   const [ssoProviders, setSsoProviders] = useState<
-    Array<{ provider: 'google' | 'github' | 'microsoft'; configured: boolean; redirectUri: string }>
+    Array<{ provider: 'google' | 'github' | 'microsoft'; configured: boolean; redirectUri: string | null }>
   >([]);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -100,7 +100,7 @@ export function AuthView({
       }
     }
     apiFetch<{
-      providers: Array<{ provider: 'google' | 'github' | 'microsoft'; configured: boolean; redirectUri: string }>;
+      providers: Array<{ provider: 'google' | 'github' | 'microsoft'; configured: boolean; redirectUri: string | null }>;
     }>('/api/auth/oauth/providers')
       .then((res) => setSsoProviders(res.providers))
       .catch(() => setSsoProviders([]));

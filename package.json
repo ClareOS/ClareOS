@@ -14,7 +14,7 @@
     "migrations:check": "tsx scripts/migrate-d1.ts",
     "validate:docs": "tsx scripts/validate-docs.ts",
     "curators:manage": "tsx scripts/manage-curators.ts",
-    "deploy": "tsx scripts/one-click-deploy.ts --preflight && npm run build && wrangler deploy && tsx scripts/one-click-deploy.ts --post-deploy",
+    "deploy": "tsx scripts/one-click-deploy.ts",
     "deploy:check": "tsx scripts/one-click-deploy.ts --check",
     "deploy:migrate": "wrangler d1 migrations apply DB --remote",
     "deploy:one-click": "tsx scripts/cloudflare-deploy.ts --mode=install --auto-secrets",

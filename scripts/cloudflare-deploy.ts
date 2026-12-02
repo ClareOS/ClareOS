@@ -834,8 +834,46 @@ export function buildDeployPlan(opts: DeployCliOptions): DeployPlanStep[] {
   return steps.filter((s) => s.requiredInModes.includes(opts.mode));
 }
 
+const cachedBinaryPresence = new Map<string, boolean>();
+
+function hasBinaryInPath(binName: string): boolean {
+  const cached = cachedBinaryPresence.get(binName);
+  if (cached !== undefined) return cached;
+  const check = spawnSync(binName, ['--version'], { encoding: 'utf8', shell: false });
+  const available = !check.error && check.status === 0;
+  cachedBinaryPresence.set(binName, available);
+  return available;
+}
+
+export function resolveCliInvocation(command: string, args: string[]): { cmd: string; args: string[] } {
+  if (command === 'bunx') {
+    if (hasBinaryInPath('bunx')) {
+      return { cmd: 'bunx', args };
+    }
+    const wranglerIdx = args.indexOf('wrangler');
+    if (wranglerIdx !== -1) {
+      const localWrangler = path.resolve(process.cwd(), 'node_modules', '.bin', 'wrangler');
+      if (fs.existsSync(localWrangler)) {
+        return { cmd: localWrangler, args: args.slice(wranglerIdx + 1) };
+      }
+      return { cmd: 'npx', args };
+    }
+    return { cmd: 'npx', args };
+  }
+
+  if (command === 'bun') {
+    if (hasBinaryInPath('bun')) {
+      return { cmd: 'bun', args };
+    }
+    return { cmd: 'npm', args };
+  }
+
+  return { cmd: command, args };
+}
+
 function runJsonCommand<T>(command: string, args: string[]): { ok: boolean; data?: T; stderr?: string } {
-  const res = spawnSync(command, args, {
+  const resolved = resolveCliInvocation(command, args);
+  const res = spawnSync(resolved.cmd, resolved.args, {
     encoding: 'utf8',
     shell: false,
   });
@@ -885,7 +923,8 @@ function fetchRemoteCloudflareInventory(): {
 }
 
 function runProvisionCommand(command: string, args: string[]): { ok: boolean; output: string } {
-  const res = spawnSync(command, args, {
+  const resolved = resolveCliInvocation(command, args);
+  const res = spawnSync(resolved.cmd, resolved.args, {
     encoding: 'utf8',
     shell: false,
   });
@@ -1085,15 +1124,20 @@ function putWorkerSecret(params: {
 }): void {
   const envArgs = params.env === 'production' ? [] : ['--env', params.env];
   const cfgArgs = params.resolvedConfigPath ? ['--config', params.resolvedConfigPath] : [];
-  const res = spawnSync(
-    'bunx',
-    ['--no-install', 'wrangler', 'secret', 'put', params.name, ...cfgArgs, ...envArgs],
-    {
-      input: params.value,
-      encoding: 'utf8',
-      shell: false,
-    }
-  );
+  const resolved = resolveCliInvocation('bunx', [
+    '--no-install',
+    'wrangler',
+    'secret',
+    'put',
+    params.name,
+    ...cfgArgs,
+    ...envArgs,
+  ]);
+  const res = spawnSync(resolved.cmd, resolved.args, {
+    input: params.value,
+    encoding: 'utf8',
+    shell: false,
+  });
   if (res.status !== 0) {
     throw new Error(
       `Failed to set Worker secret "${params.name}" for "${params.env}": ${(res.stderr || res.stdout || '').trim() || 'unknown error'}`
@@ -1105,7 +1149,7 @@ function listWorkerSecrets(params: {
   env: DeployEnvironment;
   resolvedConfigPath: string | null;
 }): { ok: boolean; names: string[]; stderr?: string } {
-  const envArgs = ['--env', params.env === 'production' ? '' : params.env];
+  const envArgs = params.env === 'production' ? [] : ['--env', params.env];
   const cfgArgs = params.resolvedConfigPath ? ['--config', params.resolvedConfigPath] : [];
   const res = runJsonCommand<Array<{ name: string }>>('bunx', [
     '--no-install',
@@ -1441,7 +1485,8 @@ function runStep(
   resolvedConfigPath: string | null
 ): { output: string } {
   const effectiveCommand = withResolvedConfigArgs(step.command, resolvedConfigPath);
-  const cmdStr = effectiveCommand.join(' ');
+  const resolved = resolveCliInvocation(effectiveCommand[0], effectiveCommand.slice(1));
+  const cmdStr = [resolved.cmd, ...resolved.args].join(' ');
   console.log(`\n==> [${step.id}] ${step.label}`);
   console.log(`    $ ${cmdStr}`);
 
@@ -1459,7 +1504,7 @@ function runStep(
   }
 
   const captureOutput = step.id === 'deploy-worker' && !dryRun;
-  const result = spawnSync(effectiveCommand[0], effectiveCommand.slice(1), {
+  const result = spawnSync(resolved.cmd, resolved.args, {
     stdio: captureOutput ? ['inherit', 'pipe', 'pipe'] : 'inherit',
     encoding: captureOutput ? 'utf8' : undefined,
     shell: false,
@@ -1587,7 +1632,14 @@ async function main(): Promise<void> {
   console.log(`\n[clareos deploy] Completed successfully (${opts.env}, mode=${opts.mode}).`);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+export { main as runCloudflareDeployCli };
+
+const isDirectEntry =
+  typeof process !== 'undefined' &&
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]).endsWith('cloudflare-deploy.ts');
+
+if (isDirectEntry) {
   main().catch((err) => {
     console.error(`[clareos deploy] Error: ${err instanceof Error ? err.message : String(err)}`);
     process.exit(1);

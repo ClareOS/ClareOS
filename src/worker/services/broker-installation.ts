@@ -109,6 +109,13 @@ export function isBrokerLocalHttpAllowed(env: Partial<WorkerEnv> | undefined): b
 export function resolveBrokerEndpointBaseUrl(env: Partial<WorkerEnv> | undefined): string {
   const procVal = typeof process !== 'undefined' ? process.env?.CLAREOS_BROKER_BASE_URL : undefined;
   const raw = env?.CLAREOS_BROKER_BASE_URL || procVal || DEFAULT_CLAREOS_BROKER_BASE_URL;
+  if (!raw || !raw.trim()) {
+    throw new BrokerInstallationError(
+      'CLAREOS_BROKER_BASE_URL must be configured before using central broker integration.',
+      500,
+      'BROKER_URL_NOT_CONFIGURED'
+    );
+  }
   return normalizeBrokerBaseUrl(raw, {
     allowLocalHttp: isBrokerLocalHttpAllowed(env),
     isProduction: isProductionRuntime(env),
@@ -1130,11 +1137,11 @@ export async function getBrokerIntegrationStatus(
   viewerOrganizationId?: string
 ): Promise<BrokerPublicStatus> {
   const enabled = isBrokerIntegrationEnabled(env);
-  let brokerBaseUrl = DEFAULT_CLAREOS_BROKER_BASE_URL;
+  let brokerBaseUrl = '';
   try {
     brokerBaseUrl = resolveBrokerEndpointBaseUrl(env);
   } catch {
-    brokerBaseUrl = DEFAULT_CLAREOS_BROKER_BASE_URL;
+    brokerBaseUrl = '';
   }
 
   const row = await getActiveBrokerInstallationRow(env, { expectedOrigin: urls.origin });

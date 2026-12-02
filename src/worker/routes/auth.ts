@@ -36,7 +36,8 @@ import {
   setSessionCookie,
 } from '../security';
 import { setNoncedHtmlSecurityHeaders } from '../security-headers';
-import { resolveCanonicalAppBaseUrl } from '../trusted-proxy';
+import { logWorkerEvent } from '../logger';
+import { resolveCanonicalAppBaseUrl, tryResolveCanonicalAppBaseUrl } from '../trusted-proxy';
 import { isEmailDeliveryConfigured, sendTransactionalEmail } from '../services/email';
 import {
   clearDelegatedSessionsForAgencyUser,
@@ -159,6 +160,16 @@ function getBaseAppUrl(c: Context<{ Bindings: WorkerEnv; Variables: AppVariables
 
 function getRpId(c: Context<{ Bindings: WorkerEnv; Variables: AppVariables }>): string {
   return new URL(getBaseAppUrl(c)).hostname;
+}
+
+function getOptionalRpId(c: Context<{ Bindings: WorkerEnv; Variables: AppVariables }>): string | undefined {
+  const res = tryResolveCanonicalAppBaseUrl(c, { requireInProduction: true });
+  if (!res.ok) return undefined;
+  try {
+    return new URL(res.origin).hostname;
+  } catch {
+    return undefined;
+  }
 }
 
 async function createSessionForUser(
@@ -360,18 +371,16 @@ async function completeSignIn(
     const now = new Date().toISOString();
     const orgName = `${params.user.full_name}'s Workspace`;
     const orgSlug = `${slugify(orgName)}-${params.user.id.slice(0, 6)}`;
-    await c.env.DB.prepare(
-      `INSERT INTO organizations (id, name, slug, owner_user_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)`
-    )
-      .bind(orgId, orgName, orgSlug, params.user.id, now, now)
-      .run();
-    await c.env.DB.prepare(
-      `INSERT INTO organization_members (id, organization_id, user_id, role, custom_permissions_json, created_at, updated_at)
-       VALUES (?, ?, ?, 'super_admin', '{}', ?, ?)`
-    )
-      .bind(generateUuid(), orgId, params.user.id, now, now)
-      .run();
+    await c.env.DB.batch([
+      c.env.DB.prepare(
+        `INSERT INTO organizations (id, name, slug, owner_user_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      ).bind(orgId, orgName, orgSlug, params.user.id, now, now),
+      c.env.DB.prepare(
+        `INSERT INTO organization_members (id, organization_id, user_id, role, custom_permissions_json, created_at, updated_at)
+         VALUES (?, ?, ?, 'super_admin', '{}', ?, ?)`
+      ).bind(generateUuid(), orgId, params.user.id, now, now),
+    ]);
     memberships = await getUserMemberships(c.env.DB, params.user.id);
   }
 
@@ -557,43 +566,50 @@ authRoutes.post('/api/auth/register', async (c) => {
   const passwordHash = hashPasswordArgon2id(parsed.data.password);
   const orgSlug = `${slugify(effectiveOrgName)}-${userId.slice(0, 6)}`;
 
-  await c.env.DB.prepare(
-    `INSERT INTO users (id, email, full_name, password_hash, email_verified, last_login_at, password_updated_at, created_at, updated_at)
-     VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)`
-  )
-    .bind(userId, email, parsed.data.fullName.trim(), passwordHash, now, now, now, now)
-    .run();
-
-  await c.env.DB.prepare(
-    `INSERT INTO organizations (id, name, slug, owner_user_id, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?)`
-  )
-    .bind(orgId, effectiveOrgName, orgSlug, userId, now, now)
-    .run();
-
-  await c.env.DB.prepare(
-    `INSERT INTO organization_members (id, organization_id, user_id, role, custom_permissions_json, created_at, updated_at)
-     VALUES (?, ?, ?, 'super_admin', '{}', ?, ?)`
-  )
-    .bind(memberId, orgId, userId, now, now)
-    .run();
+  try {
+    await c.env.DB.batch([
+      c.env.DB.prepare(
+        `INSERT INTO users (id, email, full_name, password_hash, email_verified, last_login_at, password_updated_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)`
+      ).bind(userId, email, parsed.data.fullName.trim(), passwordHash, now, now, now, now),
+      c.env.DB.prepare(
+        `INSERT INTO organizations (id, name, slug, owner_user_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      ).bind(orgId, effectiveOrgName, orgSlug, userId, now, now),
+      c.env.DB.prepare(
+        `INSERT INTO organization_members (id, organization_id, user_id, role, custom_permissions_json, created_at, updated_at)
+         VALUES (?, ?, ?, 'super_admin', '{}', ?, ?)`
+      ).bind(memberId, orgId, userId, now, now),
+    ]);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.toLowerCase() : '';
+    if (msg.includes('unique')) {
+      return c.json({ error: 'An account with this email already exists' }, 409);
+    }
+    throw err;
+  }
 
   const emailConfigured = isEmailDeliveryConfigured(c.env);
   let emailVerificationSent = false;
   let emailDeliveryFailed = false;
   if (emailConfigured) {
-    const verifyToken = generateSecureToken(24);
-    const verifyExpires = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
-    const verifyRowId = generateUuid();
-    await c.env.DB.prepare(
-      `INSERT INTO email_verifications (id, user_id, email, token_hash, expires_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`
-    )
-      .bind(verifyRowId, userId, email, sha256Hex(verifyToken), verifyExpires, now)
-      .run();
-
-    const verifyUrl = `${getBaseAppUrl(c)}/?verifyToken=${encodeURIComponent(verifyToken)}`;
+    let verifyRowId: string | null = null;
     try {
+      const originRes = tryResolveCanonicalAppBaseUrl(c, { requireInProduction: true });
+      if (!originRes.ok) {
+        throw new Error(originRes.error);
+      }
+      const verifyToken = generateSecureToken(24);
+      const verifyExpires = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+      verifyRowId = generateUuid();
+      await c.env.DB.prepare(
+        `INSERT INTO email_verifications (id, user_id, email, token_hash, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+        .bind(verifyRowId, userId, email, sha256Hex(verifyToken), verifyExpires, now)
+        .run();
+
+      const verifyUrl = `${originRes.origin}/?verifyToken=${encodeURIComponent(verifyToken)}`;
       await sendTransactionalEmail(c.env, {
         to: email,
         subject: 'Verify your ClareOS email address',
@@ -601,9 +617,24 @@ authRoutes.post('/api/auth/register', async (c) => {
         html: `<p>Welcome to ClareOS.</p><p><a href="${verifyUrl.replace(/&/g, '&amp;')}">Verify your email address</a> (expires in 24 hours).</p>`,
       });
       emailVerificationSent = true;
-    } catch {
+    } catch (emailErr) {
       emailDeliveryFailed = true;
-      await c.env.DB.prepare(`DELETE FROM email_verifications WHERE id = ?`).bind(verifyRowId).run();
+      if (verifyRowId) {
+        await c.env.DB.prepare(`DELETE FROM email_verifications WHERE id = ?`)
+          .bind(verifyRowId)
+          .run()
+          .catch(() => undefined);
+      }
+      logWorkerEvent(
+        {
+          level: 'warn',
+          event: 'auth.register.verification_email_skipped',
+          requestId: c.get('requestId'),
+          error: emailErr instanceof Error ? emailErr.message : 'Verification email delivery failed',
+          details: { userId },
+        },
+        c.env
+      );
     }
   }
 
@@ -1099,6 +1130,17 @@ authRoutes.post('/api/auth/forgot-password', async (c) => {
     );
   }
 
+  const originRes = tryResolveCanonicalAppBaseUrl(c, { requireInProduction: true });
+  if (!originRes.ok) {
+    return c.json(
+      {
+        error: 'Canonical APP_URL must be configured before sending password reset links.',
+        code: 'APP_URL_REQUIRED',
+      },
+      503
+    );
+  }
+
   const user = await c.env.DB.prepare(`SELECT id FROM users WHERE email = ?`)
     .bind(email)
     .first<{ id: string }>();
@@ -1121,7 +1163,7 @@ authRoutes.post('/api/auth/forgot-password', async (c) => {
       .bind(resetId, user.id, tokenHash, expiresAt, now.toISOString())
       .run();
 
-    const resetUrl = `${getBaseAppUrl(c)}/?resetToken=${encodeURIComponent(rawResetToken)}`;
+    const resetUrl = `${originRes.origin}/?resetToken=${encodeURIComponent(rawResetToken)}`;
     try {
       await sendTransactionalEmail(c.env, {
         to: email,
@@ -1358,6 +1400,17 @@ authRoutes.post('/api/auth/resend-verification', authMiddleware(), async (c) => 
     );
   }
 
+  const originRes = tryResolveCanonicalAppBaseUrl(c, { requireInProduction: true });
+  if (!originRes.ok) {
+    return c.json(
+      {
+        error: 'Canonical APP_URL must be configured before sending email verification links.',
+        code: 'APP_URL_REQUIRED',
+      },
+      503
+    );
+  }
+
   const now = new Date().toISOString();
   const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
   const token = generateSecureToken(24);
@@ -1374,7 +1427,7 @@ authRoutes.post('/api/auth/resend-verification', authMiddleware(), async (c) => 
     .bind(verifyId, auth.userId, auth.email, sha256Hex(token), expiresAt, now)
     .run();
 
-  const verifyUrl = `${getBaseAppUrl(c)}/?verifyToken=${encodeURIComponent(token)}`;
+  const verifyUrl = `${originRes.origin}/?verifyToken=${encodeURIComponent(token)}`;
   try {
     await sendTransactionalEmail(c.env, {
       to: auth.email,
@@ -2033,8 +2086,19 @@ authRoutes.post('/api/auth/passkeys/register-options', authMiddleware(), require
   const resolvedUv: 'required' | 'preferred' | 'discouraged' =
     userRow?.mfa_enabled ? 'required' : (requestedUv ?? 'preferred');
 
+  const originRes = tryResolveCanonicalAppBaseUrl(c, { requireInProduction: true });
+  if (!originRes.ok) {
+    return c.json(
+      {
+        error: 'Canonical APP_URL or ALLOWED_HOSTS must be configured for WebAuthn passkeys.',
+        code: 'APP_URL_REQUIRED',
+      },
+      503
+    );
+  }
+
   const challenge = generateSecureToken(32);
-  const rpId = getRpId(c);
+  const rpId = new URL(originRes.origin).hostname;
   const now = new Date();
   const expiresAt = new Date(now.getTime() + 5 * 60 * 1000).toISOString();
 
@@ -2250,8 +2314,19 @@ authRoutes.post('/api/auth/passkeys/login-options', async (c) => {
   const rawEmail = optsParsed.data.email ? optsParsed.data.email.trim().toLowerCase() : null;
   const resolvedUv: 'required' | 'preferred' | 'discouraged' = optsParsed.data.userVerification ?? 'preferred';
 
+  const originRes = tryResolveCanonicalAppBaseUrl(c, { requireInProduction: true });
+  if (!originRes.ok) {
+    return c.json(
+      {
+        error: 'Canonical APP_URL or ALLOWED_HOSTS must be configured for WebAuthn passkeys.',
+        code: 'APP_URL_REQUIRED',
+      },
+      503
+    );
+  }
+
   const challenge = generateSecureToken(32);
-  const rpId = getRpId(c);
+  const rpId = new URL(originRes.origin).hostname;
   const now = new Date();
   const expiresAt = new Date(now.getTime() + 5 * 60 * 1000).toISOString();
 
@@ -2524,16 +2599,20 @@ function getSsoProviderCredentials(env: WorkerEnv, provider: 'google' | 'github'
 }
 
 authRoutes.get('/api/auth/oauth/providers', (c) => {
-  const baseUrl = getBaseAppUrl(c);
+  const baseResolution = tryResolveCanonicalAppBaseUrl(c, { requireInProduction: true });
   const providers = (['google', 'github', 'microsoft'] as const).map((p) => {
     const cfg = getSsoProviderCredentials(c.env, p);
     return {
       provider: p,
       configured: Boolean(cfg.clientId && cfg.clientSecret),
-      redirectUri: `${baseUrl}/api/auth/oauth/${p}/callback`,
+      redirectUri: baseResolution.ok ? `${baseResolution.origin}/api/auth/oauth/${p}/callback` : null,
     };
   });
-  return c.json({ providers, emailDeliveryConfigured: isEmailDeliveryConfigured(c.env) });
+  return c.json({
+    providers,
+    emailDeliveryConfigured: isEmailDeliveryConfigured(c.env),
+    appUrlConfigured: baseResolution.ok,
+  });
 });
 
 authRoutes.get('/api/auth/oauth/linked', authMiddleware(), async (c) => {
@@ -2603,7 +2682,8 @@ authRoutes.post('/api/auth/oauth/:provider/start', async (c) => {
   }
   const provider = parsedProv.data;
   const creds = getSsoProviderCredentials(c.env, provider);
-  const redirectUri = `${getBaseAppUrl(c)}/api/auth/oauth/${provider}/callback`;
+  const baseResolution = tryResolveCanonicalAppBaseUrl(c, { requireInProduction: true });
+  const redirectUri = baseResolution.ok ? `${baseResolution.origin}/api/auth/oauth/${provider}/callback` : null;
 
   if (!creds.clientId || !creds.clientSecret) {
     const envPrefix = `AUTH_${provider.toUpperCase()}`;
@@ -2614,6 +2694,16 @@ authRoutes.post('/api/auth/oauth/:provider/start', async (c) => {
         redirectUri,
       },
       400
+    );
+  }
+
+  if (!redirectUri) {
+    return c.json(
+      {
+        error: 'Canonical APP_URL or ALLOWED_HOSTS must be configured before starting OAuth single sign-on.',
+        code: 'APP_URL_REQUIRED',
+      },
+      503
     );
   }
 
@@ -3086,18 +3176,23 @@ authRoutes.post('/api/team/members', authMiddleware(), requireVerifiedEmail('del
   const emailConfigured = isEmailDeliveryConfigured(c.env);
   let emailVerificationSent = false;
   if (emailConfigured) {
-    const verifyToken = generateSecureToken(24);
-    const verifyExpires = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
-    const verifyRowId = generateUuid();
-    await c.env.DB.prepare(
-      `INSERT INTO email_verifications (id, user_id, email, token_hash, expires_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`
-    )
-      .bind(verifyRowId, user.id, email, sha256Hex(verifyToken), verifyExpires, now)
-      .run();
-
-    const verifyUrl = `${getBaseAppUrl(c)}/?verifyToken=${encodeURIComponent(verifyToken)}`;
+    let verifyRowId: string | null = null;
     try {
+      const originRes = tryResolveCanonicalAppBaseUrl(c, { requireInProduction: true });
+      if (!originRes.ok) {
+        throw new Error(originRes.error);
+      }
+      const verifyToken = generateSecureToken(24);
+      const verifyExpires = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+      verifyRowId = generateUuid();
+      await c.env.DB.prepare(
+        `INSERT INTO email_verifications (id, user_id, email, token_hash, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+        .bind(verifyRowId, user.id, email, sha256Hex(verifyToken), verifyExpires, now)
+        .run();
+
+      const verifyUrl = `${originRes.origin}/?verifyToken=${encodeURIComponent(verifyToken)}`;
       await sendTransactionalEmail(c.env, {
         to: email,
         subject: 'Verify your ClareOS email address',
@@ -3106,7 +3201,12 @@ authRoutes.post('/api/team/members', authMiddleware(), requireVerifiedEmail('del
       });
       emailVerificationSent = true;
     } catch {
-      await c.env.DB.prepare(`DELETE FROM email_verifications WHERE id = ?`).bind(verifyRowId).run();
+      if (verifyRowId) {
+        await c.env.DB.prepare(`DELETE FROM email_verifications WHERE id = ?`)
+          .bind(verifyRowId)
+          .run()
+          .catch(() => undefined);
+      }
     }
   }
 
@@ -3517,7 +3617,7 @@ authRoutes.post('/api/auth/magic-link/start', async (c) => {
   const tsResult = await verifyTurnstileToken(c.env, {
     token: parsed.data.turnstileToken,
     expectedAction: 'magic_link',
-    expectedHostname: getRpId(c),
+    expectedHostname: getOptionalRpId(c),
     remoteIp: ip,
   });
   if (!tsResult.verified) {
@@ -3529,29 +3629,32 @@ authRoutes.post('/api/auth/magic-link/start', async (c) => {
     .first<{ id: string; email: string }>();
 
   if (user && isEmailDeliveryConfigured(c.env)) {
-    const rawToken = generateSecureToken(32);
-    const tokenHash = sha256Hex(rawToken);
-    const tokenId = generateUuid();
-    const now = new Date().toISOString();
-    const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+    const originRes = tryResolveCanonicalAppBaseUrl(c, { requireInProduction: true });
+    if (originRes.ok) {
+      const rawToken = generateSecureToken(32);
+      const tokenHash = sha256Hex(rawToken);
+      const tokenId = generateUuid();
+      const now = new Date().toISOString();
+      const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
 
-    await c.env.DB.prepare(
-      `INSERT INTO auth_tokens (id, user_id, email, purpose, token_hash, otp_hash, attempts, max_attempts, expires_at, ip_address, created_at)
-       VALUES (?, ?, ?, 'magic_link', ?, NULL, 0, 1, ?, ?, ?)`
-    )
-      .bind(tokenId, user.id, email, tokenHash, expiresAt, ip, now)
-      .run();
+      await c.env.DB.prepare(
+        `INSERT INTO auth_tokens (id, user_id, email, purpose, token_hash, otp_hash, attempts, max_attempts, expires_at, ip_address, created_at)
+         VALUES (?, ?, ?, 'magic_link', ?, NULL, 0, 1, ?, ?, ?)`
+      )
+        .bind(tokenId, user.id, email, tokenHash, expiresAt, ip, now)
+        .run();
 
-    const magicUrl = `${getBaseAppUrl(c)}/?magicToken=${encodeURIComponent(rawToken)}`;
-    try {
-      await sendTransactionalEmail(c.env, {
-        to: email,
-        subject: 'Your ClareOS sign-in link',
-        text: `Use this single-use sign-in link to access ClareOS (expires in 15 minutes):\n${magicUrl}\n`,
-        html: `<p>Use this single-use sign-in link to access ClareOS (expires in 15 minutes):</p><p><a href="${magicUrl.replace(/&/g, '&amp;')}">Sign in to ClareOS</a></p>`,
-      });
-    } catch {
-      await c.env.DB.prepare(`DELETE FROM auth_tokens WHERE id = ?`).bind(tokenId).run();
+      const magicUrl = `${originRes.origin}/?magicToken=${encodeURIComponent(rawToken)}`;
+      try {
+        await sendTransactionalEmail(c.env, {
+          to: email,
+          subject: 'Your ClareOS sign-in link',
+          text: `Use this single-use sign-in link to access ClareOS (expires in 15 minutes):\n${magicUrl}\n`,
+          html: `<p>Use this single-use sign-in link to access ClareOS (expires in 15 minutes):</p><p><a href="${magicUrl.replace(/&/g, '&amp;')}">Sign in to ClareOS</a></p>`,
+        });
+      } catch {
+        await c.env.DB.prepare(`DELETE FROM auth_tokens WHERE id = ?`).bind(tokenId).run();
+      }
     }
   }
 
@@ -3632,7 +3735,7 @@ authRoutes.post('/api/auth/email-otp/send', async (c) => {
   const tsResult = await verifyTurnstileToken(c.env, {
     token: parsed.data.turnstileToken,
     expectedAction: 'email_otp',
-    expectedHostname: getRpId(c),
+    expectedHostname: getOptionalRpId(c),
     remoteIp: ip,
   });
   if (!tsResult.verified) {
