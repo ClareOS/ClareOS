@@ -44,8 +44,15 @@ jobs:
       - name: Validate documentation links and anchors
         run: bun run validate:docs
 
-      - name: Run full Vitest suite
-        run: bun run test
+      - name: Run full Vitest suite with coverage
+        run: bun run test:coverage
+
+      - name: Upload coverage artifact
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report-typescript
+          path: coverage/cobertura-coverage.xml
 
       - name: Build production bundle
         run: bun run build
@@ -159,3 +166,23 @@ jobs:
           test -f bun.lock
           bun pm ls --all >/dev/null
           bun audit --audit-level=high
+
+  upload-coverage-typescript:
+    name: Upload TypeScript Coverage Report
+    needs: verify
+    if: ${{ !cancelled() && needs.verify.result == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      code-quality: write
+    steps:
+      - name: Download coverage artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: coverage-report-typescript
+
+      - uses: actions/upload-code-coverage@v1
+        with:
+          file: cobertura-coverage.xml
+          language: TypeScript
+          label: code-coverage-agent
