@@ -572,4 +572,67 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
     expect(invalidSupplied.errors.length).toBeGreaterThan(0);
     expect(invalidSupplied.errors.join('\n')).not.toContain(badSuppliedKey);
   });
+
+  it('parses safe deployment targets, rejects unknown arguments, and orders remote inspection after local build gates', () => {
+    const staging = parseDeployArgs(['--env', 'staging']);
+    expect(staging.env).toBe('staging');
+    expect(staging.databaseName).toBe('clareos-db-staging');
+    expect(parseDeployArgs(['--env=preview']).env).toBe('preview');
+    expect(() => parseDeployArgs(['--env', 'stagin'])).toThrow(/Invalid --env/);
+    expect(() => parseDeployArgs(['--env'])).toThrow(/requires a non-empty value/);
+    expect(() => parseDeployArgs(['--env', 'staging', 'unexpected'])).toThrow(/Unexpected positional argument/);
+    expect(() => parseDeployArgs(['--env=stagingg'])).toThrow(/Invalid --env/);
+    expect(() => parseDeployArgs(['--unknown-flag'])).toThrow(/Unknown deployment option/);
+    expect(() => parseDeployArgs(['--app-url=http://clareos.example.com', '--env', 'production'])).toThrow(/must use https/);
+
+    const plan = buildDeployPlan(staging);
+    const ids = plan.map((step) => step.id);
+    expect(ids.indexOf('build-bundle')).toBeLessThan(ids.indexOf('wrangler-dry-run'));
+    expect(ids.indexOf('wrangler-dry-run')).toBeLessThan(ids.indexOf('inspect-secrets'));
+    expect(ids.indexOf('inspect-secrets')).toBeLessThan(ids.indexOf('apply-d1-migrations'));
+    expect(ids).toContain('deploy-worker');
+
+    const migrate = buildDeployPlan(parseDeployArgs(['--mode', 'migrate', '--env', 'staging', '--no-auto-create']));
+    const migrateIds = migrate.map((step) => step.id);
+    expect(migrateIds).toContain('inspect-secrets');
+    expect(migrateIds).toContain('apply-d1-migrations');
+    expect(migrateIds).not.toContain('deploy-worker');
+    expect(migrateIds).not.toContain('build-bundle');
+  });
+
+  it('rejects unrecognized Wrangler environments and detects staging-preview resource collisions', () => {
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'clareos-wrangler-env-'));
+    cleanups.push(() => fs.rmSync(temp, { recursive: true, force: true }));
+    const wranglerPath = path.join(temp, 'wrangler.toml');
+    fs.writeFileSync(wranglerPath, '[env.production]\nname = "clareos"\n[env.staging]\nname = "clareos-staging"\n[env.qa]\nname = "clareos-qa"\n');
+    expect(() => parseWranglerEnvironments(wranglerPath)).toThrow(/Unsupported Wrangler environment section/);
+
+    const cfg = (env: 'production' | 'staging' | 'preview'): WranglerEnvironmentConfig => ({
+      env,
+      workerName: `clareos-${env}`,
+      accountId: '0123456789abcdef0123456789abcdef',
+      hasD1: true,
+      hasKv: true,
+      r2Enabled: true,
+      queuesEnabled: false,
+      databaseName: `clareos-db-${env}`,
+      databaseId: env === 'staging' ? '11111111-2222-4333-8444-555555555555' : null,
+      kvNamespaceId: env === 'staging' ? 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' : null,
+      bucketNames: [env === 'staging' ? 'shared-bucket' : `bucket-${env}`],
+      vars: {},
+    });
+    const collision = validateEnvironmentIsolation({
+      production: cfg('production'),
+      staging: cfg('staging'),
+      preview: {
+        ...cfg('preview'),
+        databaseId: '11111111-2222-4333-8444-555555555555',
+        kvNamespaceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        bucketNames: ['shared-bucket'],
+      },
+    });
+    expect(collision.valid).toBe(false);
+    expect(collision.errors.some((error) => error.includes('[staging] and [preview]'))).toBe(true);
+  });
+
 });
