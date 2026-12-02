@@ -3653,22 +3653,48 @@ describe('Security Hardening & Regression Suite', () => {
     expect(() => getEncryptionKey(kvOnlyProdEnv)).toThrow(/must be configured in production/i);
   });
 
-  it('34. pins wrangler in devDependencies, avoids unpinned npx in deployment scripts, and locks wrangler in bun.lock', () => {
+  it('34. pins wrangler in devDependencies, avoids unpinned npx in deployment scripts, and locks wrangler & patched ws in bun.lock', async () => {
     const rootDir = path.resolve(process.cwd());
     const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8')) as {
       scripts: Record<string, string>;
+      dependencies: Record<string, string>;
       devDependencies: Record<string, string>;
+      overrides?: Record<string, string>;
     };
     expect(pkg.devDependencies.wrangler).toBeDefined();
     expect(pkg.devDependencies.wrangler).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(pkg.overrides?.ws).toBe('^8.23.1');
     expect(pkg.scripts.deploy).not.toContain('npx');
     expect(pkg.scripts.deploy).toContain('scripts/one-click-deploy.ts');
     expect(pkg.scripts['deploy:migrate']).not.toContain('npx');
     expect(pkg.scripts['deploy:migrate']).toContain('wrangler d1 migrations apply');
     expect(pkg.scripts['security:scan-history']).toContain('scripts/scan-git-history.ts');
 
-    const lockText = fs.readFileSync(path.join(rootDir, 'bun.lock'), 'utf8');
-    expect(lockText).toContain(`"wrangler@${pkg.devDependencies.wrangler}"`);
+    const gitignore = fs.readFileSync(path.join(rootDir, '.gitignore'), 'utf8');
+    expect(gitignore.split(/\r?\n/).map((line) => line.trim())).not.toContain('bun.lock');
+
+    const lockPath = path.join(rootDir, 'bun.lock');
+    expect(fs.existsSync(lockPath)).toBe(true);
+    const { parse } = await import('jsonc-parser');
+    const lockText = fs.readFileSync(lockPath, 'utf8');
+    const lockJson = parse(lockText) as {
+      lockfileVersion: number;
+      overrides?: Record<string, string>;
+      workspaces: Record<
+        string,
+        {
+          dependencies?: Record<string, string>;
+          devDependencies?: Record<string, string>;
+        }
+      >;
+      packages: Record<string, unknown[]>;
+    };
+    expect(lockJson.lockfileVersion).toBeGreaterThanOrEqual(1);
+    expect(lockJson.workspaces['']?.dependencies).toEqual(pkg.dependencies);
+    expect(lockJson.workspaces['']?.devDependencies).toEqual(pkg.devDependencies);
+    expect(lockJson.overrides?.ws).toBe(pkg.overrides?.ws);
+    expect(lockJson.packages.wrangler?.[0]).toBe(`wrangler@${pkg.devDependencies.wrangler}`);
+    expect(String(lockJson.packages.ws?.[0] || '')).toMatch(/^ws@8\.(2[3-9]|[3-9]\d+)\.\d+$/);
 
     const deployMd = fs.readFileSync(path.join(rootDir, 'DEPLOYMENT.md'), 'utf8');
     expect(deployMd).toContain('bun install --frozen-lockfile');

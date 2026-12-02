@@ -64,6 +64,9 @@
     "typescript": "^7.0.2",
     "wrangler": "4.169.0"
   },
+  "overrides": {
+    "ws": "^8.23.1"
+  },
   "cloudflare": {
     "bindings": {
       "DB": {
