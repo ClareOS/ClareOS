@@ -665,8 +665,8 @@ export function parseDeployArgs(argv: string[]): DeployCliOptions {
         if (parsed.username || parsed.password || parsed.search || parsed.hash || parsed.pathname !== '/') {
           throw new Error('--app-url must be an origin only (no credentials, path, query, or fragment).');
         }
-        if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && env !== 'production')) {
-          throw new Error('Production --app-url must use https://.');
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+          throw new Error('APP_URL must use https:// (or http:// for non-production local environments).');
         }
         appUrl = parsed.origin;
         break;
@@ -1545,7 +1545,7 @@ function resolveAndVerifyLiveEnvironment(
     ? baseEnvConfig.bucketNames.filter((name) => !r2Inventory!.buckets.some((b) => b.name === name))
     : [];
 
-  if (opts.autoCreate && (resolved.missingD1Name || resolved.missingKvTitle || missingR2Buckets.length > 0)) {
+  if (opts.autoCreate && opts.mode !== 'migrate' && (resolved.missingD1Name || resolved.missingKvTitle || missingR2Buckets.length > 0)) {
     const blockingErrors = resolved.errors.filter(
       (msg) => !msg.startsWith(`[${opts.env}] No existing D1 database`) && !msg.startsWith(`[${opts.env}] No existing KV namespace`)
     );
@@ -1628,7 +1628,7 @@ function resolveAndVerifyLiveEnvironment(
       );
     }
   } else {
-    secretNames = deferSecretProvisioning ? undefined : secretsList.names;
+    secretNames = deferSecretProvisioning || opts.mode === 'migrate' ? undefined : secretsList.names;
   }
 
   const validation = validateRemoteResourcesAndSecrets({
@@ -1923,6 +1923,9 @@ async function main(): Promise<void> {
       verifiedUrl = verifiedUrl || opts.appUrl || process.env.APP_URL?.trim() || deployedWorkerUrl;
       if (!verifiedUrl) {
         throw new Error('[health-check] Cannot determine a verified deployment URL. Supply --app-url=https://... or APP_URL; refusing to report deployment success without a live health probe.');
+      }
+      if (opts.env === 'production' && new URL(verifiedUrl).protocol !== 'https:') {
+        throw new Error('[health-check] Production health-check URL must use HTTPS.');
       }
       await verifyLiveHealthEndpoint(verifiedUrl);
     }
