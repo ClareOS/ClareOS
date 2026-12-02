@@ -1052,7 +1052,33 @@ function runJsonCommand<T>(
   }
 }
 
-export function fetchRemoteCloudflareInventory(options?: {
+export export function parseWranglerWhoAmIAccountIds(output: string): string[] {
+  const ids = [...output.matchAll(/Account ID\\s*:\\s*([0-9a-f]{32})/gi)].map((match) => match[1].toLowerCase());
+  return [...new Set(ids)];
+}
+
+function verifyAuthenticatedCloudflareAccount(expectedAccountId?: string | null): string {
+  const resolved = resolveCliInvocation('bunx', ['--no-install', 'wrangler', 'whoami']);
+  const result = spawnSync(resolved.cmd, resolved.args, { encoding: 'utf8', shell: false });
+  const output = `${result.stdout || ''}\\n${result.stderr || ''}`;
+  if (result.status !== 0) {
+    throw new Error(`Unable to verify authenticated Cloudflare account: ${output.trim() || 'wrangler whoami failed'}`);
+  }
+  const ids = parseWranglerWhoAmIAccountIds(output);
+  if (ids.length === 0) {
+    throw new Error('Wrangler whoami did not expose a verifiable Account ID. Refusing to inspect or mutate Cloudflare resources.');
+  }
+  const expected = expectedAccountId?.trim().toLowerCase();
+  if (expected && !ids.includes(expected)) {
+    throw new Error(`Authenticated Wrangler account does not match the intended Cloudflare account ${expected}.`);
+  }
+  if (!expected && ids.length !== 1) {
+    throw new Error('Multiple Cloudflare accounts were reported by Wrangler. Set CLOUDFLARE_ACCOUNT_ID to select the intended account explicitly.');
+  }
+  return expected || ids[0];
+}
+
+function fetchRemoteCloudflareInventory(options?: {
   runCli?: CliRunnerFn;
 }): {
   d1Databases: CloudflareD1Record[];
@@ -1526,8 +1552,9 @@ function resolveAndVerifyLiveEnvironment(
   r2Buckets?: CloudflareR2Record[];
   workerExistedBefore: boolean;
 } {
-  let { d1Databases, kvNamespaces } = fetchRemoteCloudflareInventory();
   const baseEnvConfig = allEnvs[opts.env];
+  verifyAuthenticatedCloudflareAccount(process.env.CLOUDFLARE_ACCOUNT_ID?.trim() || baseEnvConfig.accountId);
+  let { d1Databases, kvNamespaces } = fetchRemoteCloudflareInventory();
 
   let r2Inventory:
     | { capabilityEnabled: boolean; buckets: CloudflareR2Record[]; error?: string }
@@ -1678,6 +1705,9 @@ function syncWranglerTomlFromRemote(wranglerTomlPath: string): void {
   if (!check.exists) {
     throw new Error('wrangler.toml not found in current working directory.');
   }
+  const configuredAccountIds = [...new Set(Object.values(check.environments).map((cfg) => cfg.accountId).filter((id): id is string => Boolean(id)))];
+  if (configuredAccountIds.length > 1) throw new Error('Cannot sync Wrangler IDs across multiple configured Cloudflare accounts in one operation.');
+  verifyAuthenticatedCloudflareAccount(process.env.CLOUDFLARE_ACCOUNT_ID?.trim() || configuredAccountIds[0]);
   const { d1Databases, kvNamespaces } = fetchRemoteCloudflareInventory();
   let tomlText = fs.readFileSync(wranglerTomlPath, 'utf8');
   let changed = false;
