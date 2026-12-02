@@ -587,8 +587,8 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
 
     const plan = buildDeployPlan(staging);
     const ids = plan.map((step) => step.id);
-    expect(ids.indexOf('build-bundle')).toBeLessThan(ids.indexOf('wrangler-dry-run'));
-    expect(ids.indexOf('wrangler-dry-run')).toBeLessThan(ids.indexOf('inspect-secrets'));
+    expect(ids.indexOf('build-bundle')).toBeLessThan(ids.indexOf('inspect-secrets'));
+    expect(ids.indexOf('inspect-secrets')).toBeLessThan(ids.indexOf('wrangler-dry-run'));
     expect(ids.indexOf('inspect-secrets')).toBeLessThan(ids.indexOf('apply-d1-migrations'));
     expect(ids).toContain('deploy-worker');
 
