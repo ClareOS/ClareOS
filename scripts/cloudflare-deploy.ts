@@ -1052,7 +1052,7 @@ function runJsonCommand<T>(
   }
 }
 
-export export function parseWranglerWhoAmIAccountIds(output: string): string[] {
+export function parseWranglerWhoAmIAccountIds(output: string): string[] {
   const ids = [...output.matchAll(/Account ID\s*:\s*([0-9a-f]{32})/gi)].map((match) => match[1].toLowerCase());
   return [...new Set(ids)];
 }
@@ -1078,7 +1078,7 @@ function verifyAuthenticatedCloudflareAccount(expectedAccountId?: string | null)
   return expected || ids[0];
 }
 
-function fetchRemoteCloudflareInventory(options?: {
+export function fetchRemoteCloudflareInventory(options?: {
   runCli?: CliRunnerFn;
 }): {
   d1Databases: CloudflareD1Record[];
