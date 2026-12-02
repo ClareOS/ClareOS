@@ -10,6 +10,7 @@ import {
   inspectWranglerConfig,
   isWorkerScriptNotFoundError,
   parseDeployArgs,
+  parseWranglerWhoAmIAccountIds,
   parseWranglerEnvironments,
   planOneClickSecrets,
   resolveMissingResourceIdsFromRemote,
@@ -578,6 +579,8 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
     expect(staging.env).toBe('staging');
     expect(staging.databaseName).toBe('clareos-db-staging');
     expect(parseDeployArgs(['--env=preview']).env).toBe('preview');
+    expect(parseWranglerWhoAmIAccountIds('Account Name: ClareOS\\nAccount ID: 0123456789abcdef0123456789abcdef')).toEqual(['0123456789abcdef0123456789abcdef']);
+    expect(parseWranglerWhoAmIAccountIds('not authenticated')).toEqual([]);
     expect(() => parseDeployArgs(['--env', 'stagin'])).toThrow(/Invalid --env/);
     expect(() => parseDeployArgs(['--env'])).toThrow(/requires a non-empty value/);
     expect(() => parseDeployArgs(['--env', 'staging', 'unexpected'])).toThrow(/Unexpected positional argument/);
