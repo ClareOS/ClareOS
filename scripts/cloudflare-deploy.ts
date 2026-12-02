@@ -772,7 +772,7 @@ export function parseWranglerEnvironments(wranglerTomlPath: string): Record<Depl
         currentEnv = 'staging';
       } else if (sec.startsWith('[env.preview') || sec.startsWith('[[env.preview')) {
         currentEnv = 'preview';
-      } else if (sec.startsWith('[env.')) {
+      } else if (sec.startsWith('[env.') || sec.startsWith('[[env.')) {
         const envName = sec.match(/^\[\[?env\.([A-Za-z0-9_-]+)/)?.[1];
         if (!envName || !VALID_ENVS.has(envName as DeployEnvironment)) {
           throw new Error(`Unsupported Wrangler environment section "${sec}". Supported environments: production, staging, preview.`);
@@ -898,6 +898,13 @@ export function buildDeployPlan(opts: DeployCliOptions): DeployPlanStep[] {
     });
   }
 
+  steps.push({
+    id: 'inspect-secrets',
+    label: `Resolve and verify Cloudflare resources for ${opts.env} before migration/deploy`,
+    command: ['bunx', '--no-install', 'wrangler', 'secret', 'list', '--format', 'json', ...envArgs],
+    requiredInModes: ['install', 'upgrade', 'repair', 'migrate'],
+  });
+
   if (!opts.dryRun) {
     steps.push({
       id: 'wrangler-dry-run',
@@ -916,12 +923,6 @@ export function buildDeployPlan(opts: DeployCliOptions): DeployPlanStep[] {
     });
   }
 
-  steps.push({
-    id: 'inspect-secrets',
-    label: `Resolve and verify Cloudflare resources for ${opts.env} before migration/deploy`,
-    command: ['bunx', '--no-install', 'wrangler', 'secret', 'list', '--format', 'json', ...envArgs],
-    requiredInModes: ['install', 'upgrade', 'repair', 'migrate'],
-  });
 
   if (!opts.skipMigrate) {
     steps.push({
