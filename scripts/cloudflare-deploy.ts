@@ -1053,14 +1053,14 @@ function runJsonCommand<T>(
 }
 
 export export function parseWranglerWhoAmIAccountIds(output: string): string[] {
-  const ids = [...output.matchAll(/Account ID\\s*:\\s*([0-9a-f]{32})/gi)].map((match) => match[1].toLowerCase());
+  const ids = [...output.matchAll(/Account ID\s*:\s*([0-9a-f]{32})/gi)].map((match) => match[1].toLowerCase());
   return [...new Set(ids)];
 }
 
 function verifyAuthenticatedCloudflareAccount(expectedAccountId?: string | null): string {
   const resolved = resolveCliInvocation('bunx', ['--no-install', 'wrangler', 'whoami']);
   const result = spawnSync(resolved.cmd, resolved.args, { encoding: 'utf8', shell: false });
-  const output = `${result.stdout || ''}\\n${result.stderr || ''}`;
+  const output = `${result.stdout || ''}\n${result.stderr || ''}`;
   if (result.status !== 0) {
     throw new Error(`Unable to verify authenticated Cloudflare account: ${output.trim() || 'wrangler whoami failed'}`);
   }
