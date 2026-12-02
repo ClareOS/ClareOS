@@ -1188,7 +1188,7 @@ function verifyAuthenticatedCloudflareAccount(expectedAccountId?: string | null)
   return expected || ids[0];
 }
 
-function fetchRemoteCloudflareInventory(options?: {
+export function fetchRemoteCloudflareInventory(options?: {
   runCli?: CliRunnerFn;
 }): {
   d1Databases: CloudflareD1Record[];
