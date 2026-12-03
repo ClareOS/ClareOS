@@ -45,7 +45,7 @@ export function evaluateWranglerBuildGate(input: WranglerBuildGateInput): Wrangl
 
   if (env.CF_PAGES === '1') {
     throw new Error(
-      'Blocked Cloudflare Pages build: ClareOS is a Cloudflare Worker with D1/KV/R2 bindings and must deploy via Cloudflare Workers Builds (`bun run deploy:workers-ci`) or `bun run deploy -- --approve-migrations`.'
+      'Blocked Cloudflare Pages build: ClareOS is a Cloudflare Worker with D1/KV/R2 bindings and must deploy via `npm run deploy`.'
     );
   }
 
@@ -107,12 +107,12 @@ export function evaluateWranglerBuildGate(input: WranglerBuildGateInput): Wrangl
 
   if (env.WORKERS_CI === '1' || env.CF_WORKERS_CI === '1') {
     throw new Error(
-      'Blocked unverified Cloudflare Workers Builds deployment: running bare `wrangler deploy` bypasses D1 migrations and Stage 5 schema verification. Set the Cloudflare Workers Builds Deploy Command to `bun run deploy:workers-ci`.'
+      'Blocked unverified Cloudflare Workers Builds deployment: running bare `wrangler deploy` bypasses D1 migrations and Stage 5 schema verification. Set the Cloudflare Workers Builds Deploy Command to `npm run deploy`.'
     );
   }
 
   throw new Error(
-    'Blocked direct `wrangler deploy`: production and environment deployments cannot bypass D1 migration and Stage 5 post-migration schema verification. Run `bun run deploy -- --approve-migrations` or configure Cloudflare Workers Builds Deploy Command as `bun run deploy:workers-ci`.'
+    'Blocked direct `wrangler deploy`: environment deployments cannot bypass D1 migrations and Stage 5 schema verification. Run `npm run deploy` (after `npm run build`), or set the Cloudflare Workers Builds Deploy Command to `npm run deploy`.'
   );
 }
 

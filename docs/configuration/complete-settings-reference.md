@@ -271,7 +271,7 @@ This reference documents every verified runtime variable, Cloudflare binding, or
 - **Exact Purpose**: Primary relational D1/SQLite database binding.
 - **Plain-Language Explanation**: Stores tenants, users, sessions, encrypted tokens/secrets, projects, revisions, deployments, proxies, alerts, and audit logs.
 - **Accepted Values / Format**: Cloudflare D1 binding (`binding = "DB"`).
-- **Default Value**: Pre-created `clareos-db` validated and migrated by `bun run deploy:workers-ci` / `bun run deploy -- --approve-migrations`; `.data/worker-manager.db` locally.
+- **Default Value**: `clareos-db` discovered, validated, and migrated automatically by `npm run deploy`; `.data/worker-manager.db` locally.
 - **Example**: `[[d1_databases]]` / `binding = "DB"`
 - **When to Use / Change**: Always mandatory.
 - **Risks & Impact**: Missing `DB` disables API auth, persistence, and authoritative key coordination. Always back up D1 before destructive migrations.
@@ -308,7 +308,7 @@ This reference documents every verified runtime variable, Cloudflare binding, or
 - **Example**: `run_worker_first = ["/api/*", "/_proxy-gateway/*"]`
 - **When to Use / Change**: Keep `run_worker_first` intact whenever deploying updates.
 - **Risks & Impact**: Removing `/api/*` or `/_proxy-gateway/*` from `run_worker_first` causes SPA index HTML to swallow API calls.
-- **Related Settings**: `bun run build`, `bun run build:ci`.
+- **Related Settings**: `npm run build`, `npm run deploy`.
 
 ### `DEPLOY_QUEUE` (`[[queues.producers]]` / `[[queues.consumers]]`)
 - **Location**: `wrangler.toml` lines 27–36 (commented by default) or `LocalQueue` in `server.ts`.

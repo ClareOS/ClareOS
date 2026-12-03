@@ -10,15 +10,16 @@ Resolve issues when validating projects, uploading ZIP source archives, running 
 - **Cause**: The Cloudflare Dashboard **Deploy command** is still set to bare `wrangler deploy` (`npx wrangler deploy` / `bunx wrangler deploy`), which skips D1 migrations and Stage 5 schema verification.
 - **Resolution**:
   - Open **Cloudflare Dashboard -> Workers & Pages -> `clareos` -> Settings -> Builds & Deployments**.
-  - Set **Build command** to `bun install --frozen-lockfile && bun run build:ci`.
-  - Set **Deploy command** to `bun run deploy:workers-ci`.
-  - Keep `wrangler.toml` `[build] command = "npm run build:wrangler"` intact; `deploy:workers-ci` runs D1 migrations, verifies Stage 5 schema parity, and issues the ephemeral proof required for Worker upload.
+  - Set **Build command** to `npm run build`.
+  - Set **Deploy command** to `npm run deploy`.
+  - Set **Production branch** to `main`.
+  - Keep `wrangler.toml` `[build] command = "npm run build:wrangler"` intact; `npm run deploy` runs D1 migrations, verifies Stage 5 schema parity, and issues the ephemeral proof required for Worker upload.
 
 ---
 
 ## Queues Plan Error
 
-- **Symptom**: `bun run deploy:workers-ci` (or `wrangler deploy`) fails with an error mentioning **Cloudflare Queues requires a Workers Paid plan**, or `DEPLOY_QUEUE` bindings fail to provision.
+- **Symptom**: `npm run deploy` (or `wrangler deploy`) fails with an error mentioning **Cloudflare Queues requires a Workers Paid plan**, or `DEPLOY_QUEUE` bindings fail to provision.
 - **Cause**: `[[queues.producers]]` / `[[queues.consumers]]` were uncommented in `wrangler.toml` on a Cloudflare Workers Free account.
 - **Resolution**:
   - On **Workers Free** plans, keep the `[[queues.*]]` blocks commented out in `wrangler.toml`. ClareOS automatically falls back to direct asynchronous execution via `ctx.waitUntil` (`deployment-engine.ts`) without requiring `DEPLOY_QUEUE`.

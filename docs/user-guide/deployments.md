@@ -108,12 +108,13 @@ Before applying remote migrations, the deployment plan checks the selected D1 da
 
 ### Cloudflare Workers Builds Configuration
 
-When deploying ClareOS itself through **Cloudflare Workers Builds** (native Git integration):
+When deploying ClareOS itself locally or through **Cloudflare Workers Builds** (native Git integration):
 
-- **Build command:** `bun install --frozen-lockfile && bun run build:ci` (fully account-independent; requires zero Cloudflare credentials)
-- **Deploy command:** `bun run deploy:workers-ci` (`tsx scripts/cloudflare-deploy.ts --mode=upgrade --env=production --db-name=clareos-db --skip-build --approve-migrations --no-auto-create`)
+- **Build command:** `npm run build` (fully account-independent; requires zero Cloudflare credentials)
+- **Deploy command:** `npm run deploy` (`tsx scripts/deploy.ts`)
+- **Production branch:** `main`
 
-`wrangler.toml` keeps `[build] command = "npm run build:wrangler"`, which invokes `scripts/wrangler-build-guard.ts` to block bare `wrangler deploy` invocations (`WORKERS_CI=1` / `CF_WORKERS_CI=1`) that bypass D1 migrations and Stage 5 schema verification while permitting `build:ci` dry-run validation and Stage 5 verified deployments.
+`wrangler.toml` keeps `[build] command = "npm run build:wrangler"`, which invokes `scripts/wrangler-build-guard.ts` to block bare `wrangler deploy` invocations (`WORKERS_CI=1` / `CF_WORKERS_CI=1`) that bypass D1 migrations and Stage 5 schema verification while permitting `npm run build` dry-run validation and Stage 5 verified `npm run deploy` deployments.
 
 ## Related Documentation
 

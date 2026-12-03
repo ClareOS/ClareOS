@@ -72,5 +72,4 @@ jobs:
           bun run validate:wrangler
           bun run migrations:check
           bun run test
-          bun run build:ci
-          bun run deploy:check
+          bun run build

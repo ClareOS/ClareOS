@@ -33,6 +33,6 @@ Migrations are located in `migrations/` (`0001_initial.sql` through `0037_phaseE
 # Local D1 via pinned Wrangler
 bunx --no-install wrangler d1 migrations apply clareos-db --local
 
-# Remote Production D1 (or `bun run deploy:migrate`)
+# Remote Production D1 (applied automatically by `npm run deploy`)
 bunx --no-install wrangler d1 migrations apply clareos-db --remote
 ```

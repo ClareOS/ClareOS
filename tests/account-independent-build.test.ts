@@ -212,18 +212,22 @@ CLAREOS_ALLOW_ENV_INSTALLATION_FALLBACK = "false"
     expect(invoked.some((cmd) => cmd.includes('wrangler deploy') && !cmd.includes('--dry-run'))).toBe(false);
   });
 
-  it('keeps all GitHub workflows free of Cloudflare secrets and obsolete approval deployment jobs while supporting Workers Builds', () => {
+  it('keeps package.json and all GitHub workflows free of Cloudflare secrets and redundant deploy stage commands', () => {
     const rootDir = process.cwd();
     const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8')) as {
       scripts: Record<string, string>;
     };
-    expect(pkg.scripts['build:worker']).toBe('tsx scripts/build-artifacts.ts --worker-only');
-    expect(pkg.scripts['build:ci']).toBe('tsx scripts/build-artifacts.ts');
+    expect(pkg.scripts.build).toBe('tsx scripts/build-artifacts.ts');
+    expect(pkg.scripts.deploy).toBe('tsx scripts/deploy.ts');
+    expect(pkg.scripts['build:wrangler']).toBe('tsx scripts/wrangler-build-guard.ts');
     expect(pkg.scripts['validate:wrangler']).toBe('tsx scripts/build-artifacts.ts --validate-only');
-    expect(pkg.scripts['deploy:prepare']).toBe('tsx scripts/cloudflare-deploy.ts --mode=prepare --no-auto-create');
-    expect(pkg.scripts['deploy:workers-ci']).toBe(
-      'tsx scripts/cloudflare-deploy.ts --mode=upgrade --env=production --db-name=clareos-db --skip-build --approve-migrations --no-auto-create'
-    );
+    expect(pkg.scripts['build:worker']).toBeUndefined();
+    expect(pkg.scripts['build:ci']).toBeUndefined();
+    expect(pkg.scripts['deploy:check']).toBeUndefined();
+    expect(pkg.scripts['deploy:prepare']).toBeUndefined();
+    expect(pkg.scripts['deploy:workers-ci']).toBeUndefined();
+    expect(pkg.scripts['deploy:migrate']).toBeUndefined();
+    expect(pkg.scripts['deploy:one-click']).toBeUndefined();
 
     const ciBuild = fs.readFileSync(path.join(rootDir, '.github/workflows/ci-build.yml'), 'utf8');
     const testsAndMig = fs.readFileSync(path.join(rootDir, '.github/workflows/tests-and-migrations.yml'), 'utf8');
@@ -241,8 +245,7 @@ CLAREOS_ALLOW_ENV_INSTALLATION_FALLBACK = "false"
     }
 
     expect(ciBuild).toContain('bun install --frozen-lockfile');
-    expect(ciBuild).toContain('bun run build:ci');
-    expect(ciBuild).toContain('bun run deploy:check');
+    expect(ciBuild).toContain('bun run build');
 
     expect(testsAndMig).toContain('bun install --frozen-lockfile');
     expect(testsAndMig).toContain('bun run migrations:check');
@@ -251,6 +254,6 @@ CLAREOS_ALLOW_ENV_INSTALLATION_FALLBACK = "false"
 
     expect(deployYml).toContain('bun run validate:wrangler');
     expect(deployYml).toContain('bun run migrations:check');
-    expect(deployYml).toContain('bun run build:ci');
+    expect(deployYml).toContain('bun run build');
   });
 });

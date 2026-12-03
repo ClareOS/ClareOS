@@ -1,23 +1,23 @@
-import 'dotenv/config';
 import { spawnSync } from 'node:child_process';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { REQUIRED_MIGRATIONS } from '../src/worker/d1-bootstrap';
-import { inspectMigrationSqlSafety } from './migrate-d1';
+import { runDeploy } from './deploy';
+import { assessWorkersBuildsAuthReadiness } from './deployment/auth';
+import { inspectWranglerConfig } from './deployment/configuration';
+import { listWorkerSecrets } from './deployment/resources';
 import {
-  inspectWranglerConfig,
+  type CliRunnerFn,
+  type DeployEnvironment,
   isPlaceholderValue,
-  parseDeployArgs,
   resolveCliInvocation,
-  runCloudflareDeployCli,
+  resolveLocalBin,
   validateEnvironmentIsolation,
   validateExplicitResourceIds,
-  type DeployEnvironment,
-} from './cloudflare-deploy';
-import { createCredentialFreeEnv } from './build-artifacts';
+} from './deployment/validation';
+import { inspectMigrationSqlSafety } from './migrate-d1';
 
 export interface CheckResult {
   name: string;
@@ -31,10 +31,13 @@ const DISALLOWED_HARDCODED_PATTERNS = [
   { label: 'Hardcoded preview host domain', regex: /asia-east1\.run\.app/i },
 ];
 
-function resolveBin(name: string): string {
-  const localBin = path.resolve(process.cwd(), 'node_modules', '.bin', name);
-  if (fs.existsSync(localBin)) return localBin;
-  return name;
+function createSanitizedEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const sanitized: NodeJS.ProcessEnv = { ...baseEnv };
+  delete sanitized.CLOUDFLARE_API_TOKEN;
+  delete sanitized.CLOUDFLARE_ACCOUNT_ID;
+  delete sanitized.CF_API_TOKEN;
+  delete sanitized.CF_ACCOUNT_ID;
+  return sanitized;
 }
 
 function runSync(
@@ -47,7 +50,7 @@ function runSync(
     credentialFree?: boolean;
   }
 ) {
-  const baseEnv = options?.credentialFree ? createCredentialFreeEnv(process.env) : process.env;
+  const baseEnv = options?.credentialFree ? createSanitizedEnv(process.env) : process.env;
   return spawnSync(cmd, args, {
     cwd: process.cwd(),
     encoding: 'utf8',
@@ -131,27 +134,6 @@ export function auditInstallationIndependence(root: string): { ok: boolean; find
   return { ok: findings.length === 0, findings };
 }
 
-function getRemoteSecretNames(wranglerBin: string, env: DeployEnvironment): Set<string> | null {
-  const envArgs = env === 'production' ? [] : ['--env', env];
-  const res = runSync(wranglerBin, ['secret', 'list', '--format', 'json', ...envArgs], { quiet: true });
-  if (res.status !== 0 || !res.stdout) return null;
-  try {
-    const parsed = JSON.parse(res.stdout) as Array<{ name?: string }>;
-    return new Set(parsed.map((item) => String(item.name || '')).filter(Boolean));
-  } catch {
-    return null;
-  }
-}
-
-function putSecret(wranglerBin: string, name: string, value: string, env: DeployEnvironment): boolean {
-  const envArgs = env === 'production' ? [] : ['--env', env];
-  const res = runSync(wranglerBin, ['secret', 'put', name, ...envArgs], {
-    input: `${value}\n`,
-    quiet: true,
-  });
-  return res.status === 0;
-}
-
 export function runPreflightChecks(options: {
   root: string;
   checkOnly: boolean;
@@ -159,6 +141,8 @@ export function runPreflightChecks(options: {
   skipChecks: boolean;
   targetEnv: DeployEnvironment;
   includeRemoteChecks?: boolean;
+  envVars?: Record<string, string | undefined>;
+  runRemoteCli?: CliRunnerFn;
 }): CheckResult[] {
   const {
     root,
@@ -167,11 +151,12 @@ export function runPreflightChecks(options: {
     skipChecks,
     targetEnv,
     includeRemoteChecks = !checkOnly,
+    envVars = process.env,
+    runRemoteCli,
   } = options;
   const results: CheckResult[] = [];
-  const wranglerBin = resolveBin('wrangler');
+  const wranglerBin = resolveLocalBin('wrangler', root) ?? 'wrangler';
 
-  // 1. Node.js version
   const nodeMajor = Number(process.versions.node.split('.')[0]);
   results.push({
     name: 'Node.js Runtime',
@@ -179,7 +164,6 @@ export function runPreflightChecks(options: {
     detail: `v${process.versions.node} (${nodeMajor >= 20 ? 'supported' : 'requires >= 20'})`,
   });
 
-  // 2. wrangler.toml & required Cloudflare bindings + environment isolation
   const wranglerTomlPath = path.join(root, 'wrangler.toml');
   const wranglerToml = fs.existsSync(wranglerTomlPath) ? fs.readFileSync(wranglerTomlPath, 'utf8') : '';
   const wranglerInspection = inspectWranglerConfig(wranglerTomlPath);
@@ -213,7 +197,6 @@ export function runPreflightChecks(options: {
     });
   }
 
-  // 3. Open-source & installation-independence check
   const independence = auditInstallationIndependence(root);
   results.push({
     name: 'Installation Independence',
@@ -223,7 +206,6 @@ export function runPreflightChecks(options: {
       : independence.findings.join('; '),
   });
 
-  // 4. D1 migrations parity + SQL safety
   const mig = verifyMigrations(path.join(root, 'migrations'));
   results.push({
     name: 'D1 Schema Migrations',
@@ -231,18 +213,15 @@ export function runPreflightChecks(options: {
     detail: mig.detail,
   });
 
-  // 5. Wrangler CLI binary
   const wranglerExists = fs.existsSync(wranglerBin) || wranglerBin === 'wrangler';
   results.push({
     name: 'Wrangler CLI',
     status: wranglerExists ? 'pass' : 'fail',
-    detail: wranglerExists ? `Using ${wranglerBin}` : 'wrangler binary not found. Run bun install --frozen-lockfile first.',
+    detail: wranglerExists ? `Using ${wranglerBin}` : 'wrangler binary not found. Run npm install first.',
   });
 
-  // 6. TypeScript, Production Build & Wrangler Dry-Run
   if (!skipChecks) {
     const lintInv = resolveCliInvocation('bun', ['run', 'lint']);
-    console.log(`[1/4] Running TypeScript verification (${lintInv.cmd} run lint)...`);
     const lintRes = runSync(lintInv.cmd, lintInv.args);
     results.push({
       name: 'TypeScript Check',
@@ -252,13 +231,12 @@ export function runPreflightChecks(options: {
 
     if (!preflightOnly) {
       const buildInv = resolveCliInvocation('bun', ['run', 'build']);
-      console.log(`[2/4] Building production bundle (${buildInv.cmd} run build)...`);
       const buildRes = runSync(buildInv.cmd, buildInv.args);
       const distReady = buildRes.status === 0 && fs.existsSync(path.join(root, 'dist', 'index.html'));
       results.push({
         name: 'Production Build',
         status: distReady ? 'pass' : 'fail',
-        detail: distReady ? 'dist/ assets & Worker bundle verified' : 'vite build failed',
+        detail: distReady ? 'dist/ assets & Worker bundle verified' : 'build failed',
       });
 
       if (distReady && wranglerExists && checkOnly) {
@@ -290,25 +268,40 @@ export function runPreflightChecks(options: {
     });
   }
 
-  // 7 & 8. Cloudflare Authentication & Remote Secrets (Stage B/C only unless --with-remote is passed)
   if (includeRemoteChecks) {
-    console.log('[3/4] Checking Cloudflare authentication (wrangler whoami)...');
-    const whoami = runSync(wranglerBin, ['whoami'], { quiet: true });
-    const whoamiOut = `${whoami.stdout || ''}\n${whoami.stderr || ''}`;
-    const cfAuthenticated =
-      Boolean(process.env.CLOUDFLARE_API_TOKEN?.trim()) ||
-      (whoami.status === 0 &&
-        !/not authenticated/i.test(whoamiOut) &&
-        (/logged in/i.test(whoamiOut) || /Account ID/i.test(whoamiOut)));
+    const execWrangler = (args: string[]) =>
+      runRemoteCli
+        ? runRemoteCli('bunx', ['--no-install', 'wrangler', ...args])
+        : runSync(wranglerBin, args, { quiet: true });
+
+    let whoami = execWrangler(['whoami', '--json']);
+    let whoamiOut = `${whoami.stdout || ''}\n${whoami.stderr || ''}`;
+    if (whoami.status !== 0 && /unknown argument|unknown option/i.test(whoamiOut)) {
+      whoami = execWrangler(['whoami']);
+      whoamiOut = `${whoami.stdout || ''}\n${whoami.stderr || ''}`;
+    }
+
+    const authAssessment = assessWorkersBuildsAuthReadiness(envVars, whoamiOut, whoami.status);
+    const cfAuthenticated = authAssessment.authenticated;
+
     results.push({
       name: 'Cloudflare Auth',
       status: cfAuthenticated ? 'pass' : checkOnly ? 'warn' : 'fail',
-      detail: cfAuthenticated
-        ? 'Authenticated with Cloudflare account'
-        : 'Not authenticated. Run `bunx --no-install wrangler login` or set CLOUDFLARE_API_TOKEN.',
+      detail: authAssessment.reason,
     });
 
-    const existingSecrets = cfAuthenticated ? getRemoteSecretNames(wranglerBin, targetEnv) : null;
+    let existingSecrets: Set<string> | null = null;
+    if (cfAuthenticated) {
+      const secretList = listWorkerSecrets({
+        env: targetEnv,
+        resolvedConfigPath: null,
+        runCli: runRemoteCli,
+      });
+      if (secretList.ok) {
+        existingSecrets = new Set(secretList.names);
+      }
+    }
+
     const missingSecrets: string[] = [];
     if (!existingSecrets || !existingSecrets.has('ENCRYPTION_KEY')) missingSecrets.push('ENCRYPTION_KEY');
     if (!existingSecrets || !existingSecrets.has('SESSION_SECRET')) missingSecrets.push('SESSION_SECRET');
@@ -326,12 +319,10 @@ export function runPreflightChecks(options: {
     results.push({
       name: 'Stage A Account Independence',
       status: 'pass',
-      detail:
-        'Remote Cloudflare auth & secret inspection skipped in Stage A check (pass --with-remote or run bun run deploy:prepare for Stage B).',
+      detail: 'Remote Cloudflare auth & secret inspection skipped in credential-free build/check mode.',
     });
   }
 
-  // 9. Optional integrations status (never blocks deployment or core auth)
   const optionalEnabled: string[] = [];
   if (process.env.GEMINI_API_KEY?.trim()) optionalEnabled.push('AI (GEMINI_API_KEY)');
   if (process.env.RESEND_API_KEY?.trim() || process.env.EMAIL_WEBHOOK_URL?.trim()) optionalEnabled.push('Email');
@@ -349,126 +340,13 @@ export function runPreflightChecks(options: {
   return results;
 }
 
-async function main() {
-  const rawArgs = process.argv.slice(2);
-  const args = new Set(rawArgs);
-  const checkOnly = args.has('--check');
-  const preflightOnly = args.has('--preflight');
-  const postDeployOnly = args.has('--post-deploy');
-  const skipChecks = args.has('--skip-checks');
-  const includeRemoteChecks = args.has('--with-remote') || !checkOnly;
-
-  const opts = parseDeployArgs(rawArgs);
-  const root = process.cwd();
-  const wranglerBin = resolveBin('wrangler');
-
-  // Unified full Cloudflare deployment: delegate to scripts/cloudflare-deploy.ts so D1/KV ID
-  // resolution, remote D1 migrations, non-overwriting secret provisioning, APP_URL auto-detection,
-  // and post-deploy /api/health checks always run in safe order.
-  if (!checkOnly && !preflightOnly && !postDeployOnly) {
-    const hasExplicitMode = rawArgs.some((a) => a === '--mode' || a.startsWith('--mode='));
-    const hasExplicitSecretsFlag = rawArgs.includes('--auto-secrets') || rawArgs.includes('--no-auto-secrets');
-    const forwarded = [...rawArgs];
-    if (!hasExplicitMode) forwarded.push('--mode=install');
-    if (!hasExplicitSecretsFlag && opts.mode === 'install') {
-      forwarded.push('--auto-secrets');
-    }
-    const origArgv = process.argv;
-    process.argv = [origArgv[0], origArgv[1], ...forwarded];
-    try {
-      await runCloudflareDeployCli();
-    } finally {
-      process.argv = origArgv;
-    }
-    return;
-  }
-
-  let deployStdout = '';
-  if (!postDeployOnly) {
-    const results = runPreflightChecks({
-      root,
-      checkOnly,
-      preflightOnly,
-      skipChecks,
-      targetEnv: opts.env,
-      includeRemoteChecks,
-    });
-
-    console.log('\n=== ClareOS One-Click Deploy Preflight Report ===');
-    for (const r of results) {
-      const badge = r.status === 'pass' ? '[PASS]' : r.status === 'warn' ? '[WARN]' : '[FAIL]';
-      console.log(`${badge} ${r.name}: ${r.detail}`);
-    }
-
-    const hasFailures = results.some((r) => r.status === 'fail');
-    if (checkOnly) {
-      process.exit(hasFailures ? 1 : 0);
-    }
-    if (hasFailures) {
-      console.error('\nOne-click deploy aborted due to failed preflight requirement(s).');
-      process.exit(1);
-    }
-    if (preflightOnly) {
-      return;
-    }
-
-    throw new Error(
-      'Refusing direct Wrangler deployment without Stage 1-7 migration and schema verification gates.'
-    );
-  }
-
-  // Backward-compatible --post-deploy mode: never overwrite existing secrets
-  const postSecrets = getRemoteSecretNames(wranglerBin, opts.env);
-  if (!postSecrets) {
-    console.warn('Could not list existing Worker secrets (skipping automatic secret provisioning to avoid overwriting existing keys).');
-    console.log('\nClareOS deployment complete.');
-    return;
-  }
-  const deployedUrlMatch = deployStdout.match(/https:\/\/[a-z0-9.-]+\.workers\.dev/i);
-  const inferredAppUrl = opts.appUrl || process.env.APP_URL?.trim() || deployedUrlMatch?.[0] || '';
-
-  const provisioned: string[] = [];
-  if (!postSecrets.has('ENCRYPTION_KEY')) {
-    const encKey = process.env.ENCRYPTION_KEY?.trim() || crypto.randomBytes(32).toString('base64');
-    if (!putSecret(wranglerBin, 'ENCRYPTION_KEY', encKey, opts.env)) {
-      console.error('Failed to configure ENCRYPTION_KEY secret.');
-      process.exit(1);
-    }
-    provisioned.push('ENCRYPTION_KEY');
-  }
-
-  if (!postSecrets.has('SESSION_SECRET')) {
-    const sessionSecret = process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('base64');
-    if (!putSecret(wranglerBin, 'SESSION_SECRET', sessionSecret, opts.env)) {
-      console.error('Failed to configure SESSION_SECRET secret.');
-      process.exit(1);
-    }
-    provisioned.push('SESSION_SECRET');
-  }
-
-  if (!postSecrets.has('APP_URL') && inferredAppUrl) {
-    if (putSecret(wranglerBin, 'APP_URL', inferredAppUrl, opts.env)) {
-      provisioned.push(`APP_URL (${inferredAppUrl})`);
-    }
-  }
-
-  if (provisioned.length > 0) {
-    console.log(`Provisioned Cloudflare Worker secret(s): ${provisioned.join(', ')}`);
-  }
-
-  console.log('\nClareOS deployment complete with all requirements verified.');
-  if (inferredAppUrl) {
-    console.log(`Live URL: ${inferredAppUrl}`);
-  }
-}
-
 const isDirectEntry =
   typeof process !== 'undefined' &&
   Boolean(process.argv[1]) &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
 if (isDirectEntry) {
-  main().catch((err) => {
+  runDeploy().catch((err) => {
     console.error('[one-click-deploy] Error:', err instanceof Error ? err.message : String(err));
     process.exit(1);
   });

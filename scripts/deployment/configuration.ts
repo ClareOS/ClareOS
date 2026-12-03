@@ -1,0 +1,586 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  type CloudflareAuthVerificationResult,
+  verifyAuthenticatedCloudflareAccount,
+  verifyCloudflareAuthentication,
+} from './auth';
+import {
+  autoCreateMissingCloudflareResources,
+  type CloudflareD1Record,
+  type CloudflareKvRecord,
+  type CloudflareR2Record,
+  discoverCloudflareResources,
+  evaluateFirstTimeProvisioningSafety,
+  fetchRemoteCloudflareInventory,
+  listWorkerSecrets,
+  resolveMissingResourceIdsFromRemote,
+} from './resources';
+import {
+  type CliRunnerFn,
+  defaultRunCli,
+  type DeployCliOptions,
+  type DeployEnvironment,
+  isWorkerScriptNotFoundError,
+  VALID_ENVS,
+  validateDatabaseBindingTarget,
+  validateEnvironmentIsolation,
+  validateExplicitResourceIds,
+  validateRemoteResourcesAndSecrets,
+  type WranglerEnvironmentConfig,
+} from './validation';
+
+export interface EphemeralWranglerConfigHandle {
+  path: string;
+  resolvedConfig: WranglerEnvironmentConfig;
+  cleanup: () => void;
+}
+
+function stripTomlComments(content: string): string {
+  return content
+    .split(/\r?\n/)
+    .map((line) => {
+      let inQuotes = false;
+      let quoteChar = '';
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if ((ch === '"' || ch === "'") && line[i - 1] !== '\\') {
+          if (!inQuotes) {
+            inQuotes = true;
+            quoteChar = ch;
+          } else if (quoteChar === ch) {
+            inQuotes = false;
+          }
+        } else if (ch === '#' && !inQuotes) {
+          return line.slice(0, i);
+        }
+      }
+      return line;
+    })
+    .filter((line) => line.trim().length > 0)
+    .join('\n');
+}
+
+export function parseWranglerEnvironments(wranglerTomlPath: string): Record<DeployEnvironment, WranglerEnvironmentConfig> {
+  const empty = (env: DeployEnvironment): WranglerEnvironmentConfig => ({
+    env,
+    workerName: null,
+    accountId: null,
+    hasD1: false,
+    hasKv: false,
+    r2Enabled: false,
+    queuesEnabled: false,
+    databaseName: null,
+    databaseId: null,
+    kvNamespaceId: null,
+    bucketNames: [],
+    vars: {},
+  });
+
+  const result: Record<DeployEnvironment, WranglerEnvironmentConfig> = {
+    production: empty('production'),
+    staging: empty('staging'),
+    preview: empty('preview'),
+  };
+
+  if (!fs.existsSync(wranglerTomlPath)) {
+    return result;
+  }
+
+  const cleaned = stripTomlComments(fs.readFileSync(wranglerTomlPath, 'utf8'));
+  const lines = cleaned.split(/\r?\n/);
+
+  let currentEnv: DeployEnvironment = 'production';
+  let currentSection = 'root';
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    const sectionMatch = line.match(/^(\[\[?[^\]]+\]\]?)$/);
+    if (sectionMatch) {
+      const sec = sectionMatch[1];
+      if (sec.startsWith('[env.staging') || sec.startsWith('[[env.staging')) {
+        currentEnv = 'staging';
+      } else if (sec.startsWith('[env.preview') || sec.startsWith('[[env.preview')) {
+        currentEnv = 'preview';
+      } else if (sec.startsWith('[env.') || sec.startsWith('[[env.')) {
+        const envName = sec.match(/^\[\[?env\.([A-Za-z0-9_-]+)/)?.[1];
+        if (!envName || !VALID_ENVS.has(envName as DeployEnvironment)) {
+          throw new Error(`Unsupported Wrangler environment section "${sec}". Supported environments: production, staging, preview.`);
+        }
+        currentEnv = envName as DeployEnvironment;
+      } else if (!sec.includes('.')) {
+        currentEnv = 'production';
+      }
+
+      if (sec.includes('d1_databases')) {
+        result[currentEnv].hasD1 = true;
+        currentSection = 'd1';
+      } else if (sec.includes('kv_namespaces')) {
+        result[currentEnv].hasKv = true;
+        currentSection = 'kv';
+      } else if (sec.includes('r2_buckets')) {
+        result[currentEnv].r2Enabled = true;
+        currentSection = 'r2';
+      } else if (sec.includes('queues.producers')) {
+        result[currentEnv].queuesEnabled = true;
+        currentSection = 'queues';
+      } else if (sec.endsWith('.vars]') || sec === '[vars]') {
+        currentSection = 'vars';
+      } else {
+        currentSection = sec;
+      }
+      continue;
+    }
+
+    const kvMatch = line.match(/^([A-Za-z0-9_]+)\s*=\s*"([^"]*)"/);
+    if (!kvMatch) continue;
+    const [, key, val] = kvMatch;
+    const cfg = result[currentEnv];
+
+    if (currentSection === 'root' || currentSection.startsWith('[env.')) {
+      if (key === 'name') cfg.workerName = val;
+      if (key === 'account_id') cfg.accountId = val;
+    } else if (currentSection === 'd1') {
+      if (key === 'database_name') cfg.databaseName = val;
+      if (key === 'database_id') cfg.databaseId = val;
+    } else if (currentSection === 'kv') {
+      if (key === 'id') cfg.kvNamespaceId = val;
+    } else if (currentSection === 'r2') {
+      if (key === 'bucket_name') cfg.bucketNames.push(val);
+    } else if (currentSection === 'vars') {
+      cfg.vars[key] = val;
+    }
+  }
+
+  return result;
+}
+
+export function inspectWranglerConfig(wranglerTomlPath: string): {
+  exists: boolean;
+  hasD1: boolean;
+  hasKv: boolean;
+  r2Enabled: boolean;
+  queuesEnabled: boolean;
+  databaseName: string | null;
+  databaseId: string | null;
+  kvNamespaceId: string | null;
+  environments: Record<DeployEnvironment, WranglerEnvironmentConfig>;
+} {
+  if (!fs.existsSync(wranglerTomlPath)) {
+    const empty = parseWranglerEnvironments(wranglerTomlPath);
+    return {
+      exists: false,
+      hasD1: false,
+      hasKv: false,
+      r2Enabled: false,
+      queuesEnabled: false,
+      databaseName: null,
+      databaseId: null,
+      kvNamespaceId: null,
+      environments: empty,
+    };
+  }
+  const environments = parseWranglerEnvironments(wranglerTomlPath);
+  const prod = environments.production;
+  return {
+    exists: true,
+    hasD1: prod.hasD1,
+    hasKv: prod.hasKv,
+    r2Enabled: prod.r2Enabled,
+    queuesEnabled: prod.queuesEnabled,
+    databaseName: prod.databaseName,
+    databaseId: prod.databaseId,
+    kvNamespaceId: prod.kvNamespaceId,
+    environments,
+  };
+}
+
+export function injectResolvedResourceIdsIntoToml(
+  rawToml: string,
+  env: DeployEnvironment,
+  ids: { databaseId?: string | null; kvNamespaceId?: string | null; projectRoot?: string }
+): string {
+  const lines = rawToml.split(/\r?\n/);
+  const out: string[] = [];
+
+  let currentEnv: DeployEnvironment = 'production';
+  let currentSection = 'root';
+  let d1IdWritten = false;
+  let kvIdWritten = false;
+
+  const normalizeSectionEnv = (sec: string): DeployEnvironment => {
+    if (sec.startsWith('[env.staging') || sec.startsWith('[[env.staging')) return 'staging';
+    if (sec.startsWith('[env.preview') || sec.startsWith('[[env.preview')) return 'preview';
+    return 'production';
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i];
+    const trimmed = line.trim();
+
+    if (ids.projectRoot) {
+      const mainMatch = line.match(/^(\s*main\s*=\s*)"([^"]+)"/);
+      if (mainMatch && !path.isAbsolute(mainMatch[2])) {
+        const abs = path.resolve(ids.projectRoot, mainMatch[2]).replace(/\\/g, '/');
+        line = `${mainMatch[1]}"${abs}"`;
+      }
+      const dirMatch = line.match(/^(\s*directory\s*=\s*)"([^"]+)"/);
+      if (dirMatch && !path.isAbsolute(dirMatch[2])) {
+        const abs = path.resolve(ids.projectRoot, dirMatch[2]).replace(/\\/g, '/');
+        line = `${dirMatch[1]}"${abs}"`;
+      }
+      const migMatch = line.match(/^(\s*migrations_dir\s*=\s*)"([^"]+)"/);
+      if (migMatch && !path.isAbsolute(migMatch[2])) {
+        const abs = path.resolve(ids.projectRoot, migMatch[2]).replace(/\\/g, '/');
+        line = `${migMatch[1]}"${abs}"`;
+      }
+    }
+
+    const secMatch = trimmed.match(/^(\[\[?[^\]]+\]\]?)$/);
+    if (secMatch) {
+      if (currentEnv === env && currentSection === 'd1' && !d1IdWritten && ids.databaseId) {
+        out.push(`database_id = "${ids.databaseId}"`);
+        d1IdWritten = true;
+      }
+      if (currentEnv === env && currentSection === 'kv' && !kvIdWritten && ids.kvNamespaceId) {
+        out.push(`id = "${ids.kvNamespaceId}"`);
+        kvIdWritten = true;
+      }
+
+      const sec = secMatch[1];
+      currentEnv = normalizeSectionEnv(sec);
+      if (sec.includes('d1_databases')) currentSection = 'd1';
+      else if (sec.includes('kv_namespaces')) currentSection = 'kv';
+      else currentSection = sec;
+
+      out.push(line);
+      continue;
+    }
+
+    if (currentEnv === env && currentSection === 'd1' && ids.databaseId) {
+      if (/^(?:#\s*)?database_id\s*=/.test(trimmed)) {
+        if (!d1IdWritten) {
+          out.push(`database_id = "${ids.databaseId}"`);
+          d1IdWritten = true;
+        }
+        continue;
+      }
+    }
+
+    if (currentEnv === env && currentSection === 'kv' && ids.kvNamespaceId) {
+      if (/^(?:#\s*)?id\s*=/.test(trimmed)) {
+        if (!kvIdWritten) {
+          out.push(`id = "${ids.kvNamespaceId}"`);
+          kvIdWritten = true;
+        }
+        continue;
+      }
+    }
+
+    out.push(line);
+  }
+
+  if (currentEnv === env && currentSection === 'd1' && !d1IdWritten && ids.databaseId) {
+    out.push(`database_id = "${ids.databaseId}"`);
+  }
+  if (currentEnv === env && currentSection === 'kv' && !kvIdWritten && ids.kvNamespaceId) {
+    out.push(`id = "${ids.kvNamespaceId}"`);
+  }
+
+  return out.join('\n');
+}
+
+export function generateEphemeralWranglerConfig(params: {
+  wranglerTomlPath: string;
+  env: DeployEnvironment;
+  resolvedConfig: WranglerEnvironmentConfig;
+  allEnvs: Record<DeployEnvironment, WranglerEnvironmentConfig>;
+}): EphemeralWranglerConfigHandle {
+  const { wranglerTomlPath, env, resolvedConfig, allEnvs } = params;
+
+  const updatedEnvs: Record<DeployEnvironment, WranglerEnvironmentConfig> = {
+    ...allEnvs,
+    [env]: resolvedConfig,
+  };
+
+  const explicitCheck = validateExplicitResourceIds(resolvedConfig, { requireIds: true });
+  if (!explicitCheck.valid) {
+    throw new Error(`Cloudflare resource binding validation failed:\n  - ${explicitCheck.errors.join('\n  - ')}`);
+  }
+
+  const isolationCheck = validateEnvironmentIsolation(updatedEnvs);
+  if (!isolationCheck.valid) {
+    throw new Error(`Environment isolation check failed:\n  - ${isolationCheck.errors.join('\n  - ')}`);
+  }
+
+  const rawToml = fs.readFileSync(wranglerTomlPath, 'utf8');
+  const updatedToml = injectResolvedResourceIdsIntoToml(rawToml, env, {
+    databaseId: resolvedConfig.databaseId,
+    kvNamespaceId: resolvedConfig.kvNamespaceId,
+    projectRoot: path.dirname(wranglerTomlPath),
+  });
+
+  const tempPath = path.join(
+    os.tmpdir(),
+    `clareos-wrangler-${env}-${process.pid}-${crypto.randomUUID().slice(0, 8)}.toml`
+  );
+  fs.writeFileSync(tempPath, updatedToml, { encoding: 'utf8', mode: 0o600 });
+
+  const reparsed = parseWranglerEnvironments(tempPath)[env];
+  const reparsedCheck = validateExplicitResourceIds(reparsed, { requireIds: true });
+  if (!reparsedCheck.valid) {
+    fs.rmSync(tempPath, { force: true });
+    throw new Error(
+      `Generated ephemeral Wrangler config failed validation:\n  - ${reparsedCheck.errors.join('\n  - ')}`
+    );
+  }
+
+  return {
+    path: tempPath,
+    resolvedConfig: reparsed,
+    cleanup: () => fs.rmSync(tempPath, { force: true }),
+  };
+}
+
+export function resolveAndVerifyLiveEnvironment(
+  opts: DeployCliOptions,
+  wranglerTomlPath: string,
+  allEnvs: Record<DeployEnvironment, WranglerEnvironmentConfig>,
+  deps?: { runCli?: CliRunnerFn; envVars?: Record<string, string | undefined> }
+): {
+  resolvedConfigPath: string | null;
+  resolvedConfig: WranglerEnvironmentConfig;
+  d1Databases: CloudflareD1Record[];
+  kvNamespaces: CloudflareKvRecord[];
+  r2CapabilityEnabled?: boolean;
+  r2Buckets?: CloudflareR2Record[];
+  workerExistedBefore: boolean;
+  auth: CloudflareAuthVerificationResult;
+} {
+  const runCli = deps?.runCli ?? defaultRunCli;
+  const envVars = deps?.envVars ?? process.env;
+  const baseEnvConfig = allEnvs[opts.env];
+  const targetBindingCheck = validateDatabaseBindingTarget(opts, baseEnvConfig, allEnvs);
+  if (!targetBindingCheck.valid) {
+    throw new Error(targetBindingCheck.errors.join('\n'));
+  }
+
+  const expectedAccountId = envVars.CLOUDFLARE_ACCOUNT_ID?.trim() || baseEnvConfig.accountId;
+  const auth = verifyCloudflareAuthentication({ expectedAccountId, envVars, runCli });
+  console.log(
+    `[auth-check] Verified Cloudflare account ${auth.accountId} (${auth.authSource}${auth.workersBuildsNative ? ', Workers Builds native' : ''}).`
+  );
+
+  // Inspect existing Worker state BEFORE any first-time resource provisioning decision
+  // so missing production D1 on an already-deployed Worker always fails closed.
+  const workerName = baseEnvConfig.workerName || (opts.env === 'production' ? 'clareos' : `clareos-${opts.env}`);
+  const preSecretProbe = listWorkerSecrets({
+    env: opts.env,
+    resolvedConfigPath: null,
+    workerName,
+    runCli,
+  });
+  let workerExistedBefore = true;
+  if (!preSecretProbe.ok && isWorkerScriptNotFoundError(preSecretProbe.stderr)) {
+    workerExistedBefore = false;
+  }
+
+  const includeR2 = opts.mode !== 'migrate' && opts.mode !== 'prepare';
+  let discovery = discoverCloudflareResources({
+    config: baseEnvConfig,
+    auth,
+    kvTitle: opts.kvTitle,
+    includeR2,
+    runCli,
+  });
+
+  if (
+    discovery.missingD1Name ||
+    discovery.missingKvTitle ||
+    discovery.missingR2Buckets.length > 0 ||
+    discovery.r2CapabilityEnabled === false
+  ) {
+    const decision = evaluateFirstTimeProvisioningSafety({
+      mode: opts.mode,
+      autoCreate: opts.autoCreate,
+      env: opts.env,
+      workerExistedBefore,
+      discovery,
+    });
+    if (!decision.allowed) {
+      throw new Error(decision.errors.join('\n'));
+    }
+
+    if (decision.createD1 || decision.createKv || decision.createR2Buckets.length > 0) {
+      autoCreateMissingCloudflareResources({
+        env: opts.env,
+        missingD1Name: decision.createD1 ? discovery.missingD1Name : null,
+        missingKvTitle: decision.createKv ? discovery.missingKvTitle : null,
+        missingR2Buckets: decision.createR2Buckets,
+        allowProductionD1Create: decision.createD1,
+        runCli,
+      });
+
+      discovery = discoverCloudflareResources({
+        config: baseEnvConfig,
+        auth,
+        kvTitle: opts.kvTitle,
+        includeR2,
+        runCli,
+      });
+    }
+  }
+
+  if (discovery.errors.length > 0) {
+    throw new Error(discovery.errors.join('\n'));
+  }
+  if (discovery.missingR2Buckets.length > 0) {
+    throw new Error(
+      `[${opts.env}] Configured R2 bucket(s) missing after provisioning: ${discovery.missingR2Buckets.join(', ')}.`
+    );
+  }
+
+  if (
+    opts.databaseId &&
+    discovery.resolvedConfig.databaseId &&
+    opts.databaseId.toLowerCase() !== discovery.resolvedConfig.databaseId.toLowerCase()
+  ) {
+    throw new Error(
+      `[${opts.env}] D1 database identity mismatch: expected UUID "${opts.databaseId}", but Cloudflare "${discovery.resolvedConfig.databaseName}" resolved to "${discovery.resolvedConfig.databaseId}".`
+    );
+  }
+
+  let ephemeralHandle: EphemeralWranglerConfigHandle | null = null;
+  if (discovery.resolvedFromRemote) {
+    ephemeralHandle = generateEphemeralWranglerConfig({
+      wranglerTomlPath,
+      env: opts.env,
+      resolvedConfig: discovery.resolvedConfig,
+      allEnvs,
+    });
+    console.log(
+      `[resource-resolve] Bound Cloudflare resources into ephemeral Wrangler config for "${opts.env}" (canonical wrangler.toml untouched): ` +
+        `D1(${ephemeralHandle.resolvedConfig.databaseName})=${ephemeralHandle.resolvedConfig.databaseId}, KV(${opts.kvTitle})=${ephemeralHandle.resolvedConfig.kvNamespaceId}`
+    );
+  } else {
+    const explicitCheck = validateExplicitResourceIds(discovery.resolvedConfig, { requireIds: true });
+    if (!explicitCheck.valid) {
+      throw new Error(`Cloudflare resource binding validation failed:\n  - ${explicitCheck.errors.join('\n  - ')}`);
+    }
+    const isolationCheck = validateEnvironmentIsolation({ ...allEnvs, [opts.env]: discovery.resolvedConfig });
+    if (!isolationCheck.valid) {
+      throw new Error(`Environment isolation check failed:\n  - ${isolationCheck.errors.join('\n  - ')}`);
+    }
+  }
+
+  const finalConfig = ephemeralHandle ? ephemeralHandle.resolvedConfig : discovery.resolvedConfig;
+  const resolvedConfigPath = ephemeralHandle ? ephemeralHandle.path : null;
+
+  const secretsList = preSecretProbe.ok
+    ? preSecretProbe
+    : listWorkerSecrets({ env: opts.env, resolvedConfigPath, runCli });
+  let secretNames: string[] | undefined;
+  const deferSecretProvisioning = opts.autoSecrets || opts.mode === 'install';
+
+  if (!secretsList.ok) {
+    if (
+      isWorkerScriptNotFoundError(secretsList.stderr) &&
+      (deferSecretProvisioning || opts.autoCreate || opts.mode === 'upgrade' || opts.mode === 'migrate' || opts.mode === 'prepare')
+    ) {
+      workerExistedBefore = false;
+      console.log(
+        `[secret-check] Worker "${finalConfig.workerName || 'clareos'}" is not yet deployed on Cloudflare; required secrets will be automatically provisioned right after initial Worker creation.`
+      );
+      secretNames = undefined;
+    } else {
+      ephemeralHandle?.cleanup();
+      throw new Error(
+        `Failed to inspect Worker secrets for "${opts.env}" (${secretsList.stderr || 'secret check failed'}).`
+      );
+    }
+  } else {
+    workerExistedBefore = true;
+    secretNames =
+      deferSecretProvisioning || opts.mode === 'migrate' || opts.mode === 'prepare' ? undefined : secretsList.names;
+  }
+
+  const validation = validateRemoteResourcesAndSecrets({
+    config: finalConfig,
+    expectedAccountId: auth.accountId,
+    whoAmIAccountIds: auth.accountIds,
+    d1Databases: discovery.d1Databases,
+    kvNamespaces: discovery.kvNamespaces,
+    kvTitle: opts.kvTitle,
+    r2CapabilityEnabled: discovery.r2CapabilityEnabled,
+    r2Buckets: discovery.r2Buckets,
+    r2Error: discovery.r2Error,
+    secretNames,
+  });
+
+  if (!validation.valid) {
+    ephemeralHandle?.cleanup();
+    throw new Error(validation.errors.join('\n'));
+  }
+
+  const r2Summary =
+    finalConfig.r2Enabled && finalConfig.bucketNames.length > 0
+      ? `, R2 (${finalConfig.bucketNames.join(', ')})`
+      : '';
+  console.log(
+    `[resource-check] Verified D1 (${finalConfig.databaseName} -> ${finalConfig.databaseId}), KV (APP_KV -> ${finalConfig.kvNamespaceId})${r2Summary}${secretNames ? ', and required secret names' : ''} for "${opts.env}".`
+  );
+  return {
+    resolvedConfigPath,
+    resolvedConfig: finalConfig,
+    d1Databases: discovery.d1Databases,
+    kvNamespaces: discovery.kvNamespaces,
+    r2CapabilityEnabled: discovery.r2CapabilityEnabled,
+    r2Buckets: discovery.r2Buckets,
+    workerExistedBefore,
+    auth,
+  };
+}
+
+export function syncWranglerTomlFromRemote(wranglerTomlPath: string): void {
+  const check = inspectWranglerConfig(wranglerTomlPath);
+  if (!check.exists) {
+    throw new Error('wrangler.toml not found in current working directory.');
+  }
+  const configuredAccountIds = [
+    ...new Set(Object.values(check.environments).map((cfg) => cfg.accountId).filter((id): id is string => Boolean(id))),
+  ];
+  if (configuredAccountIds.length > 1) {
+    throw new Error('Cannot sync Wrangler IDs across multiple configured Cloudflare accounts in one operation.');
+  }
+  verifyAuthenticatedCloudflareAccount(process.env.CLOUDFLARE_ACCOUNT_ID?.trim() || configuredAccountIds[0]);
+  const { d1Databases, kvNamespaces } = fetchRemoteCloudflareInventory();
+  let tomlText = fs.readFileSync(wranglerTomlPath, 'utf8');
+  let changed = false;
+
+  for (const envName of ['production', 'staging', 'preview'] as DeployEnvironment[]) {
+    const cfg = check.environments[envName];
+    const resolved = resolveMissingResourceIdsFromRemote({ config: cfg, d1Databases, kvNamespaces });
+    if (resolved.resolvedFromRemote) {
+      tomlText = injectResolvedResourceIdsIntoToml(tomlText, envName, {
+        databaseId: resolved.config.databaseId,
+        kvNamespaceId: resolved.config.kvNamespaceId,
+      });
+      changed = true;
+      console.log(
+        `[sync-wrangler] Updated [${envName}] -> D1=${resolved.config.databaseId}, KV=${resolved.config.kvNamespaceId}`
+      );
+    } else if (resolved.errors.length > 0) {
+      console.warn(`[sync-wrangler] Skipped [${envName}]: ${resolved.errors.join(' | ')}`);
+    } else {
+      console.log(`[sync-wrangler] [${envName}] already has explicit IDs configured.`);
+    }
+  }
+
+  if (changed) {
+    fs.writeFileSync(wranglerTomlPath, tomlText, 'utf8');
+  }
+}

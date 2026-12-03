@@ -58,12 +58,7 @@ jobs:
         run: bun run validate:wrangler
 
       - name: Build production frontend & Worker bundle artifacts
-        run: |
-          bun run build
-          bun run build:worker
-
-      - name: Verify account-independent deploy readiness & Worker dry-run
-        run: bun run deploy:check
+        run: bun run build
 
   security:
     name: CodeQL & Dependency Security Analysis

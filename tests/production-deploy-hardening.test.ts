@@ -3,10 +3,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  assessWorkersBuildsAuthReadiness,
   buildDeployPlan,
   computePendingMigrations,
+  discoverCloudflareResources,
+  evaluateFirstTimeProvisioningSafety,
   executeDeployPlan,
   extractDeployedWorkerUrl,
+  generateEphemeralWranglerConfig,
   getKvTitleCandidates,
   injectResolvedResourceIdsIntoToml,
   inspectWranglerConfig,
@@ -17,6 +21,7 @@ import {
   parseWranglerEnvironments,
   planOneClickSecrets,
   REQUIRED_CORE_APPLICATION_TABLES,
+  resolveAndVerifyLiveEnvironment,
   resolveMissingResourceIdsFromRemote,
   validateDatabaseBindingTarget,
   validateEnvironmentIsolation,
@@ -28,9 +33,12 @@ import {
   validateWranglerD1MigrationHistory,
   validateD1MigrationTableState,
   verifyAuthenticatedCloudflareAccount,
+  verifyCloudflareAuthentication,
   verifyLiveHealthEndpoint,
+  type CliRunnerFn,
   type WranglerEnvironmentConfig,
 } from '../scripts/cloudflare-deploy';
+import { runPreflightChecks } from '../scripts/one-click-deploy';
 import { evaluateWranglerBuildGate } from '../scripts/wrangler-build-guard';
 import { inspectMigrationSqlSafety } from '../scripts/migrate-d1';
 import { scanWorkingTree } from '../scripts/scan-git-history';
@@ -649,8 +657,8 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
       scripts: Record<string, string>;
       cloudflare?: { bindings?: Record<string, { description?: string }> };
     };
-    expect(pkg.scripts['deploy:one-click']).toContain('scripts/cloudflare-deploy.ts');
-    expect(pkg.scripts['deploy:one-click']).toContain('--auto-secrets');
+    expect(pkg.scripts.build).toBe('tsx scripts/build-artifacts.ts');
+    expect(pkg.scripts.deploy).toBe('tsx scripts/deploy.ts');
     expect(pkg.cloudflare?.bindings?.DB?.description).toBeTruthy();
     expect(pkg.cloudflare?.bindings?.APP_KV?.description).toBeTruthy();
     expect(pkg.cloudflare?.bindings?.ENCRYPTION_KEY?.description).toBeTruthy();
@@ -1240,8 +1248,7 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
     expect(deployWorkflow).toContain('bun run validate:wrangler');
     expect(deployWorkflow).toContain('bun run migrations:check');
     expect(deployWorkflow).toContain('bun run test');
-    expect(deployWorkflow).toContain('bun run build:ci');
-    expect(deployWorkflow).toContain('bun run deploy:check');
+    expect(deployWorkflow).toContain('bun run build');
     expect(deployWorkflow).not.toContain('deploy_production');
     expect(deployWorkflow).not.toContain('CLOUDFLARE_API_TOKEN');
     expect(deployWorkflow).not.toContain('CLOUDFLARE_ACCOUNT_ID');
@@ -1339,75 +1346,59 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
     ).toThrow(/Multiple Cloudflare accounts/i);
   });
 
-  it('prevents bare wrangler deploy in Cloudflare Workers Builds configuration and validates deploy:workers-ci invariants', async () => {
+  it('prevents bare wrangler deploy in Cloudflare Workers Builds configuration and validates simplified npm run build / npm run deploy invariants', async () => {
     const root = process.cwd();
     const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')) as {
       scripts: Record<string, string>;
     };
 
-    const workersCiScript = pkg.scripts['deploy:workers-ci'];
-    expect(workersCiScript).toBeDefined();
-    expect(workersCiScript).not.toMatch(/^(npx\s+|bunx\s+)?wrangler\s+deploy\b/i);
-    expect(workersCiScript).toContain('scripts/cloudflare-deploy.ts');
-
-    const workersCiTokens = workersCiScript.split(/\s+/).slice(2);
-    const workersCiOpts = parseDeployArgs(workersCiTokens);
-    expect(workersCiOpts).toMatchObject({
-      mode: 'upgrade',
-      env: 'production',
-      databaseName: 'clareos-db',
-      skipBuild: true,
-      skipMigrate: false,
-      approveMigrations: true,
-      autoCreate: false,
-      autoSecrets: false,
-    });
+    expect(pkg.scripts.build).toBe('tsx scripts/build-artifacts.ts');
+    expect(pkg.scripts.deploy).toBe('tsx scripts/deploy.ts');
+    expect(pkg.scripts.deploy).not.toMatch(/^(npx\s+|bunx\s+)?wrangler\s+deploy\b/i);
+    for (const removed of [
+      'build:ci',
+      'build:worker',
+      'deploy:check',
+      'deploy:prepare',
+      'deploy:workers-ci',
+      'deploy:migrate',
+      'deploy:one-click',
+    ]) {
+      expect(pkg.scripts[removed]).toBeUndefined();
+    }
 
     const envs = parseWranglerEnvironments(path.join(root, 'wrangler.toml'));
-    expect(validateDatabaseBindingTarget(workersCiOpts, envs.production, envs)).toEqual({
+    const prodOpts = parseDeployArgs(['--mode=install', '--env=production', '--db-name=clareos-db', '--approve-migrations']);
+    expect(validateDatabaseBindingTarget(prodOpts, envs.production, envs)).toEqual({
       valid: true,
       errors: [],
     });
     expect(
       validateDatabaseBindingTarget(
-        { ...workersCiOpts, databaseName: 'clareos-db-staging' },
+        { ...prodOpts, databaseName: 'clareos-db-staging' },
         envs.production,
         envs
       ).valid
     ).toBe(false);
 
-    const workersCiPlan = buildDeployPlan(workersCiOpts);
-    const planStepIds = workersCiPlan.map((s) => s.id);
-    expect(planStepIds).toEqual([
-      'verify-lint',
-      'verify-migrations',
-      'wrangler-whoami',
-      'inspect-secrets',
-      'wrangler-dry-run',
-      'check-pending-migrations',
-      'apply-d1-migrations',
-      'verify-d1-schema-post-migration',
-      'deploy-worker',
-    ]);
-
     // Build-stage scripts and custom [build] guard must never invoke live `wrangler deploy`
-    for (const buildScriptKey of ['build', 'build:ci', 'build:worker', 'build:wrangler', 'validate:wrangler']) {
+    for (const buildScriptKey of ['build', 'build:wrangler', 'validate:wrangler']) {
       expect(pkg.scripts[buildScriptKey]).toBeDefined();
       expect(pkg.scripts[buildScriptKey]).not.toMatch(/\bwrangler\s+deploy\b/i);
     }
     const buildGuardSrc = fs.readFileSync(path.join(root, 'scripts/wrangler-build-guard.ts'), 'utf8');
     expect(buildGuardSrc).not.toMatch(/spawnSync\([^)]*['"]wrangler['"]/);
-    expect(buildGuardSrc).toContain('bun run deploy:workers-ci');
+    expect(buildGuardSrc).toContain('npm run deploy');
 
     // Bare `wrangler deploy` under Workers Builds env vars must be blocked
     expect(() =>
       evaluateWranglerBuildGate({ env: { WORKERS_CI: '1', WORKERS_CI_BRANCH: 'main' } })
-    ).toThrow(/bun run deploy:workers-ci/);
+    ).toThrow(/npm run deploy/);
     expect(() =>
       evaluateWranglerBuildGate({ env: { CF_WORKERS_CI: '1', WORKERS_CI_BRANCH: 'main' } })
-    ).toThrow(/bun run deploy:workers-ci/);
+    ).toThrow(/npm run deploy/);
 
-    // Verify Workers Builds docs & workflows specify exact Build/Deploy commands and never configure bare `wrangler deploy`
+    // Verify docs & wrangler.toml specify exact simplified Build/Deploy commands
     const deploymentMd = fs.readFileSync(path.join(root, 'DEPLOYMENT.md'), 'utf8');
     const readmeMd = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
     const installMd = fs.readFileSync(path.join(root, 'docs/getting-started/installation.md'), 'utf8');
@@ -1415,16 +1406,421 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
     const wranglerToml = fs.readFileSync(path.join(root, 'wrangler.toml'), 'utf8');
 
     for (const doc of [deploymentMd, readmeMd, installMd, userDeployMd]) {
-      expect(doc).toContain('bun install --frozen-lockfile && bun run build:ci');
-      expect(doc).toContain('bun run deploy:workers-ci');
+      expect(doc).toContain('npm run build');
+      expect(doc).toContain('npm run deploy');
     }
-    expect(wranglerToml).toContain('bun run deploy:workers-ci');
+    expect(wranglerToml).toContain('npm run deploy');
     expect(wranglerToml).not.toMatch(/command\s*=\s*"[^"]*wrangler\s+deploy/i);
 
     for (const wfFile of ['ci.yml', 'ci-build.yml', 'tests-and-migrations.yml', 'deploy.yml', 'codeql.yml']) {
       const wfText = fs.readFileSync(path.join(root, '.github/workflows', wfFile), 'utf8');
       expect(wfText).not.toMatch(/\b(npx|bunx)\s+wrangler\s+deploy\b(?!.*--dry-run)/i);
     }
+  });
+
+  it('distinguishes native Workers Builds, OAuth, and local CLOUDFLARE_API_TOKEN and rejects unverified accounts', () => {
+    const acctA = '0123456789abcdef0123456789abcdef';
+    const acctB = 'fedcba9876543210fedcba9876543210';
+    const oauthOutput = JSON.stringify({
+      loggedIn: true,
+      authType: 'OAuth Token',
+      email: 'ops@example.com',
+      accounts: [{ id: acctA, name: 'ClareOS Primary' }],
+    });
+    const apiTokenOutput = JSON.stringify({
+      loggedIn: true,
+      authType: 'Account API Token',
+      accounts: [{ id: acctA, name: 'ClareOS Primary' }],
+    });
+
+    // Local CLOUDFLARE_API_TOKEN without a working whoami session is NEVER accepted as authenticated
+    const localTokenBrokenSession = assessWorkersBuildsAuthReadiness(
+      { CLOUDFLARE_API_TOKEN: 'cfat_local_only_not_verified' },
+      'Not authenticated',
+      1
+    );
+    expect(localTokenBrokenSession.authenticated).toBe(false);
+    expect(localTokenBrokenSession.workersBuildsNativeVerified).toBe(false);
+    expect(localTokenBrokenSession.localEnvTokenDetected).toBe(true);
+
+    // Local CLOUDFLARE_API_TOKEN outside WORKERS_CI=1 verifies CLI token access ONLY, never native Workers Builds auth
+    const localTokenValid = assessWorkersBuildsAuthReadiness(
+      { CLOUDFLARE_API_TOKEN: 'cfat_local_valid' },
+      apiTokenOutput,
+      0
+    );
+    expect(localTokenValid.authenticated).toBe(true);
+    expect(localTokenValid.authSource).toBe('env-api-token');
+    expect(localTokenValid.workersBuildsNativeVerified).toBe(false);
+    expect(localTokenValid.reason).toMatch(/does NOT verify native Workers Builds/i);
+
+    // OAuth session without WORKERS_CI=1
+    const oauthSession = assessWorkersBuildsAuthReadiness({}, oauthOutput, 0);
+    expect(oauthSession.authenticated).toBe(true);
+    expect(oauthSession.authSource).toBe('oauth');
+    expect(oauthSession.workersBuildsNativeVerified).toBe(false);
+
+    // Native Workers Builds session (WORKERS_CI=1)
+    const workersCiSession = assessWorkersBuildsAuthReadiness(
+      { WORKERS_CI: '1', CLOUDFLARE_API_TOKEN: 'cfat_workers_builds_managed' },
+      apiTokenOutput,
+      0
+    );
+    expect(workersCiSession.authenticated).toBe(true);
+    expect(workersCiSession.authSource).toBe('workers-builds-native');
+    expect(workersCiSession.workersBuildsNativeVerified).toBe(true);
+
+    // Wrong account ownership must fail closed
+    expect(() =>
+      verifyCloudflareAuthentication({
+        expectedAccountId: acctB,
+        envVars: { WORKERS_CI: '1' },
+        runCli: () => ({ status: 0, stdout: apiTokenOutput, stderr: '' }),
+      })
+    ).toThrow(new RegExp(`does not match the intended Cloudflare account ${acctB}`, 'i'));
+
+    // one-click-deploy preflight must NOT report Cloudflare Auth as passed just because CLOUDFLARE_API_TOKEN is set
+    const preflightFailed = runPreflightChecks({
+      root: process.cwd(),
+      checkOnly: false,
+      preflightOnly: true,
+      skipChecks: true,
+      targetEnv: 'production',
+      includeRemoteChecks: true,
+      envVars: { CLOUDFLARE_API_TOKEN: 'cfat_unverified_token' },
+      runRemoteCli: () => ({ status: 1, stdout: '', stderr: 'Authentication error [code: 10000]' }),
+    });
+    const authItem = preflightFailed.find((item) => item.name === 'Cloudflare Auth');
+    expect(authItem?.status).toBe('fail');
+    expect(authItem?.detail).toMatch(/local CLOUDFLARE_API_TOKEN/i);
+  });
+
+  it('discovers existing D1/KV/R2 resources into ephemeral Wrangler config without touching wrangler.toml and rejects ambiguity or existing-worker DB loss', () => {
+    const root = process.cwd();
+    const wranglerTomlPath = path.join(root, 'wrangler.toml');
+    const originalToml = fs.readFileSync(wranglerTomlPath, 'utf8');
+    const allEnvs = parseWranglerEnvironments(wranglerTomlPath);
+    const acctA = '0123456789abcdef0123456789abcdef';
+    const d1Uuid = '11111111-2222-4333-8444-555555555555';
+    const kvId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+
+    // 1. Existing D1, KV, and R2 discovery generates 0600 ephemeral config in os.tmpdir() and leaves wrangler.toml untouched
+    const existingCli: CliRunnerFn = (_cmd, args) => {
+      const joined = args.join(' ');
+      if (joined.includes('whoami')) {
+        return {
+          status: 0,
+          stdout: JSON.stringify({ loggedIn: true, authType: 'OAuth Token', accounts: [{ id: acctA, name: 'Prod' }] }),
+          stderr: '',
+        };
+      }
+      if (joined.includes('secret list')) {
+        return { status: 0, stdout: JSON.stringify([{ name: 'ENCRYPTION_KEY' }, { name: 'APP_URL' }]), stderr: '' };
+      }
+      if (joined.includes('d1 list')) {
+        return { status: 0, stdout: JSON.stringify([{ uuid: d1Uuid, name: 'clareos-db' }]), stderr: '' };
+      }
+      if (joined.includes('kv namespace list')) {
+        return { status: 0, stdout: JSON.stringify([{ id: kvId, title: 'clareos-app-kv' }]), stderr: '' };
+      }
+      if (joined.includes('r2 bucket list')) {
+        return { status: 0, stdout: JSON.stringify([{ name: 'clareos-source-bucket' }]), stderr: '' };
+      }
+      return { status: 0, stdout: '', stderr: '' };
+    };
+
+    const upgradeOpts = parseDeployArgs([
+      '--mode=upgrade',
+      '--env=production',
+      '--db-name=clareos-db',
+      '--skip-build',
+      '--approve-migrations',
+      '--no-auto-create',
+    ]);
+    const live = resolveAndVerifyLiveEnvironment(upgradeOpts, wranglerTomlPath, allEnvs, {
+      runCli: existingCli,
+      envVars: { WORKERS_CI: '1', WORKERS_CI_BRANCH: 'main' },
+    });
+    expect(live.resolvedConfigPath).toBeTruthy();
+    cleanups.push(() => {
+      if (live.resolvedConfigPath) fs.rmSync(live.resolvedConfigPath, { force: true });
+    });
+
+    expect(live.resolvedConfigPath!.startsWith(os.tmpdir())).toBe(true);
+    expect(live.resolvedConfig.databaseId).toBe(d1Uuid);
+    expect(live.resolvedConfig.kvNamespaceId).toBe(kvId);
+    expect(live.workerExistedBefore).toBe(true);
+    expect(live.auth.workersBuildsNative).toBe(true);
+    expect(fs.readFileSync(wranglerTomlPath, 'utf8')).toBe(originalToml);
+
+    const ephemeralEnvs = parseWranglerEnvironments(live.resolvedConfigPath!);
+    expect(ephemeralEnvs.production.databaseId).toBe(d1Uuid);
+    expect(ephemeralEnvs.production.kvNamespaceId).toBe(kvId);
+    expect(ephemeralEnvs.staging.databaseId).toBeNull();
+
+    // 2. Missing D1 under --no-auto-create (deploy:workers-ci) fails closed
+    const missingCli: CliRunnerFn = (_cmd, args) => {
+      const joined = args.join(' ');
+      if (joined.includes('whoami')) {
+        return {
+          status: 0,
+          stdout: JSON.stringify({ loggedIn: true, authType: 'Account API Token', accounts: [{ id: acctA, name: 'Prod' }] }),
+          stderr: '',
+        };
+      }
+      if (joined.includes('secret list')) {
+        return { status: 1, stdout: '', stderr: 'This Worker does not exist on your account [code: 10007]' };
+      }
+      if (joined.includes('d1 list')) return { status: 0, stdout: '[]', stderr: '' };
+      if (joined.includes('kv namespace list')) return { status: 0, stdout: '[]', stderr: '' };
+      if (joined.includes('r2 bucket list')) return { status: 0, stdout: '[]', stderr: '' };
+      return { status: 0, stdout: '', stderr: '' };
+    };
+    expect(() =>
+      resolveAndVerifyLiveEnvironment(upgradeOpts, wranglerTomlPath, allEnvs, {
+        runCli: missingCli,
+        envVars: { WORKERS_CI: '1', WORKERS_CI_BRANCH: 'main' },
+      })
+    ).toThrow(/--no-auto-create is active/i);
+
+    // 3. Existing production Worker with missing clareos-db MUST refuse creating replacement production DB even with --mode=install --auto-create
+    const oneClickOpts = parseDeployArgs(['--mode=install', '--auto-secrets', '--auto-create', '--approve-migrations']);
+    const existingWorkerMissingDbCli: CliRunnerFn = (_cmd, args) => {
+      const joined = args.join(' ');
+      if (joined.includes('secret list')) {
+        return { status: 0, stdout: JSON.stringify([{ name: 'ENCRYPTION_KEY' }]), stderr: '' };
+      }
+      return missingCli(_cmd, args);
+    };
+    expect(() =>
+      resolveAndVerifyLiveEnvironment(oneClickOpts, wranglerTomlPath, allEnvs, {
+        runCli: existingWorkerMissingDbCli,
+        envVars: {},
+      })
+    ).toThrow(/already exists.*Refusing to create a replacement production database/i);
+
+    // 4. Ambiguous D1 databases fail closed
+    const auth = verifyCloudflareAuthentication({
+      envVars: {},
+      runCli: () => ({
+        status: 0,
+        stdout: JSON.stringify({ loggedIn: true, authType: 'OAuth Token', accounts: [{ id: acctA, name: 'Prod' }] }),
+        stderr: '',
+      }),
+    });
+    const ambiguousDiscovery = discoverCloudflareResources({
+      config: allEnvs.production,
+      auth,
+      includeR2: false,
+      runCli: (_cmd, args) => {
+        const joined = args.join(' ');
+        if (joined.includes('d1 list')) {
+          return {
+            status: 0,
+            stdout: JSON.stringify([
+              { uuid: d1Uuid, name: 'clareos-db' },
+              { uuid: '22222222-2222-4333-8444-555555555555', name: 'clareos-db' },
+            ]),
+            stderr: '',
+          };
+        }
+        return { status: 0, stdout: JSON.stringify([{ id: kvId, title: 'clareos-app-kv' }]), stderr: '' };
+      },
+    });
+    expect(ambiguousDiscovery.errors.some((e) => e.includes('Ambiguous D1 databases'))).toBe(true);
+    const ambiguousDecision = evaluateFirstTimeProvisioningSafety({
+      mode: 'install',
+      autoCreate: true,
+      env: 'production',
+      workerExistedBefore: false,
+      discovery: ambiguousDiscovery,
+    });
+    expect(ambiguousDecision.allowed).toBe(false);
+
+    // 5. generateEphemeralWranglerConfig validates and cleans up deterministically
+    const handle = generateEphemeralWranglerConfig({
+      wranglerTomlPath,
+      env: 'production',
+      resolvedConfig: { ...allEnvs.production, databaseId: d1Uuid, kvNamespaceId: kvId },
+      allEnvs,
+    });
+    expect(fs.existsSync(handle.path)).toBe(true);
+    handle.cleanup();
+    expect(fs.existsSync(handle.path)).toBe(false);
+  });
+
+  it('provisions fresh one-click production resources idempotently on first install and reports separate deploy stages & post-deploy failure rollback context', async () => {
+    const root = process.cwd();
+    const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')) as {
+      scripts: Record<string, string>;
+    };
+    expect(pkg.scripts.deploy).toBe('tsx scripts/deploy.ts');
+
+    const wranglerTomlPath = path.join(root, 'wrangler.toml');
+    const allEnvs = parseWranglerEnvironments(wranglerTomlPath);
+    const acctA = '0123456789abcdef0123456789abcdef';
+    const createdD1Uuid = '99999999-1111-4222-8333-444444444444';
+    const createdKvId = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+
+    const state = {
+      d1: [] as Array<{ uuid: string; name: string }>,
+      kv: [] as Array<{ id: string; title: string }>,
+      r2: [] as Array<{ name: string }>,
+      workerDeployed: false,
+      secrets: [] as string[],
+      createdOps: [] as string[],
+    };
+
+    const statefulCli: CliRunnerFn = (_cmd, args) => {
+      const joined = args.join(' ');
+      if (joined.includes('whoami')) {
+        return {
+          status: 0,
+          stdout: JSON.stringify({ loggedIn: true, authType: 'OAuth Token', accounts: [{ id: acctA, name: 'ClareOS' }] }),
+          stderr: '',
+        };
+      }
+      if (joined.includes('secret list')) {
+        if (!state.workerDeployed) {
+          return { status: 1, stdout: '', stderr: 'This Worker does not exist on your account [code: 10007]' };
+        }
+        return { status: 0, stdout: JSON.stringify(state.secrets.map((name) => ({ name }))), stderr: '' };
+      }
+      if (joined.includes('d1 list')) return { status: 0, stdout: JSON.stringify(state.d1), stderr: '' };
+      if (joined.includes('kv namespace list')) return { status: 0, stdout: JSON.stringify(state.kv), stderr: '' };
+      if (joined.includes('r2 bucket list')) return { status: 0, stdout: JSON.stringify(state.r2), stderr: '' };
+      if (joined.includes('d1 create clareos-db')) {
+        state.createdOps.push('d1:clareos-db');
+        state.d1.push({ uuid: createdD1Uuid, name: 'clareos-db' });
+        return { status: 0, stdout: `Created clareos-db (${createdD1Uuid})`, stderr: '' };
+      }
+      if (joined.includes('kv namespace create clareos-app-kv')) {
+        state.createdOps.push('kv:clareos-app-kv');
+        state.kv.push({ id: createdKvId, title: 'clareos-app-kv' });
+        return { status: 0, stdout: `Created clareos-app-kv (${createdKvId})`, stderr: '' };
+      }
+      if (joined.includes('r2 bucket create clareos-source-bucket')) {
+        state.createdOps.push('r2:clareos-source-bucket');
+        state.r2.push({ name: 'clareos-source-bucket' });
+        return { status: 0, stdout: 'Created bucket clareos-source-bucket', stderr: '' };
+      }
+      if (joined.includes('sqlite_master')) {
+        return {
+          status: 0,
+          stdout: JSON.stringify([{ success: true, results: REQUIRED_CORE_APPLICATION_TABLES.map((name) => ({ name })) }]),
+          stderr: '',
+        };
+      }
+      if (joined.includes('FROM d1_migrations')) {
+        return {
+          status: 0,
+          stdout: JSON.stringify([{ success: true, results: REQUIRED_MIGRATIONS.map((name) => ({ name })) }]),
+          stderr: '',
+        };
+      }
+      if (joined.includes('wrangler deploy') && !joined.includes('--dry-run')) {
+        state.workerDeployed = true;
+        return { status: 0, stdout: 'Published clareos\nhttps://clareos.first-install.workers.dev', stderr: '' };
+      }
+      return { status: 0, stdout: 'ok', stderr: '' };
+    };
+
+    const oneClickOpts = parseDeployArgs([
+      '--mode=install',
+      '--auto-secrets',
+      '--auto-create',
+      '--approve-migrations',
+      '--skip-build',
+    ]);
+    const oneClickPlan = buildDeployPlan(oneClickOpts).filter((s) =>
+      ['inspect-secrets', 'check-pending-migrations', 'apply-d1-migrations', 'verify-d1-schema-post-migration', 'deploy-worker'].includes(s.id)
+    );
+
+    // Run 1: Fresh account provisions D1, KV, R2, ephemeral config, migrations, Worker deploy, secrets, and health check
+    const firstResult = await executeDeployPlan({
+      opts: oneClickOpts,
+      plan: oneClickPlan,
+      targetEnvConfig: allEnvs.production,
+      resolveEnvironmentFn: () =>
+        resolveAndVerifyLiveEnvironment(oneClickOpts, wranglerTomlPath, allEnvs, {
+          runCli: statefulCli,
+          envVars: {},
+        }),
+      runCli: statefulCli,
+      envVars: {},
+      provisionSecretsFn: async ({ deployedWorkerUrl }) => {
+        state.secrets = ['ENCRYPTION_KEY', 'SESSION_SECRET', 'APP_URL'];
+        return deployedWorkerUrl;
+      },
+      verifyHealthFn: async () => {},
+    });
+
+    expect(state.createdOps).toEqual(['d1:clareos-db', 'kv:clareos-app-kv', 'r2:clareos-source-bucket']);
+    expect(firstResult.deployedWorkerUrl).toBe('https://clareos.first-install.workers.dev');
+    expect(firstResult.verifiedHealthUrl).toBe('https://clareos.first-install.workers.dev');
+    expect(firstResult.stages).toEqual({
+      authAndDiscovery: 'passed',
+      migrations: 'passed',
+      stage5SchemaVerification: 'passed',
+      workerDeploy: 'passed',
+      secretProvisioning: 'passed',
+      healthCheck: 'passed',
+    });
+
+    // Run 2 (Idempotency): Re-running one-click deploy creates 0 duplicate resources and preserves existing secrets
+    state.createdOps = [];
+    const secondResult = await executeDeployPlan({
+      opts: oneClickOpts,
+      plan: oneClickPlan,
+      targetEnvConfig: allEnvs.production,
+      resolveEnvironmentFn: () =>
+        resolveAndVerifyLiveEnvironment(oneClickOpts, wranglerTomlPath, allEnvs, {
+          runCli: statefulCli,
+          envVars: {},
+        }),
+      runCli: statefulCli,
+      envVars: {},
+      provisionSecretsFn: async ({ deployedWorkerUrl }) => {
+        // Existing secrets must be preserved without overwriting
+        expect(state.secrets).toEqual(['ENCRYPTION_KEY', 'SESSION_SECRET', 'APP_URL']);
+        return deployedWorkerUrl;
+      },
+      verifyHealthFn: async () => {},
+    });
+    expect(state.createdOps).toEqual([]);
+    expect(secondResult.stages.workerDeploy).toBe('passed');
+
+    // Run 3: Post-deploy health failure reports separated stage outcomes (migrations=passed, workerDeploy=passed, healthCheck=failed) + rollback guidance
+    let healthFailErr: (Error & { deployStages?: Record<string, string> }) | null = null;
+    try {
+      await executeDeployPlan({
+        opts: oneClickOpts,
+        plan: oneClickPlan,
+        targetEnvConfig: allEnvs.production,
+        resolveEnvironmentFn: () =>
+          resolveAndVerifyLiveEnvironment(oneClickOpts, wranglerTomlPath, allEnvs, {
+            runCli: statefulCli,
+            envVars: {},
+          }),
+        runCli: statefulCli,
+        envVars: {},
+        provisionSecretsFn: async ({ deployedWorkerUrl }) => deployedWorkerUrl,
+        verifyHealthFn: async () => {
+          throw new Error('[health-check] HTTP 503 service unavailable');
+        },
+      });
+    } catch (err) {
+      healthFailErr = err as Error & { deployStages?: Record<string, string> };
+    }
+    expect(healthFailErr?.message).toMatch(/Roll back via Cloudflare Workers Versions/i);
+    expect(healthFailErr?.deployStages).toMatchObject({
+      authAndDiscovery: 'passed',
+      migrations: 'passed',
+      stage5SchemaVerification: 'passed',
+      workerDeploy: 'passed',
+      secretProvisioning: 'passed',
+      healthCheck: 'failed',
+    });
   });
 });
 

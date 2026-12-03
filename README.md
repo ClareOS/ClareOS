@@ -90,23 +90,24 @@ Open `http://localhost:3000` and register an organization and Super Admin user.
 
 ## One-Click Deploy to Cloudflare
 
-ClareOS is pre-configured for installation-independent Cloudflare deployment with automatic provisioning and assignment of **D1 (`DB`)**, **R2 (`SOURCE_BUCKET`)**, and **KV (`APP_KV`)** — compatible with both **Workers Free** and **Workers Paid** plans, and supporting self-hosted Node.js (`bun run build && bun run start`) out of the box:
+ClareOS is pre-configured for installation-independent Cloudflare deployment with automatic discovery and safe provisioning of **D1 (`DB`)**, **R2 (`SOURCE_BUCKET`)**, and **KV (`APP_KV`)** — compatible with both **Workers Free** and **Workers Paid** plans, and supporting self-hosted Node.js (`npm run build && npm run start`) out of the box:
 
-*(Fork this repository and point a Cloudflare Deploy button at your fork's repository URL to deploy from the Cloudflare Dashboard, or use the CLI workflow below.)*
+*(Fork this repository and point a Cloudflare Deploy button at your fork's repository URL to deploy from the Cloudflare Dashboard, or deploy locally / via Cloudflare Workers Builds below.)*
 
-Run Stage A verification and builds on any machine **without Cloudflare credentials** (`bun run build:ci`, `bun run deploy:check`). For production, connect **Cloudflare Workers Builds** (native Git integration) with Build command `bun install --frozen-lockfile && bun run build:ci` and Deploy command `bun run deploy:workers-ci` (zero GitHub Cloudflare secrets required), or run the **one-click CLI deploy** from your terminal:
+**Local deployment:**
 
 ```bash
-# Stage A: account-independent build & validation (no Cloudflare secrets required)
-bun install --frozen-lockfile
-bun run build:ci
-bun run deploy:check
-
-# Stage B & C: Cloudflare Workers Builds native deploy command (or local CLI deploy)
-bun run deploy:workers-ci          # used by Cloudflare Workers Builds on main
-bunx --no-install wrangler login   # once per machine for manual local CLI deploys
-bun run deploy -- --approve-migrations
+npm install
+npm run build
+npm run deploy
 ```
+
+**Cloudflare Workers Builds (native Git integration):**
+- **Build command:** `npm run build`
+- **Deploy command:** `npm run deploy`
+- **Production branch:** `main`
+
+`npm run build` validates TypeScript, local D1 migrations, `wrangler.toml`, frontend assets (`dist/`), and the Worker bundle (`build/worker/cloudflare-entry.js`) with **zero** Cloudflare credentials. `npm run deploy` authenticates with Cloudflare, discovers or safely provisions resources into an ephemeral configuration (never mutating `wrangler.toml`), runs ordered D1 migrations + Stage 5 schema verification, deploys the Worker, provisions any missing secrets without overwriting existing keys, and verifies `GET /api/health`.
 
 On Cloudflare Workers, `/api/*`, `/_proxy-gateway/*`, and `/.well-known/*` always execute before SPA static assets (`run_worker_first`), `APP_URL` is auto-detected for `*.workers.dev` deployments when unset, and optional integrations (AI, email delivery, external OAuth, broker) degrade cleanly without blocking user registration or sign-in. See [DEPLOYMENT.md](./DEPLOYMENT.md) and [docs/getting-started/installation.md](./docs/getting-started/installation.md) for full Cloudflare and self-hosted setup details.
 

@@ -56,7 +56,7 @@ Diagnose environment variable errors, boot failures, iframe embedding blocks, mi
 - **Note on Repository Defaults**: Both variables are supported in `src/worker/security.ts` and `src/worker/services/auth-cleanup.ts`, respectively, **but** are omitted from `.env.example` and `wrangler.toml` `[vars]` (and omitted from the explicit `env` forwarder object in `server.ts`, where Node falls back via `process.env`).
 - **Resolution**:
   - **Local Node (`server.ts`)**: Export them in `.env` / shell environment (`process.env`).
-  - **Cloudflare Workers (`wrangler.toml`)**: Add them explicitly under `[vars]` before `bun run deploy -- --approve-migrations` (or `bun run deploy:workers-ci` via Workers Builds).
+  - **Cloudflare Workers (`wrangler.toml`)**: Add them explicitly under `[vars]` before `npm run deploy` (or pushing to `main` for Workers Builds).
 
 ---
 

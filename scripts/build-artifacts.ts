@@ -4,14 +4,15 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { LocalD1Database } from '../src/runtime/d1-sqlite';
 import { REQUIRED_MIGRATIONS } from '../src/worker/d1-bootstrap';
+import { inspectWranglerConfig } from './deployment/configuration';
 import {
-  inspectWranglerConfig,
+  type DeployEnvironment,
   parseDeployArgs,
   resolveCliInvocation,
+  resolveLocalBin,
   validateDatabaseBindingTarget,
   validateEnvironmentIsolation,
-  type DeployEnvironment,
-} from './cloudflare-deploy';
+} from './deployment/validation';
 import { auditInstallationIndependence, verifyMigrations } from './one-click-deploy';
 
 export interface WranglerStructuralReport {
@@ -195,9 +196,7 @@ export function compileWorkerBundle(rootDir: string = process.cwd()): {
   fs.rmSync(outDir, { recursive: true, force: true });
   fs.mkdirSync(outDir, { recursive: true });
 
-  const inv = resolveCliInvocation('bunx', [
-    '--no-install',
-    'wrangler',
+  const inv = resolveCliInvocation('wrangler', [
     'deploy',
     '--dry-run',
     '--outdir',
@@ -259,11 +258,19 @@ export async function runStageABuild(options?: {
   }
 
   if (!options?.workerOnly) {
-    const lintInv = resolveCliInvocation('bun', ['run', 'lint']);
-    runCredentialFreeCommand(lintInv.cmd, lintInv.args, { cwd: rootDir });
+    const tscBin = resolveLocalBin('tsc', rootDir);
+    if (tscBin) {
+      runCredentialFreeCommand(tscBin, ['--noEmit'], { cwd: rootDir });
+    } else {
+      runCredentialFreeCommand('npx', ['--no-install', 'tsc', '--noEmit'], { cwd: rootDir });
+    }
 
-    const buildInv = resolveCliInvocation('bun', ['run', 'build']);
-    runCredentialFreeCommand(buildInv.cmd, buildInv.args, { cwd: rootDir });
+    const viteBin = resolveLocalBin('vite', rootDir);
+    if (viteBin) {
+      runCredentialFreeCommand(viteBin, ['build'], { cwd: rootDir });
+    } else {
+      runCredentialFreeCommand('npx', ['--no-install', 'vite', 'build'], { cwd: rootDir });
+    }
   }
 
   const worker = compileWorkerBundle(rootDir);

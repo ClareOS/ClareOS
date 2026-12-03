@@ -37,10 +37,7 @@ jobs:
         run: bun run validate:wrangler
 
       - name: Build frontend and Worker bundle artifacts (no Cloudflare credentials)
-        run: bun run build:ci
-
-      - name: Verify account-independent deploy readiness
-        run: bun run deploy:check
+        run: bun run build
 
       - name: Upload production-ready build artifacts
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository

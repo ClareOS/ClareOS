@@ -442,7 +442,7 @@ deploymentRoutes.get(
       ready,
       checks,
       deployCommand: 'npm run deploy',
-      preflightCommand: 'npm run deploy:check',
+      preflightCommand: 'npm run build',
       cloudflareDeployUrl: 'https://deploy.workers.cloudflare.com/?url=https://github.com/ClareOS/ClareOS',
     });
   }

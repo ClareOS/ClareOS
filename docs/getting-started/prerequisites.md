@@ -12,7 +12,7 @@ Before installing or operating **ClareOS**, review what is required for local de
 | **OpenSSL** (or similar generator) | Recommended | Any modern `openssl` | Generates 32-byte random secrets (`openssl rand -base64 32`) for `ENCRYPTION_KEY` and `SESSION_SECRET` |
 | **Git** | Recommended | Standard Git CLI | Clones the repository and tracks changes |
 | **Cloudflare Wrangler CLI** | Required only for Cloudflare deploy / bundle dry-run | `wrangler` (`4.169.0` in `devDependencies`) | Applies remote D1 migrations, uploads secrets, and deploys the Worker bundle via guarded scripts |
-| **Bun** | Mandatory (package manager, CI & Workers Builds) | `bun@1.4.4` with `bun.lock` (`packageManager: "bun@1.4.4"`) | Installs frozen dependencies (`bun install --frozen-lockfile`), builds (`bun run build:ci`), and deploys via `bun run deploy:workers-ci` |
+| **Bun** | Package manager (CI lockfile) | `bun@1.4.4` with `bun.lock` (`packageManager: "bun@1.4.4"`) | Installs frozen dependencies (`bun install --frozen-lockfile`) in CI; local & Workers Builds deploy via `npm run build` and `npm run deploy` |
 
 ---
 

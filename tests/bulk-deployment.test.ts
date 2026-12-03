@@ -537,6 +537,6 @@ describe('Bulk Deployment Engine, Partial Failures, Retries, Idempotency & Rollb
     };
     expect(readiness.ready).toBe(true);
     expect(readiness.deployCommand).toBe('npm run deploy');
-    expect(readiness.preflightCommand).toBe('npm run deploy:check');
+    expect(readiness.preflightCommand).toBe('npm run build');
   });
 });

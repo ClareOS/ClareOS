@@ -3664,12 +3664,13 @@ describe('Security Hardening & Regression Suite', () => {
     expect(pkg.devDependencies.wrangler).toBeDefined();
     expect(pkg.devDependencies.wrangler).toMatch(/^\d+\.\d+\.\d+$/);
     expect(pkg.overrides?.ws).toBe('^8.23.1');
+    expect(pkg.scripts.build).toBe('tsx scripts/build-artifacts.ts');
     expect(pkg.scripts.deploy).not.toContain('npx');
-    expect(pkg.scripts.deploy).toContain('scripts/one-click-deploy.ts');
-    expect(pkg.scripts['deploy:migrate']).not.toContain('npx');
-    expect(pkg.scripts['deploy:migrate']).toContain('scripts/one-click-deploy.ts');
-    expect(pkg.scripts['deploy:migrate']).toContain('--mode=migrate');
-    expect(pkg.scripts['deploy:migrate']).toContain('--no-auto-create');
+    expect(pkg.scripts.deploy).toBe('tsx scripts/deploy.ts');
+    expect(pkg.scripts['deploy:workers-ci']).toBeUndefined();
+    expect(pkg.scripts['deploy:one-click']).toBeUndefined();
+    expect(pkg.scripts['deploy:prepare']).toBeUndefined();
+    expect(pkg.scripts['deploy:migrate']).toBeUndefined();
     expect(pkg.scripts['security:scan-history']).toContain('scripts/scan-git-history.ts');
 
     const gitignore = fs.readFileSync(path.join(rootDir, '.gitignore'), 'utf8');

@@ -53,20 +53,15 @@ No separate database command is needed for local development. When `bun run dev`
 
 ### Remote Cloudflare D1 & Cloudflare Workers Builds
 
-When deploying **ClareOS** to Cloudflare Workers via **Cloudflare Workers Builds** (native Git integration), configure the dashboard settings as:
+When deploying **ClareOS** to Cloudflare Workers locally or via **Cloudflare Workers Builds** (native Git integration), use:
 
-- **Build command:** `bun install --frozen-lockfile && bun run build:ci`
-- **Deploy command:** `bun run deploy:workers-ci`
+- **Build command:** `npm run build`
+- **Deploy command:** `npm run deploy`
+- **Production branch:** `main`
 
 Do **not** configure bare `wrangler deploy` as the Workers Builds Deploy command (`scripts/wrangler-build-guard.ts` blocks unverified `wrangler deploy` because it bypasses D1 migrations and Stage 5 schema verification). See [DEPLOYMENT.md](../../DEPLOYMENT.md) for the full production checklist.
 
-When targeting a real Cloudflare D1 binding (`DB`) manually from a local CLI session, migrations can be applied with:
-
-```bash
-bun run deploy:migrate -- --approve-migrations
-```
-
-*(Runs the guarded migration pipeline against remote D1.)* On Cloudflare Worker runtime requests, `ensureD1SchemaBootstrapped` also verifies schema readiness without running runtime DDL mutations (`DISABLE_RUNTIME_MIGRATIONS="true"`).
+On Cloudflare Worker runtime requests, `ensureD1SchemaBootstrapped` also verifies schema readiness without running runtime DDL mutations (`DISABLE_RUNTIME_MIGRATIONS="true"`).
 
 ---
 
