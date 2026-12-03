@@ -21,6 +21,68 @@ export const REQUIRED_CORE_APPLICATION_TABLES = [
   'application_installations',
 ] as const;
 
+export const REQUIRED_CRITICAL_INDEXES = [
+  'idx_users_email',
+  'idx_organizations_slug',
+  'idx_org_members_org',
+  'idx_sessions_token_hash',
+  'idx_cf_accounts_org',
+  'idx_worker_projects_org',
+  'idx_deploy_batches_org',
+  'idx_deployments_org',
+  'idx_app_installs_org_status',
+] as const;
+
+export const REQUIRED_CRITICAL_COLUMNS: Record<string, readonly string[]> = {
+  users: ['id', 'email', 'password_hash'],
+  organizations: ['id', 'slug', 'owner_user_id'],
+  organization_members: ['id', 'organization_id', 'user_id', 'role'],
+  sessions: ['id', 'user_id', 'token_hash', 'expires_at'],
+  cloudflare_accounts: ['id', 'organization_id', 'cf_account_id'],
+  worker_projects: ['id', 'organization_id', 'name'],
+  deployment_batches: ['id', 'organization_id', 'status'],
+  application_installations: ['id', 'organization_id', 'lifecycle_status'],
+};
+
+export function parseWranglerD1Rows<T extends Record<string, unknown>>(output: string): T[] | null {
+  const trimmed = output.trim();
+  if (!trimmed || (!trimmed.startsWith('[') && !trimmed.startsWith('{'))) {
+    return null;
+  }
+
+  let response: unknown;
+  try {
+    response = JSON.parse(trimmed);
+  } catch {
+    throw new Error('Wrangler returned malformed JSON for D1 schema inspection.');
+  }
+
+  if (!Array.isArray(response) || response.length === 0) {
+    throw new Error('Wrangler returned an invalid D1 schema-inspection response.');
+  }
+
+  const rows: T[] = [];
+  for (const result of response) {
+    if (
+      typeof result !== 'object' ||
+      result === null ||
+      !('success' in result) ||
+      result.success !== true ||
+      !('results' in result) ||
+      !Array.isArray(result.results)
+    ) {
+      throw new Error('Wrangler returned an unsuccessful or invalid D1 schema-inspection result.');
+    }
+    for (const row of result.results) {
+      if (typeof row === 'object' && row !== null) {
+        rows.push(row as T);
+      }
+    }
+  }
+
+  return rows;
+}
+
 export function parseWranglerD1TableNames(output: string): string[] {
   let response: unknown;
 
@@ -200,7 +262,10 @@ export function validatePostMigrationSchemaState(input: {
   tables: readonly string[];
   migrationHistoryOutput?: string | null;
   requiredMigrations?: readonly string[];
-}): { appliedCount: number; tableCount: number } {
+  indexes?: readonly string[];
+  tableColumns?: Record<string, readonly string[]>;
+  foreignKeyViolations?: number;
+}): { appliedCount: number; tableCount: number; indexCount?: number } {
   const required = input.requiredMigrations ?? REQUIRED_MIGRATIONS;
   const tableSet = new Set(input.tables);
 
@@ -238,34 +303,119 @@ export function validatePostMigrationSchemaState(input: {
     );
   }
 
+  if (input.indexes !== undefined) {
+    const indexSet = new Set(input.indexes);
+    const missingIndexes = REQUIRED_CRITICAL_INDEXES.filter((idx) => !indexSet.has(idx));
+    if (missingIndexes.length > 0) {
+      throw new Error(
+        `Post-migration schema check failed: missing required index(es): ${missingIndexes.join(', ')}. Blocking Worker deployment.`
+      );
+    }
+  }
+
+  if (input.tableColumns !== undefined) {
+    for (const [table, requiredCols] of Object.entries(REQUIRED_CRITICAL_COLUMNS)) {
+      const actualCols = input.tableColumns[table];
+      if (!actualCols) continue;
+      const colSet = new Set(actualCols);
+      const missingCols = requiredCols.filter((col) => !colSet.has(col));
+      if (missingCols.length > 0) {
+        throw new Error(
+          `Post-migration schema check failed: table "${table}" is missing required column(s): ${missingCols.join(', ')}. Blocking Worker deployment.`
+        );
+      }
+    }
+  }
+
+  if (input.foreignKeyViolations !== undefined && input.foreignKeyViolations > 0) {
+    throw new Error(
+      `Post-migration schema check failed: detected ${input.foreignKeyViolations} foreign key constraint violation(s). Blocking Worker deployment.`
+    );
+  }
+
   return {
     appliedCount: applied.length,
     tableCount: input.tables.length,
+    ...(input.indexes !== undefined ? { indexCount: input.indexes.length } : {}),
   };
+}
+
+function runD1SqlCommand(
+  baseExecuteCommand: string[],
+  sql: string,
+  runCli: CliRunnerFn
+): string {
+  const cmd = [...baseExecuteCommand];
+  const commandIndex = cmd.indexOf('--command');
+  if (commandIndex < 0 || !cmd[commandIndex + 1]) {
+    throw new Error('Cannot safely construct the read-only D1 schema verification query.');
+  }
+  cmd[commandIndex + 1] = sql;
+
+  console.log(`    $ ${cmd.join(' ')}`);
+  const result = runCli(cmd[0], cmd.slice(1));
+  if (result.stderr) {
+    process.stderr.write(redactSecrets(result.stderr));
+  }
+  if (result.status !== 0) {
+    throw new Error(
+      `Remote D1 query "${sql.slice(0, 48)}" failed with exit code ${result.status ?? 'unknown'}.`
+    );
+  }
+  return result.stdout.trim();
 }
 
 export function runD1HistoryQuery(
   baseExecuteCommand: string[],
   runCli: CliRunnerFn
 ): string {
-  const historyCommand = [...baseExecuteCommand];
-  const commandIndex = historyCommand.indexOf('--command');
-  if (commandIndex < 0 || !historyCommand[commandIndex + 1]) {
-    throw new Error('Cannot safely construct the read-only D1 migration-history query.');
-  }
-  historyCommand[commandIndex + 1] = 'SELECT name FROM d1_migrations ORDER BY id;';
+  return runD1SqlCommand(baseExecuteCommand, 'SELECT name FROM d1_migrations ORDER BY id;', runCli);
+}
 
-  console.log(`    $ ${historyCommand.join(' ')}`);
-  const historyResult = runCli(historyCommand[0], historyCommand.slice(1));
-  if (historyResult.stderr) {
-    process.stderr.write(redactSecrets(historyResult.stderr));
+export function runD1SchemaIntegrityAudit(
+  baseExecuteCommand: string[],
+  runCli: CliRunnerFn
+): {
+  indexes?: string[];
+  tableColumns?: Record<string, string[]>;
+  foreignKeyViolations?: number;
+} {
+  const indexOutput = runD1SqlCommand(
+    baseExecuteCommand,
+    "SELECT name FROM sqlite_schema WHERE type = 'index' AND name NOT LIKE 'sqlite_%' ORDER BY name;",
+    runCli
+  );
+  const indexRows = parseWranglerD1Rows<{ name?: unknown }>(indexOutput);
+  if (indexRows === null) {
+    return {};
   }
-  if (historyResult.status !== 0) {
-    throw new Error(
-      `Remote D1 migration-history query failed with exit code ${historyResult.status ?? 'unknown'}.`
-    );
+  const indexes = indexRows
+    .map((r) => (typeof r.name === 'string' ? r.name : ''))
+    .filter((name) => name.length > 0);
+
+  const tableColumns: Record<string, string[]> = {};
+  for (const tableName of Object.keys(REQUIRED_CRITICAL_COLUMNS)) {
+    const colOutput = runD1SqlCommand(baseExecuteCommand, `PRAGMA table_info(${tableName});`, runCli);
+    const colRows = parseWranglerD1Rows<{ name?: unknown }>(colOutput);
+    if (colRows === null) {
+      return { indexes };
+    }
+    tableColumns[tableName] = colRows
+      .map((r) => (typeof r.name === 'string' ? r.name : ''))
+      .filter((name) => name.length > 0);
   }
-  return historyResult.stdout.trim();
+
+  const fkOutput = runD1SqlCommand(baseExecuteCommand, 'PRAGMA foreign_key_check;', runCli);
+  const fkRows = parseWranglerD1Rows<Record<string, unknown>>(fkOutput);
+  if (fkRows === null) {
+    return { indexes, tableColumns };
+  }
+
+  return {
+    indexes,
+    tableColumns,
+    foreignKeyViolations: fkRows.length,
+  };
 }
 
 export function createStage5ProofFile(params: {

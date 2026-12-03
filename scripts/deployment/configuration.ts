@@ -6,20 +6,27 @@ import {
   type CloudflareAuthVerificationResult,
   verifyAuthenticatedCloudflareAccount,
   verifyCloudflareAuthentication,
+  verifyTokenAccountConsistencyViaApi,
 } from './auth';
 import {
   autoCreateMissingCloudflareResources,
   type CloudflareD1Record,
+  CloudflareDiscoveryError,
   type CloudflareKvRecord,
   type CloudflareR2Record,
+  classifyCloudflareError,
   discoverCloudflareResources,
   evaluateFirstTimeProvisioningSafety,
+  fetchAccountScopedD1ViaApi,
+  fetchAccountScopedKvViaApi,
   fetchRemoteCloudflareInventory,
+  inspectLiveWorkerBindingsViaApi,
   listWorkerSecrets,
   resolveMissingResourceIdsFromRemote,
 } from './resources';
 import {
   type CliRunnerFn,
+  createScopedCliRunner,
   defaultRunCli,
   type DeployCliOptions,
   type DeployEnvironment,
@@ -202,7 +209,12 @@ export function inspectWranglerConfig(wranglerTomlPath: string): {
 export function injectResolvedResourceIdsIntoToml(
   rawToml: string,
   env: DeployEnvironment,
-  ids: { databaseId?: string | null; kvNamespaceId?: string | null; projectRoot?: string }
+  ids: {
+    databaseId?: string | null;
+    databaseName?: string | null;
+    kvNamespaceId?: string | null;
+    projectRoot?: string;
+  }
 ): string {
   const lines = rawToml.split(/\r?\n/);
   const out: string[] = [];
@@ -210,6 +222,7 @@ export function injectResolvedResourceIdsIntoToml(
   let currentEnv: DeployEnvironment = 'production';
   let currentSection = 'root';
   let d1IdWritten = false;
+  let d1NameWritten = false;
   let kvIdWritten = false;
 
   const normalizeSectionEnv = (sec: string): DeployEnvironment => {
@@ -242,6 +255,10 @@ export function injectResolvedResourceIdsIntoToml(
 
     const secMatch = trimmed.match(/^(\[\[?[^\]]+\]\]?)$/);
     if (secMatch) {
+      if (currentEnv === env && currentSection === 'd1' && !d1NameWritten && ids.databaseName) {
+        out.push(`database_name = "${ids.databaseName}"`);
+        d1NameWritten = true;
+      }
       if (currentEnv === env && currentSection === 'd1' && !d1IdWritten && ids.databaseId) {
         out.push(`database_id = "${ids.databaseId}"`);
         d1IdWritten = true;
@@ -259,6 +276,16 @@ export function injectResolvedResourceIdsIntoToml(
 
       out.push(line);
       continue;
+    }
+
+    if (currentEnv === env && currentSection === 'd1' && ids.databaseName) {
+      if (/^(?:#\s*)?database_name\s*=/.test(trimmed)) {
+        if (!d1NameWritten) {
+          out.push(`database_name = "${ids.databaseName}"`);
+          d1NameWritten = true;
+        }
+        continue;
+      }
     }
 
     if (currentEnv === env && currentSection === 'd1' && ids.databaseId) {
@@ -284,6 +311,9 @@ export function injectResolvedResourceIdsIntoToml(
     out.push(line);
   }
 
+  if (currentEnv === env && currentSection === 'd1' && !d1NameWritten && ids.databaseName) {
+    out.push(`database_name = "${ids.databaseName}"`);
+  }
   if (currentEnv === env && currentSection === 'd1' && !d1IdWritten && ids.databaseId) {
     out.push(`database_id = "${ids.databaseId}"`);
   }
@@ -320,6 +350,10 @@ export function generateEphemeralWranglerConfig(params: {
   const rawToml = fs.readFileSync(wranglerTomlPath, 'utf8');
   const updatedToml = injectResolvedResourceIdsIntoToml(rawToml, env, {
     databaseId: resolvedConfig.databaseId,
+    databaseName:
+      resolvedConfig.databaseName && resolvedConfig.databaseName !== allEnvs[env]?.databaseName
+        ? resolvedConfig.databaseName
+        : null,
     kvNamespaceId: resolvedConfig.kvNamespaceId,
     projectRoot: path.dirname(wranglerTomlPath),
   });
@@ -346,12 +380,19 @@ export function generateEphemeralWranglerConfig(params: {
   };
 }
 
-export function resolveAndVerifyLiveEnvironment(
-  opts: DeployCliOptions,
-  wranglerTomlPath: string,
-  allEnvs: Record<DeployEnvironment, WranglerEnvironmentConfig>,
-  deps?: { runCli?: CliRunnerFn; envVars?: Record<string, string | undefined> }
-): {
+export interface LiveEnvironmentResolutionDeps {
+  runCli?: CliRunnerFn;
+  envVars?: Record<string, string | undefined>;
+  fetchFn?: typeof fetch;
+  prefetchedAuth?: CloudflareAuthVerificationResult;
+  liveWorkerD1BindingId?: string | null;
+  prefetchedWorkerExists?: boolean;
+  prefetchedSecretNames?: string[];
+  prefetchedD1Databases?: CloudflareD1Record[];
+  prefetchedKvNamespaces?: CloudflareKvRecord[];
+}
+
+export interface LiveEnvironmentResolutionResult {
   resolvedConfigPath: string | null;
   resolvedConfig: WranglerEnvironmentConfig;
   d1Databases: CloudflareD1Record[];
@@ -360,8 +401,15 @@ export function resolveAndVerifyLiveEnvironment(
   r2Buckets?: CloudflareR2Record[];
   workerExistedBefore: boolean;
   auth: CloudflareAuthVerificationResult;
-} {
-  const runCli = deps?.runCli ?? defaultRunCli;
+}
+
+export function resolveAndVerifyLiveEnvironment(
+  opts: DeployCliOptions,
+  wranglerTomlPath: string,
+  allEnvs: Record<DeployEnvironment, WranglerEnvironmentConfig>,
+  deps?: LiveEnvironmentResolutionDeps
+): LiveEnvironmentResolutionResult {
+  const rawRunCli = deps?.runCli ?? defaultRunCli;
   const envVars = deps?.envVars ?? process.env;
   const baseEnvConfig = allEnvs[opts.env];
   const targetBindingCheck = validateDatabaseBindingTarget(opts, baseEnvConfig, allEnvs);
@@ -370,23 +418,53 @@ export function resolveAndVerifyLiveEnvironment(
   }
 
   const expectedAccountId = envVars.CLOUDFLARE_ACCOUNT_ID?.trim() || baseEnvConfig.accountId;
-  const auth = verifyCloudflareAuthentication({ expectedAccountId, envVars, runCli });
+  const auth =
+    deps?.prefetchedAuth ??
+    verifyCloudflareAuthentication({ expectedAccountId, envVars, runCli: rawRunCli });
   console.log(
     `[auth-check] Verified Cloudflare account ${auth.accountId} (${auth.authSource}${auth.workersBuildsNative ? ', Workers Builds native' : ''}).`
   );
 
+  // Pin every subsequent Wrangler subprocess to the verified Cloudflare account
+  // so multi-account OAuth or Workers Builds environments never query the wrong account.
+  const runCli =
+    deps?.runCli ??
+    createScopedCliRunner({
+      CLOUDFLARE_ACCOUNT_ID: auth.accountId,
+      CLOUDFLARE_ENV: opts.env === 'production' ? '' : opts.env,
+    });
+
   // Inspect existing Worker state BEFORE any first-time resource provisioning decision
-  // so missing production D1 on an already-deployed Worker always fails closed.
+  // so missing production D1 on an already-deployed Worker always fails closed,
+  // and auth/permission/rate-limit/network failures are NEVER misclassified as missing DBs.
   const workerName = baseEnvConfig.workerName || (opts.env === 'production' ? 'clareos' : `clareos-${opts.env}`);
-  const preSecretProbe = listWorkerSecrets({
-    env: opts.env,
-    resolvedConfigPath: null,
-    workerName,
-    runCli,
-  });
-  let workerExistedBefore = true;
-  if (!preSecretProbe.ok && isWorkerScriptNotFoundError(preSecretProbe.stderr)) {
-    workerExistedBefore = false;
+  let workerExistedBefore: boolean;
+  let preSecretProbe: { ok: boolean; names: string[]; stderr?: string };
+
+  if (deps?.prefetchedWorkerExists !== undefined) {
+    workerExistedBefore = deps.prefetchedWorkerExists;
+    preSecretProbe = {
+      ok: deps.prefetchedWorkerExists,
+      names: deps.prefetchedSecretNames ?? [],
+    };
+  } else {
+    preSecretProbe = listWorkerSecrets({
+      env: opts.env,
+      resolvedConfigPath: null,
+      workerName,
+      runCli,
+    });
+    if (preSecretProbe.ok) {
+      workerExistedBefore = true;
+    } else if (isWorkerScriptNotFoundError(preSecretProbe.stderr)) {
+      workerExistedBefore = false;
+    } else {
+      const classified = classifyCloudflareError({ output: preSecretProbe.stderr });
+      throw new CloudflareDiscoveryError(
+        classified.code,
+        `Failed to inspect Worker "${workerName}" on Cloudflare account ${auth.accountId}: ${classified.detail}. Refusing to assume Worker or database state when Cloudflare API status is unknown.`
+      );
+    }
   }
 
   const includeR2 = opts.mode !== 'migrate' && opts.mode !== 'prepare';
@@ -395,8 +473,16 @@ export function resolveAndVerifyLiveEnvironment(
     auth,
     kvTitle: opts.kvTitle,
     includeR2,
+    explicitDatabaseId: opts.databaseId,
+    liveWorkerD1BindingId: deps?.liveWorkerD1BindingId,
+    prefetchedD1Databases: deps?.prefetchedD1Databases,
+    prefetchedKvNamespaces: deps?.prefetchedKvNamespaces,
     runCli,
   });
+
+  if (discovery.reconciledReason) {
+    console.log(`[resource-resolve] ${discovery.reconciledReason}.`);
+  }
 
   if (
     discovery.missingD1Name ||
@@ -430,6 +516,8 @@ export function resolveAndVerifyLiveEnvironment(
         auth,
         kvTitle: opts.kvTitle,
         includeR2,
+        explicitDatabaseId: opts.databaseId,
+        liveWorkerD1BindingId: deps?.liveWorkerD1BindingId,
         runCli,
       });
     }
@@ -543,6 +631,83 @@ export function resolveAndVerifyLiveEnvironment(
     workerExistedBefore,
     auth,
   };
+}
+
+export async function resolveAndVerifyLiveEnvironmentAsync(
+  opts: DeployCliOptions,
+  wranglerTomlPath: string,
+  allEnvs: Record<DeployEnvironment, WranglerEnvironmentConfig>,
+  deps?: LiveEnvironmentResolutionDeps
+): Promise<LiveEnvironmentResolutionResult> {
+  const rawRunCli = deps?.runCli ?? defaultRunCli;
+  const envVars = deps?.envVars ?? process.env;
+  const baseEnvConfig = allEnvs[opts.env];
+  const targetBindingCheck = validateDatabaseBindingTarget(opts, baseEnvConfig, allEnvs);
+  if (!targetBindingCheck.valid) {
+    throw new Error(targetBindingCheck.errors.join('\n'));
+  }
+
+  const expectedAccountId = envVars.CLOUDFLARE_ACCOUNT_ID?.trim() || baseEnvConfig.accountId;
+  const auth =
+    deps?.prefetchedAuth ??
+    verifyCloudflareAuthentication({ expectedAccountId, envVars, runCli: rawRunCli });
+
+  const apiToken = envVars.CLOUDFLARE_API_TOKEN?.trim();
+  const useApiDiscovery = Boolean(apiToken && (deps?.fetchFn || !deps?.runCli));
+
+  let prefetchedWorkerExists = deps?.prefetchedWorkerExists;
+  let prefetchedSecretNames = deps?.prefetchedSecretNames;
+  let liveWorkerD1BindingId = deps?.liveWorkerD1BindingId;
+  let prefetchedD1Databases = deps?.prefetchedD1Databases;
+  let prefetchedKvNamespaces = deps?.prefetchedKvNamespaces;
+
+  if (useApiDiscovery && apiToken) {
+    await verifyTokenAccountConsistencyViaApi({
+      accountId: auth.accountId,
+      apiToken,
+      fetchFn: deps?.fetchFn,
+    });
+
+    const workerName =
+      baseEnvConfig.workerName || (opts.env === 'production' ? 'clareos' : `clareos-${opts.env}`);
+    const workerSummary = await inspectLiveWorkerBindingsViaApi({
+      accountId: auth.accountId,
+      workerName,
+      apiToken,
+      fetchFn: deps?.fetchFn,
+    });
+    prefetchedWorkerExists = workerSummary.workerExists;
+    if (workerSummary.secretNames) {
+      prefetchedSecretNames = workerSummary.secretNames;
+    }
+    if (!liveWorkerD1BindingId && workerSummary.d1DatabaseId) {
+      liveWorkerD1BindingId = workerSummary.d1DatabaseId;
+    }
+
+    prefetchedD1Databases = await fetchAccountScopedD1ViaApi({
+      accountId: auth.accountId,
+      apiToken,
+      targetDatabaseName: baseEnvConfig.databaseName,
+      targetDatabaseId: opts.databaseId ?? baseEnvConfig.databaseId ?? liveWorkerD1BindingId,
+      fetchFn: deps?.fetchFn,
+    });
+
+    prefetchedKvNamespaces = await fetchAccountScopedKvViaApi({
+      accountId: auth.accountId,
+      apiToken,
+      fetchFn: deps?.fetchFn,
+    });
+  }
+
+  return resolveAndVerifyLiveEnvironment(opts, wranglerTomlPath, allEnvs, {
+    ...deps,
+    prefetchedAuth: auth,
+    prefetchedWorkerExists,
+    prefetchedSecretNames,
+    liveWorkerD1BindingId,
+    prefetchedD1Databases,
+    prefetchedKvNamespaces,
+  });
 }
 
 export function syncWranglerTomlFromRemote(wranglerTomlPath: string): void {

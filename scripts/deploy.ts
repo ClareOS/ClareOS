@@ -9,7 +9,9 @@ import { REQUIRED_MIGRATIONS } from '../src/worker/d1-bootstrap';
 import { type CloudflareAuthVerificationResult } from './deployment/auth';
 import {
   inspectWranglerConfig,
+  type LiveEnvironmentResolutionResult,
   resolveAndVerifyLiveEnvironment,
+  resolveAndVerifyLiveEnvironmentAsync,
   syncWranglerTomlFromRemote,
 } from './deployment/configuration';
 import { extractDeployedWorkerUrl, verifyLiveHealthEndpoint } from './deployment/health-check';
@@ -18,6 +20,7 @@ import {
   createStage5ProofFile,
   parseWranglerD1TableNames,
   runD1HistoryQuery,
+  runD1SchemaIntegrityAudit,
   validateD1MigrationTableState,
   validatePostMigrationSchemaState,
   validateWranglerD1MigrationHistory,
@@ -206,19 +209,43 @@ function withResolvedConfigArgs(command: string[], resolvedConfigPath: string | 
   return command;
 }
 
+function resolveStepCommandForDatabase(
+  step: DeployPlanStep,
+  effectiveDatabaseName?: string | null,
+  originalDatabaseName?: string
+): string[] {
+  if (
+    !effectiveDatabaseName ||
+    !originalDatabaseName ||
+    effectiveDatabaseName === originalDatabaseName ||
+    (step.id !== 'check-pending-migrations' &&
+      step.id !== 'apply-d1-migrations' &&
+      step.id !== 'verify-d1-schema-post-migration')
+  ) {
+    return step.command;
+  }
+  return step.command.map((arg) => (arg === originalDatabaseName ? effectiveDatabaseName : arg));
+}
+
 function runStep(
   step: DeployPlanStep,
   dryRun: boolean,
   resolvedConfigPath: string | null,
   approveMigrations: boolean,
   runCli?: CliRunnerFn,
-  stepEnv?: Record<string, string | undefined>
+  stepEnv?: Record<string, string | undefined>,
+  databaseOverride?: { effectiveDatabaseName?: string | null; originalDatabaseName?: string }
 ): { output: string; stage5Verified?: { appliedCount: number; tableCount: number } } {
   if (step.id === 'apply-d1-migrations' && !dryRun && !approveMigrations) {
     throw new Error('Blocked remote D1 migration: explicit migration approval is required.');
   }
 
-  const effectiveCommand = withResolvedConfigArgs(step.command, resolvedConfigPath);
+  const targetCommand = resolveStepCommandForDatabase(
+    step,
+    databaseOverride?.effectiveDatabaseName,
+    databaseOverride?.originalDatabaseName
+  );
+  const effectiveCommand = withResolvedConfigArgs(targetCommand, resolvedConfigPath);
   const resolved = resolveCliInvocation(effectiveCommand[0], effectiveCommand.slice(1));
   const cmdStr = [resolved.cmd, ...resolved.args].join(' ');
   console.log(`\n==> [${step.id}] ${step.label}`);
@@ -321,12 +348,18 @@ function runStep(
       validatePostMigrationSchemaState({ tables });
     }
     const historyOutput = runD1HistoryQuery(effectiveCommand, cliExec);
+    const audit = runD1SchemaIntegrityAudit(effectiveCommand, cliExec);
     const verified = validatePostMigrationSchemaState({
       tables,
       migrationHistoryOutput: historyOutput,
+      indexes: audit.indexes,
+      tableColumns: audit.tableColumns,
+      foreignKeyViolations: audit.foreignKeyViolations,
     });
+    const indexNote =
+      verified.indexCount !== undefined ? `, ${verified.indexCount} indexes, and FK constraints` : '';
     console.log(
-      `    [schema-verify] Confirmed ${verified.appliedCount}/${REQUIRED_MIGRATIONS.length} applied migrations and ${verified.tableCount} tables; 0 pending. Worker deploy unlocked.`
+      `    [schema-verify] Confirmed ${verified.appliedCount}/${REQUIRED_MIGRATIONS.length} applied migrations, ${verified.tableCount} tables${indexNote}; 0 pending. Worker deploy unlocked.`
     );
     return { output: captured, stage5Verified: verified };
   }
@@ -346,9 +379,15 @@ export async function executeDeployPlan(params: {
   opts: DeployCliOptions;
   plan: DeployPlanStep[];
   targetEnvConfig: WranglerEnvironmentConfig;
-  resolveEnvironmentFn: () => Omit<ReturnType<typeof resolveAndVerifyLiveEnvironment>, 'auth'> & {
-    auth?: CloudflareAuthVerificationResult;
-  };
+  resolveEnvironmentFn: () =>
+    | (Omit<LiveEnvironmentResolutionResult, 'auth'> & {
+        auth?: CloudflareAuthVerificationResult;
+      })
+    | Promise<
+        Omit<LiveEnvironmentResolutionResult, 'auth'> & {
+          auth?: CloudflareAuthVerificationResult;
+        }
+      >;
   runCli?: CliRunnerFn;
   provisionSecretsFn?: typeof provisionAndVerifyRequiredSecrets;
   verifyHealthFn?: (baseUrl: string) => Promise<void>;
@@ -386,7 +425,7 @@ export async function executeDeployPlan(params: {
       if (step.id === 'inspect-secrets' && !opts.dryRun) {
         console.log(`\n==> [${step.id}] ${step.label}`);
         try {
-          liveContext = resolveEnvironmentFn();
+          liveContext = await resolveEnvironmentFn();
           stages.authAndDiscovery = 'passed';
         } catch (err) {
           stages.authAndDiscovery = 'failed';
@@ -399,6 +438,14 @@ export async function executeDeployPlan(params: {
         CLOUDFLARE_ENV: opts.env === 'production' ? '' : opts.env,
         CLAREOS_DEPLOY_ENV: opts.env,
       };
+      const verifiedAccountId = liveContext?.auth?.accountId ?? envVars.CLOUDFLARE_ACCOUNT_ID?.trim();
+      if (verifiedAccountId) {
+        stepEnv.CLOUDFLARE_ACCOUNT_ID = verifiedAccountId;
+      }
+      if (envVars.CLOUDFLARE_API_TOKEN) {
+        stepEnv.CLOUDFLARE_API_TOKEN = envVars.CLOUDFLARE_API_TOKEN;
+      }
+
       if (step.id === 'wrangler-dry-run' || (opts.dryRun && step.id === 'deploy-worker')) {
         stepEnv.CLAREOS_WRANGLER_DRY_RUN = '1';
       } else if (step.id === 'deploy-worker' && !opts.dryRun) {
@@ -426,7 +473,11 @@ export async function executeDeployPlan(params: {
           liveContext?.resolvedConfigPath ?? null,
           opts.approveMigrations,
           runCli,
-          stepEnv
+          stepEnv,
+          {
+            effectiveDatabaseName: liveContext?.resolvedConfig.databaseName,
+            originalDatabaseName: opts.databaseName,
+          }
         );
         if (step.id === 'apply-d1-migrations' && !opts.dryRun) {
           stages.migrations = 'passed';
@@ -615,6 +666,7 @@ export async function runDeploy(
   },
   deps?: {
     runCli?: CliRunnerFn;
+    fetchFn?: typeof fetch;
     provisionSecretsFn?: typeof provisionAndVerifyRequiredSecrets;
     verifyHealthFn?: (baseUrl: string) => Promise<void>;
     envVars?: Record<string, string | undefined>;
@@ -682,8 +734,9 @@ export async function runDeploy(
       plan,
       targetEnvConfig,
       resolveEnvironmentFn: () =>
-        resolveAndVerifyLiveEnvironment(opts, wranglerTomlPath, wranglerCheck.environments, {
+        resolveAndVerifyLiveEnvironmentAsync(opts, wranglerTomlPath, wranglerCheck.environments, {
           runCli: deps?.runCli,
+          fetchFn: deps?.fetchFn,
           envVars,
         }),
       runCli: deps?.runCli,

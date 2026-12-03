@@ -257,3 +257,80 @@ export function verifyAuthenticatedCloudflareAccount(
 ): string {
   return verifyCloudflareAuthentication({ expectedAccountId, runCli }).accountId;
 }
+
+export async function verifyTokenAccountConsistencyViaApi(params: {
+  accountId: string;
+  apiToken: string;
+  fetchFn?: typeof fetch;
+}): Promise<{ verified: boolean; accountName?: string }> {
+  const fetchImpl = params.fetchFn ?? fetch;
+  let response: Response;
+  try {
+    response = await fetchImpl(
+      `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(params.accountId)}`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${params.apiToken}`,
+          'Content-Type': 'application/json',
+        },
+      }
+    );
+  } catch (err) {
+    const detail = redactSecrets(err instanceof Error ? err.message : String(err));
+    throw new Error(
+      `Cloudflare API network failure while verifying account ownership (${detail || 'request failed'}). Treating account state as unknown.`
+    );
+  }
+
+  interface CloudflareAccountEnvelope {
+    success?: boolean;
+    errors?: Array<{ code?: number; message?: string }>;
+    result?: { id?: string; name?: string };
+  }
+
+  let body: CloudflareAccountEnvelope | null = null;
+  try {
+    body = (await response.json()) as CloudflareAccountEnvelope;
+  } catch {
+    body = null;
+  }
+
+  const errSummary = redactSecrets(
+    body?.errors?.map((e) => `${e.message || 'error'}${e.code ? ` [code: ${e.code}]` : ''}`).join('; ') ||
+      `HTTP ${response.status}`
+  );
+
+  if (response.status === 401) {
+    throw new Error(
+      `Cloudflare authentication failed while verifying account ${params.accountId} (${errSummary}). Verify Workers Builds authorization or CLOUDFLARE_API_TOKEN.`
+    );
+  }
+  if (response.status === 403) {
+    throw new Error(
+      `Cloudflare API permission denied while verifying account ${params.accountId} (${errSummary}). Ensure the token has Account/D1/Workers permissions.`
+    );
+  }
+  if (response.status === 404) {
+    throw new Error(
+      `Wrong Cloudflare account: authenticated token cannot access account ${params.accountId} (${errSummary}).`
+    );
+  }
+  if (response.status === 429) {
+    throw new Error(
+      `Cloudflare API rate limited while verifying account ${params.accountId} (${errSummary}). Retry deployment shortly.`
+    );
+  }
+  if (!response.ok || body?.success === false || !body?.result?.id) {
+    throw new Error(
+      `Cloudflare API returned an error while verifying account ${params.accountId} (${errSummary}).`
+    );
+  }
+  if (body.result.id.toLowerCase() !== params.accountId.toLowerCase()) {
+    throw new Error(
+      `Account mismatch: Cloudflare API resolved account ${body.result.id}, expected ${params.accountId}.`
+    );
+  }
+
+  return { verified: true, accountName: body.result.name };
+}

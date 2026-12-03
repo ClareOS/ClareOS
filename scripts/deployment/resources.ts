@@ -17,6 +17,94 @@ import {
   type WranglerEnvironmentConfig,
 } from './validation';
 
+export type CloudflareDiscoveryErrorCode =
+  | 'AUTH_ERROR'
+  | 'PERMISSION_ERROR'
+  | 'RATE_LIMIT'
+  | 'NETWORK_ERROR'
+  | 'ACCOUNT_MISMATCH'
+  | 'AMBIGUOUS_RESOURCE'
+  | 'IDENTITY_MISMATCH'
+  | 'NOT_FOUND'
+  | 'MALFORMED_RESPONSE';
+
+export class CloudflareDiscoveryError extends Error {
+  readonly code: CloudflareDiscoveryErrorCode;
+  readonly statusCode?: number;
+
+  constructor(code: CloudflareDiscoveryErrorCode, message: string, statusCode?: number) {
+    super(message);
+    this.name = 'CloudflareDiscoveryError';
+    this.code = code;
+    this.statusCode = statusCode;
+  }
+}
+
+export function classifyCloudflareError(params: {
+  statusCode?: number;
+  output?: string;
+  err?: unknown;
+}): { code: CloudflareDiscoveryErrorCode; detail: string } {
+  const errMsg = params.err instanceof Error ? params.err.message : params.err ? String(params.err) : '';
+  const combined = redactSecrets(`${params.output || ''}\n${errMsg}`.trim());
+  const status = params.statusCode;
+
+  if (
+    status === 401 ||
+    /\b10000\b|authentication error|not authenticated|wrangler login|invalid access token|expired token|invalid request headers/i.test(
+      combined
+    )
+  ) {
+    return {
+      code: 'AUTH_ERROR',
+      detail: combined || 'Cloudflare authentication error (HTTP 401)',
+    };
+  }
+
+  if (
+    status === 403 ||
+    /\b9109\b|unauthorized|insufficient permissions|permission denied|forbidden|does not have permission|not authorized|missing.*permission/i.test(
+      combined
+    )
+  ) {
+    return {
+      code: 'PERMISSION_ERROR',
+      detail: combined || 'Cloudflare API permission denied (HTTP 403)',
+    };
+  }
+
+  if (status === 429 || /\b10013\b|rate limit|too many requests/i.test(combined)) {
+    return {
+      code: 'RATE_LIMIT',
+      detail: combined || 'Cloudflare API rate limit exceeded (HTTP 429)',
+    };
+  }
+
+  if (
+    (status !== undefined && status >= 500) ||
+    /ECONNREFUSED|ECONNRESET|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|fetch failed|network|socket hang up|timed out|abort/i.test(
+      combined
+    )
+  ) {
+    return {
+      code: 'NETWORK_ERROR',
+      detail: combined || `Cloudflare API network/upstream error${status ? ` (HTTP ${status})` : ''}`,
+    };
+  }
+
+  if (status === 404 || /\b10007\b|\b7404\b|does not exist|not found/i.test(combined)) {
+    return {
+      code: 'NOT_FOUND',
+      detail: combined || 'Cloudflare resource not found (HTTP 404)',
+    };
+  }
+
+  return {
+    code: 'MALFORMED_RESPONSE',
+    detail: combined || (status ? `HTTP ${status}` : 'Unknown Cloudflare API failure'),
+  };
+}
+
 export interface CloudflareD1Record {
   uuid: string;
   name: string;
@@ -30,6 +118,15 @@ export interface CloudflareKvRecord {
 export interface CloudflareR2Record {
   name: string;
   creation_date?: string;
+}
+
+export interface LiveWorkerBindingSummary {
+  workerExists: boolean;
+  d1DatabaseId: string | null;
+  d1DatabaseName: string | null;
+  kvNamespaceId: string | null;
+  secretNames?: string[];
+  inspectedVia: 'api' | 'cli';
 }
 
 export interface ResourceDiscoveryResult {
@@ -46,6 +143,8 @@ export interface ResourceDiscoveryResult {
   missingD1Name: string | null;
   missingKvTitle: string | null;
   missingR2Buckets: string[];
+  liveWorkerD1BindingId?: string | null;
+  reconciledReason?: string | null;
   errors: string[];
 }
 
@@ -155,39 +254,521 @@ export function parseWranglerR2BucketListOutput(output: string): CloudflareR2Rec
   return buckets;
 }
 
+function normalizeD1Name(name: string): string {
+  return name.trim().toLowerCase().replace(/[_\s]+/g, '-');
+}
+
+function isDatabaseReservedForOtherEnv(dbName: string, currentEnv: DeployEnvironment): boolean {
+  const normalized = normalizeD1Name(dbName);
+  if (currentEnv === 'production') {
+    return /(^|-)staging$/.test(normalized) || /(^|-)preview$/.test(normalized);
+  }
+  return normalized === 'clareos-db';
+}
+
+function mergeD1Records(
+  primary: CloudflareD1Record[],
+  extra: CloudflareD1Record[]
+): CloudflareD1Record[] {
+  const byUuid = new Map<string, CloudflareD1Record>();
+  for (const rec of [...primary, ...extra]) {
+    if (!rec?.uuid || !rec?.name) continue;
+    const key = rec.uuid.trim().toLowerCase();
+    if (!byUuid.has(key)) {
+      byUuid.set(key, { uuid: rec.uuid.trim(), name: rec.name.trim() });
+    }
+  }
+  return [...byUuid.values()];
+}
+
+function throwClassifiedInventoryFailure(
+  prefix: string,
+  detail: string,
+  statusCode?: number
+): never {
+  const classified = classifyCloudflareError({ statusCode, output: detail });
+  const guidance =
+    classified.code === 'PERMISSION_ERROR'
+      ? ' Ensure the token/session grants D1:Edit, Workers Scripts:Edit, and Workers KV Storage:Edit.'
+      : classified.code === 'AUTH_ERROR'
+        ? ' Verify Cloudflare Workers Builds integration or re-run `wrangler login`.'
+        : classified.code === 'RATE_LIMIT'
+          ? ' Cloudflare API rate limit hit; treating inventory state as unknown.'
+          : classified.code === 'NETWORK_ERROR'
+            ? ' Network or Cloudflare API error; treating inventory state as unknown.'
+            : '';
+  throw new CloudflareDiscoveryError(
+    classified.code,
+    `${prefix} (${classified.detail}).${guidance}`,
+    statusCode
+  );
+}
+
+async function fetchCloudflareApiJson<T>(params: {
+  url: string;
+  apiToken: string;
+  fetchFn?: typeof fetch;
+  resourceLabel: string;
+}): Promise<{
+  ok: boolean;
+  status: number;
+  result?: T;
+  resultInfo?: { page?: number; per_page?: number; total_pages?: number; count?: number };
+  errorDetail?: string;
+}> {
+  const fetchImpl = params.fetchFn ?? fetch;
+  let response: Response;
+  try {
+    response = await fetchImpl(params.url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${params.apiToken}`,
+        'Content-Type': 'application/json',
+      },
+    });
+  } catch (err) {
+    const classified = classifyCloudflareError({ err });
+    throw new CloudflareDiscoveryError(
+      classified.code,
+      `Failed to query ${params.resourceLabel} via Cloudflare API (${classified.detail}). Treating resource state as unknown.`
+    );
+  }
+
+  interface CloudflareApiEnvelope<U> {
+    success?: boolean;
+    errors?: Array<{ code?: number; message?: string }>;
+    result?: U;
+    result_info?: { page?: number; per_page?: number; total_pages?: number; count?: number };
+  }
+
+  let body: CloudflareApiEnvelope<T> | null = null;
+  try {
+    body = (await response.json()) as CloudflareApiEnvelope<T>;
+  } catch {
+    body = null;
+  }
+
+  const errDetail = redactSecrets(
+    body?.errors?.map((e) => `${e.message || 'error'}${e.code ? ` [code: ${e.code}]` : ''}`).join('; ') ||
+      `HTTP ${response.status}`
+  );
+
+  if (!response.ok || body?.success === false) {
+    return {
+      ok: false,
+      status: response.status,
+      errorDetail: errDetail,
+    };
+  }
+
+  if (!body || body.result === undefined) {
+    throw new CloudflareDiscoveryError(
+      'MALFORMED_RESPONSE',
+      `Cloudflare API returned malformed payload for ${params.resourceLabel}; refusing to assume resource absence.`,
+      response.status
+    );
+  }
+
+  return {
+    ok: true,
+    status: response.status,
+    result: body.result,
+    resultInfo: body.result_info,
+  };
+}
+
+export async function fetchAccountScopedD1ViaApi(params: {
+  accountId: string;
+  apiToken: string;
+  targetDatabaseName?: string | null;
+  targetDatabaseId?: string | null;
+  fetchFn?: typeof fetch;
+}): Promise<CloudflareD1Record[]> {
+  let collected: CloudflareD1Record[] = [];
+  let page = 1;
+  const perPage = 100;
+
+  while (true) {
+    const apiRes = await fetchCloudflareApiJson<Array<{ uuid?: unknown; name?: unknown }>>({
+      url: `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(params.accountId)}/d1/database?per_page=${perPage}&page=${page}`,
+      apiToken: params.apiToken,
+      fetchFn: params.fetchFn,
+      resourceLabel: 'Cloudflare D1 databases',
+    });
+
+    if (!apiRes.ok) {
+      throwClassifiedInventoryFailure(
+        'Failed to query Cloudflare D1 databases via Cloudflare API',
+        apiRes.errorDetail || `HTTP ${apiRes.status}`,
+        apiRes.status
+      );
+    }
+
+    if (!Array.isArray(apiRes.result)) {
+      throw new CloudflareDiscoveryError(
+        'MALFORMED_RESPONSE',
+        'Cloudflare API returned non-array D1 database list; refusing to assume database absence.'
+      );
+    }
+
+    const pageRecords: CloudflareD1Record[] = apiRes.result
+      .filter(
+        (item): item is { uuid: string; name: string } =>
+          typeof item?.uuid === 'string' &&
+          item.uuid.trim().length > 0 &&
+          typeof item?.name === 'string' &&
+          item.name.trim().length > 0
+      )
+      .map((item) => ({ uuid: item.uuid.trim(), name: item.name.trim() }));
+
+    collected = mergeD1Records(collected, pageRecords);
+
+    const totalPages = apiRes.resultInfo?.total_pages;
+    if (typeof totalPages === 'number' && page < totalPages) {
+      page += 1;
+      continue;
+    }
+    if (pageRecords.length >= perPage && totalPages === undefined && page < 20) {
+      page += 1;
+      continue;
+    }
+    break;
+  }
+
+  const directLookups = [params.targetDatabaseId, params.targetDatabaseName].filter(
+    (v): v is string => Boolean(v && v.trim())
+  );
+  for (const identifier of directLookups) {
+    const alreadyPresent = collected.some(
+      (d) => d.uuid.toLowerCase() === identifier.toLowerCase() || d.name === identifier
+    );
+    if (alreadyPresent) continue;
+
+    const directRes = await fetchCloudflareApiJson<{ uuid?: unknown; name?: unknown }>({
+      url: `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(params.accountId)}/d1/database/${encodeURIComponent(identifier)}`,
+      apiToken: params.apiToken,
+      fetchFn: params.fetchFn,
+      resourceLabel: `Cloudflare D1 database "${identifier}"`,
+    });
+
+    if (directRes.ok && directRes.result && typeof directRes.result.uuid === 'string' && typeof directRes.result.name === 'string') {
+      collected = mergeD1Records(collected, [
+        { uuid: directRes.result.uuid.trim(), name: directRes.result.name.trim() },
+      ]);
+    } else if (!directRes.ok) {
+      const classified = classifyCloudflareError({
+        statusCode: directRes.status,
+        output: directRes.errorDetail,
+      });
+      if (classified.code !== 'NOT_FOUND') {
+        throwClassifiedInventoryFailure(
+          `Failed direct Cloudflare D1 lookup for "${identifier}"`,
+          directRes.errorDetail || `HTTP ${directRes.status}`,
+          directRes.status
+        );
+      }
+    }
+  }
+
+  return collected;
+}
+
+export async function inspectLiveWorkerBindingsViaApi(params: {
+  accountId: string;
+  workerName: string;
+  apiToken: string;
+  fetchFn?: typeof fetch;
+}): Promise<LiveWorkerBindingSummary> {
+  const res = await fetchCloudflareApiJson<{
+    bindings?: Array<{
+      type?: unknown;
+      name?: unknown;
+      id?: unknown;
+      namespace_id?: unknown;
+      database_name?: unknown;
+    }>;
+  }>({
+    url: `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(params.accountId)}/workers/scripts/${encodeURIComponent(params.workerName)}/settings`,
+    apiToken: params.apiToken,
+    fetchFn: params.fetchFn,
+    resourceLabel: `Worker "${params.workerName}" settings`,
+  });
+
+  if (!res.ok) {
+    const classified = classifyCloudflareError({
+      statusCode: res.status,
+      output: res.errorDetail,
+    });
+    if (classified.code === 'NOT_FOUND') {
+      return {
+        workerExists: false,
+        d1DatabaseId: null,
+        d1DatabaseName: null,
+        kvNamespaceId: null,
+        inspectedVia: 'api',
+      };
+    }
+    throwClassifiedInventoryFailure(
+      `Failed to inspect Worker "${params.workerName}" on account ${params.accountId}`,
+      res.errorDetail || `HTTP ${res.status}`,
+      res.status
+    );
+  }
+
+  const bindings = Array.isArray(res.result?.bindings) ? res.result!.bindings : [];
+  const d1Binding = bindings.find(
+    (b) => b?.type === 'd1' && b?.name === 'DB' && typeof b?.id === 'string' && b.id.trim().length > 0
+  );
+  const kvBinding = bindings.find(
+    (b) =>
+      b?.type === 'kv_namespace' &&
+      b?.name === 'APP_KV' &&
+      typeof (b?.namespace_id ?? b?.id) === 'string'
+  );
+  const secretNames = bindings
+    .filter((b) => b?.type === 'secret_text' && typeof b?.name === 'string')
+    .map((b) => String(b.name));
+
+  return {
+    workerExists: true,
+    d1DatabaseId: d1Binding ? String(d1Binding.id).trim() : null,
+    d1DatabaseName:
+      d1Binding && typeof d1Binding.database_name === 'string' ? d1Binding.database_name.trim() : null,
+    kvNamespaceId: kvBinding ? String(kvBinding.namespace_id ?? kvBinding.id).trim() : null,
+    secretNames,
+    inspectedVia: 'api',
+  };
+}
+
+export async function fetchAccountScopedKvViaApi(params: {
+  accountId: string;
+  apiToken: string;
+  fetchFn?: typeof fetch;
+}): Promise<CloudflareKvRecord[]> {
+  const records: CloudflareKvRecord[] = [];
+  let page = 1;
+  const perPage = 100;
+
+  while (true) {
+    const res = await fetchCloudflareApiJson<Array<{ id?: unknown; title?: unknown }>>({
+      url: `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(params.accountId)}/storage/kv/namespaces?per_page=${perPage}&page=${page}`,
+      apiToken: params.apiToken,
+      fetchFn: params.fetchFn,
+      resourceLabel: 'Cloudflare KV namespaces',
+    });
+
+    if (!res.ok) {
+      throwClassifiedInventoryFailure(
+        'Failed to query Cloudflare KV namespaces via Cloudflare API',
+        res.errorDetail || `HTTP ${res.status}`,
+        res.status
+      );
+    }
+
+    if (!Array.isArray(res.result)) {
+      throw new CloudflareDiscoveryError(
+        'MALFORMED_RESPONSE',
+        'Cloudflare API returned non-array KV namespace list; refusing to continue.'
+      );
+    }
+
+    for (const item of res.result) {
+      if (typeof item?.id === 'string' && item.id.trim() && typeof item?.title === 'string') {
+        records.push({ id: item.id.trim(), title: item.title.trim() });
+      }
+    }
+
+    const totalPages = res.resultInfo?.total_pages;
+    if (typeof totalPages === 'number' && page < totalPages) {
+      page += 1;
+      continue;
+    }
+    if (res.result.length >= perPage && totalPages === undefined && page < 20) {
+      page += 1;
+      continue;
+    }
+    break;
+  }
+
+  return records;
+}
+
+export function lookupD1DatabaseViaWrangler(
+  identifier: string,
+  runCli: CliRunnerFn = defaultRunCli
+): CloudflareD1Record | null {
+  const res = runJsonCommand<{ uuid?: unknown; name?: unknown }>(
+    'bunx',
+    ['--no-install', 'wrangler', 'd1', 'info', identifier, '--json'],
+    runCli
+  );
+
+  if (res.ok && res.data && typeof res.data.uuid === 'string' && typeof res.data.name === 'string') {
+    const uuid = res.data.uuid.trim();
+    const name = res.data.name.trim();
+    if (uuid && name) {
+      return { uuid, name };
+    }
+    return null;
+  }
+
+  if (res.status !== 0 && res.stderr) {
+    const classified = classifyCloudflareError({ output: res.stderr });
+    if (
+      classified.code === 'AUTH_ERROR' ||
+      classified.code === 'PERMISSION_ERROR' ||
+      classified.code === 'RATE_LIMIT' ||
+      classified.code === 'NETWORK_ERROR'
+    ) {
+      throwClassifiedInventoryFailure(
+        `Failed to inspect Cloudflare D1 database "${identifier}" via Wrangler`,
+        res.stderr
+      );
+    }
+  }
+
+  return null;
+}
+
 export function resolveMissingResourceIdsFromRemote(input: {
   config: WranglerEnvironmentConfig;
   d1Databases: CloudflareD1Record[];
   kvNamespaces: CloudflareKvRecord[];
   kvTitle?: string;
+  explicitDatabaseId?: string | null;
+  liveWorkerD1BindingId?: string | null;
 }): {
   config: WranglerEnvironmentConfig;
   resolvedFromRemote: boolean;
   missingD1Name: string | null;
   missingKvTitle: string | null;
+  reconciledReason: string | null;
   errors: string[];
 } {
   const errors: string[] = [];
   let resolvedFromRemote = false;
   let missingD1Name: string | null = null;
   let missingKvTitle: string | null = null;
+  let reconciledReason: string | null = null;
   const next: WranglerEnvironmentConfig = { ...input.config };
 
-  if (!next.databaseId || isPlaceholderValue(next.databaseId)) {
-    const targetDbName = next.databaseName || (next.env === 'production' ? 'clareos-db' : `clareos-db-${next.env}`);
-    const matches = input.d1Databases.filter((d) => d.name === targetDbName);
-    if (matches.length === 1) {
-      next.databaseId = matches[0].uuid;
-      resolvedFromRemote = true;
-    } else if (matches.length > 1) {
+  const targetDbName = next.databaseName || (next.env === 'production' ? 'clareos-db' : `clareos-db-${next.env}`);
+  const explicitId =
+    input.explicitDatabaseId?.trim() ||
+    (next.databaseId && !isPlaceholderValue(next.databaseId) ? next.databaseId.trim() : null);
+
+  if (explicitId) {
+    const matchedById = input.d1Databases.find((d) => d.uuid.toLowerCase() === explicitId.toLowerCase());
+    if (!matchedById) {
       errors.push(
-        `[${next.env}] Ambiguous D1 databases named "${targetDbName}" (${matches.map((d) => d.uuid).join(', ')}). Refusing to guess.`
+        `[${next.env}] Explicit D1 database_id "${explicitId}" was not found on the authenticated Cloudflare account.`
+      );
+    } else if (isDatabaseReservedForOtherEnv(matchedById.name, next.env)) {
+      errors.push(
+        `[${next.env}] D1 environment isolation violation: database "${matchedById.name}" (${matchedById.uuid}) belongs to another environment.`
       );
     } else {
-      missingD1Name = targetDbName;
+      const nameMatches = input.d1Databases.filter((d) => d.name === targetDbName);
+      if (
+        nameMatches.length === 1 &&
+        nameMatches[0].uuid.toLowerCase() !== matchedById.uuid.toLowerCase()
+      ) {
+        errors.push(
+          `[${next.env}] D1 database identity mismatch: requested database_id "${explicitId}" ("${matchedById.name}"), but "${targetDbName}" on this account has UUID "${nameMatches[0].uuid}".`
+        );
+      } else if (
+        input.liveWorkerD1BindingId &&
+        input.liveWorkerD1BindingId.toLowerCase() !== matchedById.uuid.toLowerCase()
+      ) {
+        const boundDb = input.d1Databases.find(
+          (d) => d.uuid.toLowerCase() === input.liveWorkerD1BindingId!.toLowerCase()
+        );
+        errors.push(
+          `[${next.env}] D1 database identity mismatch: requested database_id "${explicitId}" ("${matchedById.name}"), but live Worker "${next.workerName || 'clareos'}" binds DB to "${input.liveWorkerD1BindingId}"${boundDb ? ` ("${boundDb.name}")` : ''}.`
+        );
+      } else if (
+        !input.explicitDatabaseId &&
+        matchedById.name !== targetDbName &&
+        normalizeD1Name(matchedById.name) !== normalizeD1Name(targetDbName)
+      ) {
+        errors.push(
+          `[${next.env}] D1 database identity mismatch: wrangler.toml database_id "${explicitId}" belongs to "${matchedById.name}", expected "${targetDbName}".`
+        );
+      } else {
+        next.databaseId = matchedById.uuid;
+        if (matchedById.name !== targetDbName) {
+          reconciledReason = `Resolved logical binding DB via explicit ID ${matchedById.uuid} (remote database name "${matchedById.name}")`;
+          next.databaseName = matchedById.name;
+        }
+        if (
+          !input.config.databaseId ||
+          isPlaceholderValue(input.config.databaseId) ||
+          next.databaseName !== input.config.databaseName
+        ) {
+          resolvedFromRemote = true;
+        }
+      }
+    }
+  } else {
+    const exactMatches = input.d1Databases.filter((d) => d.name === targetDbName);
+    if (exactMatches.length === 1) {
+      next.databaseId = exactMatches[0].uuid;
+      resolvedFromRemote = true;
+
+      if (
+        input.liveWorkerD1BindingId &&
+        input.liveWorkerD1BindingId.toLowerCase() !== exactMatches[0].uuid.toLowerCase()
+      ) {
+        const boundDb = input.d1Databases.find(
+          (d) => d.uuid.toLowerCase() === input.liveWorkerD1BindingId!.toLowerCase()
+        );
+        errors.push(
+          `[${next.env}] D1 database identity mismatch: live Worker "${next.workerName || 'clareos'}" DB binding points to ${input.liveWorkerD1BindingId}${boundDb ? ` ("${boundDb.name}")` : ''}, while "${targetDbName}" has UUID ${exactMatches[0].uuid}. Resolve binding ambiguity before deploying.`
+        );
+      }
+    } else if (exactMatches.length > 1) {
       errors.push(
-        `[${next.env}] No existing D1 database named "${targetDbName}" found on Cloudflare account, and database_id is unset.`
+        `[${next.env}] Ambiguous D1 databases named "${targetDbName}" (${exactMatches.map((d) => d.uuid).join(', ')}). Refusing to guess.`
       );
+    } else {
+      const normalizedTarget = normalizeD1Name(targetDbName);
+      const normalizedMatches = input.d1Databases.filter(
+        (d) => !isDatabaseReservedForOtherEnv(d.name, next.env) && normalizeD1Name(d.name) === normalizedTarget
+      );
+
+      if (normalizedMatches.length === 1) {
+        next.databaseId = normalizedMatches[0].uuid;
+        next.databaseName = normalizedMatches[0].name;
+        resolvedFromRemote = true;
+        reconciledReason = `Reconciled logical binding DB to normalized database "${normalizedMatches[0].name}" (${normalizedMatches[0].uuid})`;
+      } else if (normalizedMatches.length > 1) {
+        errors.push(
+          `[${next.env}] Ambiguous D1 databases matching "${targetDbName}" (${normalizedMatches.map((d) => `${d.name}:${d.uuid}`).join(', ')}). Refusing to guess.`
+        );
+      } else if (input.liveWorkerD1BindingId) {
+        const boundDb = input.d1Databases.find(
+          (d) => d.uuid.toLowerCase() === input.liveWorkerD1BindingId!.toLowerCase()
+        );
+        if (!boundDb) {
+          errors.push(
+            `[${next.env}] Existing Worker "${next.workerName || 'clareos'}" binds DB to "${input.liveWorkerD1BindingId}", which could not be resolved on the authenticated Cloudflare account.`
+          );
+        } else if (isDatabaseReservedForOtherEnv(boundDb.name, next.env)) {
+          errors.push(
+            `[${next.env}] D1 environment isolation violation: existing Worker DB binding points to "${boundDb.name}" (${boundDb.uuid}), which is reserved for a non-${next.env} environment.`
+          );
+        } else {
+          next.databaseId = boundDb.uuid;
+          next.databaseName = boundDb.name;
+          resolvedFromRemote = true;
+          reconciledReason = `Reconciled logical binding DB from existing live Worker binding ("${boundDb.name}" -> ${boundDb.uuid})`;
+        }
+      } else {
+        missingD1Name = targetDbName;
+        errors.push(
+          `[${next.env}] No existing D1 database named "${targetDbName}" found on Cloudflare account, and database_id is unset.`
+        );
+      }
     }
   }
 
@@ -211,11 +792,21 @@ export function resolveMissingResourceIdsFromRemote(input: {
     }
   }
 
-  return { config: next, resolvedFromRemote, missingD1Name, missingKvTitle, errors };
+  return {
+    config: next,
+    resolvedFromRemote,
+    missingD1Name,
+    missingKvTitle,
+    reconciledReason,
+    errors,
+  };
 }
 
 export function fetchRemoteCloudflareInventory(options?: {
   runCli?: CliRunnerFn;
+  targetDatabaseName?: string | null;
+  targetDatabaseId?: string | null;
+  liveWorkerD1BindingId?: string | null;
 }): {
   d1Databases: CloudflareD1Record[];
   kvNamespaces: CloudflareKvRecord[];
@@ -228,28 +819,50 @@ export function fetchRemoteCloudflareInventory(options?: {
     runCli
   );
   if (!d1ListRes.ok) {
-    throw new Error(
-      `Failed to query Cloudflare D1 databases via Wrangler (${redactSecrets(d1ListRes.stderr || 'authentication required')}).`
+    throwClassifiedInventoryFailure(
+      'Failed to query Cloudflare D1 databases via Wrangler',
+      d1ListRes.stderr || 'authentication required'
     );
   }
   if (!Array.isArray(d1ListRes.data)) {
-    throw new Error(
+    throw new CloudflareDiscoveryError(
+      'MALFORMED_RESPONSE',
       'Wrangler returned non-array JSON for Cloudflare D1 databases; refusing to continue with unverified resource state.'
     );
+  }
+
+  let d1Databases = mergeD1Records([], d1ListRes.data);
+
+  const probeIds = [
+    options?.liveWorkerD1BindingId,
+    options?.targetDatabaseId,
+    options?.targetDatabaseName,
+  ].filter((v): v is string => Boolean(v && v.trim()));
+
+  for (const identifier of probeIds) {
+    const alreadyPresent = d1Databases.some(
+      (d) => d.uuid.toLowerCase() === identifier.toLowerCase() || d.name === identifier
+    );
+    if (alreadyPresent) continue;
+    const probed = lookupD1DatabaseViaWrangler(identifier, runCli);
+    if (probed) {
+      d1Databases = mergeD1Records(d1Databases, [probed]);
+    }
   }
 
   const kvRawRes = runCli('bunx', ['--no-install', 'wrangler', 'kv', 'namespace', 'list']);
   if (kvRawRes.status !== 0) {
     const errDetail = (kvRawRes.stderr || kvRawRes.stdout || '').trim();
-    throw new Error(
-      `Failed to query Cloudflare KV namespaces via Wrangler (${redactSecrets(errDetail || 'authentication required')}).`
+    throwClassifiedInventoryFailure(
+      'Failed to query Cloudflare KV namespaces via Wrangler',
+      errDetail || 'authentication required'
     );
   }
 
   const kvNamespaces = parseWranglerKvNamespaceListOutput(kvRawRes.stdout || '');
 
   return {
-    d1Databases: d1ListRes.data,
+    d1Databases,
     kvNamespaces,
   };
 }
@@ -269,8 +882,9 @@ export function fetchRemoteR2Inventory(
     if (isR2NotEnabledError(combined)) {
       return { capabilityEnabled: false, buckets: [], error: combined };
     }
-    throw new Error(
-      `Failed to query Cloudflare R2 buckets via Wrangler (${redactSecrets(combined || 'authentication or R2 permission required')}).`
+    throwClassifiedInventoryFailure(
+      'Failed to query Cloudflare R2 buckets via Wrangler',
+      combined || 'authentication or R2 permission required'
     );
   }
 
@@ -300,9 +914,29 @@ export function discoverCloudflareResources(options: {
   auth: CloudflareAuthVerificationResult;
   kvTitle?: string;
   includeR2?: boolean;
+  explicitDatabaseId?: string | null;
+  liveWorkerD1BindingId?: string | null;
+  prefetchedD1Databases?: CloudflareD1Record[];
+  prefetchedKvNamespaces?: CloudflareKvRecord[];
   runCli?: CliRunnerFn;
 }): ResourceDiscoveryResult {
-  const { d1Databases, kvNamespaces } = fetchRemoteCloudflareInventory({ runCli: options.runCli });
+  const cliInventory =
+    options.prefetchedD1Databases && options.prefetchedKvNamespaces
+      ? {
+          d1Databases: options.prefetchedD1Databases,
+          kvNamespaces: options.prefetchedKvNamespaces,
+        }
+      : fetchRemoteCloudflareInventory({
+          runCli: options.runCli,
+          targetDatabaseName: options.config.databaseName,
+          targetDatabaseId: options.explicitDatabaseId ?? options.config.databaseId,
+          liveWorkerD1BindingId: options.liveWorkerD1BindingId,
+        });
+
+  const d1Databases = options.prefetchedD1Databases
+    ? mergeD1Records(options.prefetchedD1Databases, cliInventory.d1Databases)
+    : cliInventory.d1Databases;
+  const kvNamespaces = cliInventory.kvNamespaces;
 
   let r2Inventory:
     | { capabilityEnabled: boolean; buckets: CloudflareR2Record[]; error?: string }
@@ -316,6 +950,8 @@ export function discoverCloudflareResources(options: {
     d1Databases,
     kvNamespaces,
     kvTitle: options.kvTitle,
+    explicitDatabaseId: options.explicitDatabaseId,
+    liveWorkerD1BindingId: options.liveWorkerD1BindingId,
   });
 
   const missingR2Buckets =
@@ -337,6 +973,8 @@ export function discoverCloudflareResources(options: {
     missingD1Name: resolved.missingD1Name,
     missingKvTitle: resolved.missingKvTitle,
     missingR2Buckets,
+    liveWorkerD1BindingId: options.liveWorkerD1BindingId ?? null,
+    reconciledReason: resolved.reconciledReason,
     errors: resolved.errors,
   };
 }
@@ -371,9 +1009,13 @@ export function evaluateFirstTimeProvisioningSafety(params: {
   const createR2Buckets: string[] = [];
 
   if (discovery.missingD1Name) {
+    const visibleDbs =
+      discovery.d1Databases.length > 0
+        ? discovery.d1Databases.map((d) => `${d.name} (${d.uuid})`).join(', ')
+        : 'none';
     if (!autoCreate) {
       errors.push(
-        `[${env}] Refusing to automatically create or replace ${env === 'production' ? 'production ' : ''}D1 database "${discovery.missingD1Name}" because --no-auto-create is active. Verify CLOUDFLARE_ACCOUNT_ID and existing D1 databases via \`wrangler d1 list\`.`
+        `[${env}] Refusing to automatically create or replace ${env === 'production' ? 'production ' : ''}D1 database "${discovery.missingD1Name}" because --no-auto-create is active. Verify CLOUDFLARE_ACCOUNT_ID (${discovery.verifiedAccountId}) and existing D1 databases via \`wrangler d1 list\` (visible: ${visibleDbs}).`
       );
     } else if (mode !== 'install') {
       errors.push(
@@ -381,7 +1023,7 @@ export function evaluateFirstTimeProvisioningSafety(params: {
       );
     } else if (env === 'production' && workerExistedBefore) {
       errors.push(
-        `[production] Worker "${discovery.resolvedConfig.workerName || 'clareos'}" already exists on Cloudflare account ${discovery.verifiedAccountId}, yet D1 database "${discovery.missingD1Name}" was not found. Refusing to create a replacement production database.`
+        `[production] Worker "${discovery.resolvedConfig.workerName || 'clareos'}" already exists on Cloudflare account ${discovery.verifiedAccountId}, yet D1 database "${discovery.missingD1Name}" was not found. Refusing to create a replacement production database. Diagnostics: authSource=${discovery.auth.authSource}, liveWorkerDB=${discovery.liveWorkerD1BindingId || 'unbound'}, accountD1Databases=[${visibleDbs}]. Verify that the Workers Builds / token account matches your production database account and has D1:Read permission, or pass --db-id=<uuid> if the production database uses a custom name.`
       );
     } else if (!discovery.d1InventoryVerified) {
       errors.push(

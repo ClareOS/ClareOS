@@ -139,37 +139,67 @@ export function resolveCliInvocation(command: string, args: string[]): { cmd: st
   return { cmd: command, args };
 }
 
-export function defaultRunCli(command: string, args: string[]): CliExecutionResult {
-  const resolved = resolveCliInvocation(command, args);
-  const res = spawnSync(resolved.cmd, resolved.args, {
-    encoding: 'utf8',
-    shell: false,
-  });
-  return {
-    status: res.status,
-    stdout: res.stdout || '',
-    stderr: res.stderr || '',
+export function createScopedCliRunner(
+  envOverrides?: Record<string, string | undefined>
+): CliRunnerFn {
+  return (command: string, args: string[]): CliExecutionResult => {
+    const resolved = resolveCliInvocation(command, args);
+    const res = spawnSync(resolved.cmd, resolved.args, {
+      encoding: 'utf8',
+      env: envOverrides ? { ...process.env, ...envOverrides } : process.env,
+      shell: false,
+    });
+    return {
+      status: res.status,
+      stdout: res.stdout || '',
+      stderr: res.stderr || '',
+    };
   };
+}
+
+export function defaultRunCli(command: string, args: string[]): CliExecutionResult {
+  return createScopedCliRunner()(command, args);
 }
 
 export function runJsonCommand<T>(
   command: string,
   args: string[],
   runCli: CliRunnerFn = defaultRunCli
-): { ok: boolean; data?: T; stderr?: string } {
+): { ok: boolean; data?: T; stderr?: string; status?: number | null } {
   const res = runCli(command, args);
   if (res.status !== 0) {
-    return { ok: false, stderr: (res.stderr || res.stdout || '').trim() };
+    return {
+      ok: false,
+      status: res.status,
+      stderr: (res.stderr || res.stdout || '').trim(),
+    };
   }
   const stdout = (res.stdout || '').trim();
   if (!stdout) {
-    return { ok: false, stderr: 'Wrangler returned an empty response where JSON was required.' };
-  }
-  try {
-    return { ok: true, data: JSON.parse(stdout) as T };
-  } catch {
     return {
       ok: false,
+      status: res.status,
+      stderr: 'Wrangler returned an empty response where JSON was required.',
+    };
+  }
+  try {
+    return { ok: true, status: res.status, data: JSON.parse(stdout) as T };
+  } catch {
+    const firstJsonChar = stdout.search(/[\[{]/);
+    if (firstJsonChar > 0) {
+      try {
+        return {
+          ok: true,
+          status: res.status,
+          data: JSON.parse(stdout.slice(firstJsonChar)) as T,
+        };
+      } catch {
+        // Fall through to malformed JSON error
+      }
+    }
+    return {
+      ok: false,
+      status: res.status,
       stderr: 'Wrangler returned malformed JSON; refusing to continue with unverified Cloudflare resource or secret state.',
     };
   }
