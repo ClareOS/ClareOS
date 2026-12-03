@@ -4,23 +4,23 @@
 
 1. Install dependencies:
    ```bash
-   npm install
+   bun install --frozen-lockfile
    ```
 2. Run TypeScript type checking:
    ```bash
-   npm run lint
+   bun run lint
    ```
 3. Run the Vitest automated test suite:
    ```bash
-   npm run test
+   bun run test
    ```
 4. Start the full-stack local server (port 3000):
    ```bash
-   npm run dev
+   bun run dev
    ```
 5. Build production frontend assets:
    ```bash
-   npm run build
+   bun run build
    ```
 
 ## Engineering Standards

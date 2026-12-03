@@ -20,10 +20,10 @@ cd clareos
 Install all frontend, worker, and runtime dependencies declared in `package.json`:
 
 ```bash
-npm install
+bun install --frozen-lockfile
 ```
 
-> **Note:** `package.json` includes a `bun.lock` file and its `"deploy"` script uses `bun run build && wrangler deploy`. For local development (`npm run dev`), linting (`npm run lint`), building (`npm run build`), and tests (`npm run test`), standard **Node.js + npm** works out of the box without Bun.
+> **Note:** ClareOS uses **Bun** (`bun.lock`, `packageManager: "bun@1.4.4"`) across CI, deployment, and local scripts, with Node.js 22+ runtime support for `server.ts` and `tsx`.
 
 ---
 
@@ -46,7 +46,7 @@ By default, `.env.example` sets `ENVIRONMENT="development"` and `APP_URL="http:/
 
 ### Local Development (`server.ts`)
 
-No separate database command is needed for local development. When `npm run dev` or `npm run start` runs `server.ts`, it automatically:
+No separate database command is needed for local development. When `bun run dev` or `bun run start` runs `server.ts`, it automatically:
 
 1. Creates `.data/worker-manager.db` (`LocalD1Database`), `.data/local-kv.db` (`LocalKVNamespace`), `.data/local-queue.db` (`LocalQueue`), and `.data/r2/` (`LocalR2Bucket`).
 2. Executes all SQL migrations in `migrations/` (`0001_initial.sql` through `0037_phaseE_integrity_closeout.sql`) in order.
@@ -56,10 +56,10 @@ No separate database command is needed for local development. When `npm run dev`
 When targeting a real Cloudflare D1 binding (`DB`), migrations can be applied manually with:
 
 ```bash
-npm run deploy:migrate
+bun run deploy:migrate -- --approve-migrations
 ```
 
-*(Runs `wrangler d1 migrations apply DB --remote`.)* On Cloudflare Worker runtime requests, `ensureD1SchemaBootstrapped` also verifies and bootstraps schema tables on first request.
+*(Runs the guarded migration pipeline against remote D1.)* On Cloudflare Worker runtime requests, `ensureD1SchemaBootstrapped` also verifies and bootstraps schema tables on first request.
 
 ---
 
@@ -68,8 +68,8 @@ npm run deploy:migrate
 Confirm the test suite and TypeScript type-checker pass before starting the server:
 
 ```bash
-npm run test
-npm run lint
+bun run test
+bun run lint
 ```
 
 You should see all Vitest suites pass (`tests/*.test.ts`) and zero TypeScript errors from `tsc --noEmit`.
@@ -81,14 +81,14 @@ You should see all Vitest suites pass (`tests/*.test.ts`) and zero TypeScript er
 Start the combined Express + Hono Worker + Vite middleware server on port `3000`:
 
 ```bash
-npm run dev
+bun run dev
 ```
 
 Or build the static frontend bundle and run in production-compiled Node mode:
 
 ```bash
-npm run build
-npm run start
+bun run build
+bun run start
 ```
 
 > **Port configuration:** By default `server.ts` listens on `http://0.0.0.0:3000` (controlled by `PORT`).

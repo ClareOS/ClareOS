@@ -11,6 +11,7 @@ import {
   inspectWranglerConfig,
   isPlaceholderValue,
   parseDeployArgs,
+  resolveCliInvocation,
   runCloudflareDeployCli,
   validateEnvironmentIsolation,
   validateExplicitResourceIds,
@@ -220,13 +221,14 @@ export function runPreflightChecks(options: {
   results.push({
     name: 'Wrangler CLI',
     status: wranglerExists ? 'pass' : 'fail',
-    detail: wranglerExists ? `Using ${wranglerBin}` : 'wrangler binary not found. Run npm install first.',
+    detail: wranglerExists ? `Using ${wranglerBin}` : 'wrangler binary not found. Run bun install --frozen-lockfile first.',
   });
 
   // 6. TypeScript, Production Build & Wrangler Dry-Run
   if (!skipChecks) {
-    console.log('[1/4] Running TypeScript verification (npm run lint)...');
-    const lintRes = runSync('npm', ['run', 'lint']);
+    const lintInv = resolveCliInvocation('bun', ['run', 'lint']);
+    console.log(`[1/4] Running TypeScript verification (${lintInv.cmd} run lint)...`);
+    const lintRes = runSync(lintInv.cmd, lintInv.args);
     results.push({
       name: 'TypeScript Check',
       status: lintRes.status === 0 ? 'pass' : 'fail',
@@ -234,8 +236,9 @@ export function runPreflightChecks(options: {
     });
 
     if (!preflightOnly) {
-      console.log('[2/4] Building production bundle (npm run build)...');
-      const buildRes = runSync('npm', ['run', 'build']);
+      const buildInv = resolveCliInvocation('bun', ['run', 'build']);
+      console.log(`[2/4] Building production bundle (${buildInv.cmd} run build)...`);
+      const buildRes = runSync(buildInv.cmd, buildInv.args);
       const distReady = buildRes.status === 0 && fs.existsSync(path.join(root, 'dist', 'index.html'));
       results.push({
         name: 'Production Build',
@@ -286,7 +289,7 @@ export function runPreflightChecks(options: {
     status: cfAuthenticated ? 'pass' : checkOnly ? 'warn' : 'fail',
     detail: cfAuthenticated
       ? 'Authenticated with Cloudflare account'
-      : 'Not authenticated. Run `npx --no-install wrangler login` or set CLOUDFLARE_API_TOKEN.',
+      : 'Not authenticated. Run `bunx --no-install wrangler login` or set CLOUDFLARE_API_TOKEN.',
   });
 
   // 8. Required production secrets preview

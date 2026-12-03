@@ -106,7 +106,7 @@ export function evaluateWranglerBuildGate(input: WranglerBuildGateInput): Wrangl
   }
 
   throw new Error(
-    'Blocked direct `wrangler deploy`: production and environment deployments cannot bypass D1 migration and Stage 5 post-migration schema verification. Run `npm run deploy -- --approve-migrations` or trigger `.github/workflows/deploy.yml`.'
+    'Blocked direct `wrangler deploy`: production and environment deployments cannot bypass D1 migration and Stage 5 post-migration schema verification. Run `bun run deploy -- --approve-migrations` or trigger `.github/workflows/deploy.yml`.'
   );
 }
 

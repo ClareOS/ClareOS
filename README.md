@@ -81,26 +81,26 @@ Complete built-in documentation hub and searchable FAQ accessible without signin
 ## Quick Start (Local Development)
 
 ```bash
-npm install
-npm run test
-npm run dev
+bun install --frozen-lockfile
+bun run test
+bun run dev
 ```
 
 Open `http://localhost:3000` and register an organization and Super Admin user.
 
 ## One-Click Deploy to Cloudflare
 
-ClareOS is pre-configured for installation-independent Cloudflare deployment with automatic provisioning and assignment of **D1 (`DB`)**, **R2 (`SOURCE_BUCKET`)**, and **KV (`APP_KV`)** — compatible with both **Workers Free** and **Workers Paid** plans, and supporting self-hosted Node.js (`npm run build && npm start`) out of the box:
+ClareOS is pre-configured for installation-independent Cloudflare deployment with automatic provisioning and assignment of **D1 (`DB`)**, **R2 (`SOURCE_BUCKET`)**, and **KV (`APP_KV`)** — compatible with both **Workers Free** and **Workers Paid** plans, and supporting self-hosted Node.js (`bun run build && bun run start`) out of the box:
 
 *(Fork this repository and point a Cloudflare Deploy button at your fork's repository URL to deploy from the Cloudflare Dashboard, or use the CLI workflow below.)*
 
 Run the **one-click CLI deploy** from your terminal, which audits installation independence, builds `./dist`, verifies all 37 D1 migrations and Wrangler auth, auto-provisions D1/R2/KV bindings, applies remote D1 migrations, provisions `ENCRYPTION_KEY`, `SESSION_SECRET`, and `APP_URL` **only when missing** (never overwriting existing keys), and probes `GET /api/health`:
 
 ```bash
-npm install
-npx --no-install wrangler login   # once per machine
-npm run deploy:check              # optional: verify all requirements + dry-run first
-npm run deploy                    # preflight, build, migrate, deploy, and init missing secrets
+bun install --frozen-lockfile
+bunx --no-install wrangler login   # once per machine
+bun run deploy:check               # optional: verify all requirements + dry-run first
+bun run deploy                     # preflight, build, migrate, deploy, and init missing secrets
 ```
 
 On Cloudflare Workers, `/api/*`, `/_proxy-gateway/*`, and `/.well-known/*` always execute before SPA static assets (`run_worker_first`), `APP_URL` is auto-detected for `*.workers.dev` deployments when unset, and optional integrations (AI, email delivery, external OAuth, broker) degrade cleanly without blocking user registration or sign-in. See [DEPLOYMENT.md](./DEPLOYMENT.md) and [docs/getting-started/installation.md](./docs/getting-started/installation.md) for full Cloudflare and self-hosted setup details.
