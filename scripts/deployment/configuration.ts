@@ -9,6 +9,10 @@ import {
   verifyTokenAccountConsistencyViaApi,
 } from './auth';
 import {
+  reconcileDeploymentConfiguration,
+  type ConfigConflictPolicy,
+} from './config-manifest';
+import {
   autoCreateMissingCloudflareResources,
   type CloudflareD1Record,
   CloudflareDiscoveryError,
@@ -84,6 +88,7 @@ export function parseWranglerEnvironments(wranglerTomlPath: string): Record<Depl
     databaseId: null,
     kvNamespaceId: null,
     bucketNames: [],
+    keepVars: false,
     vars: {},
   });
 
@@ -140,6 +145,18 @@ export function parseWranglerEnvironments(wranglerTomlPath: string): Record<Depl
         currentSection = 'vars';
       } else {
         currentSection = sec;
+      }
+      continue;
+    }
+
+    const boolMatch = line.match(/^([A-Za-z0-9_]+)\s*=\s*(true|false)\b/);
+    if (boolMatch && (currentSection === 'root' || currentSection.startsWith('[env.'))) {
+      if (boolMatch[1] === 'keep_vars' && boolMatch[2] === 'true') {
+        result[currentEnv].keepVars = true;
+        if (currentSection === 'root') {
+          result.staging.keepVars = true;
+          result.preview.keepVars = true;
+        }
       }
       continue;
     }
@@ -216,6 +233,8 @@ export function injectResolvedResourceIdsIntoToml(
     kvNamespaceId?: string | null;
     projectRoot?: string;
     disableR2?: boolean;
+    keepVars?: boolean;
+    varsOverrides?: Record<string, string>;
   }
 ): string {
   const lines = rawToml.split(/\r?\n/);
@@ -227,6 +246,12 @@ export function injectResolvedResourceIdsIntoToml(
   let d1NameWritten = false;
   let kvIdWritten = false;
   let inDisabledR2Section = false;
+  let keepVarsFound = false;
+
+  const varOverrides = ids.varsOverrides ? { ...ids.varsOverrides } : {};
+  const writtenOverrideKeys = new Set<string>();
+  const hasVarOverrides = Object.keys(varOverrides).length > 0;
+  let targetVarsSectionSeen = false;
 
   const normalizeSectionEnv = (sec: string): DeployEnvironment => {
     if (sec.startsWith('[env.staging') || sec.startsWith('[[env.staging')) return 'staging';
@@ -258,6 +283,10 @@ export function injectResolvedResourceIdsIntoToml(
 
     const secMatch = trimmed.match(/^(\[\[?[^\]]+\]\]?)$/);
     if (secMatch) {
+      if (ids.keepVars && currentSection === 'root' && !keepVarsFound) {
+        out.push('keep_vars = true');
+        keepVarsFound = true;
+      }
       if (currentEnv === env && currentSection === 'd1' && !d1NameWritten && ids.databaseName) {
         out.push(`database_name = "${ids.databaseName}"`);
         d1NameWritten = true;
@@ -270,13 +299,24 @@ export function injectResolvedResourceIdsIntoToml(
         out.push(`id = "${ids.kvNamespaceId}"`);
         kvIdWritten = true;
       }
+      if (hasVarOverrides && currentEnv === env && currentSection === 'vars') {
+        for (const [varKey, varVal] of Object.entries(varOverrides)) {
+          if (!writtenOverrideKeys.has(varKey)) {
+            out.push(`${varKey} = ${JSON.stringify(varVal)}`);
+            writtenOverrideKeys.add(varKey);
+          }
+        }
+      }
 
       const sec = secMatch[1];
       currentEnv = normalizeSectionEnv(sec);
       if (sec.includes('d1_databases')) currentSection = 'd1';
       else if (sec.includes('kv_namespaces')) currentSection = 'kv';
       else if (sec.includes('r2_buckets')) currentSection = 'r2';
-      else currentSection = sec;
+      else if (sec === '[vars]' || sec.endsWith('.vars]')) {
+        currentSection = 'vars';
+        if (currentEnv === env) targetVarsSectionSeen = true;
+      } else currentSection = sec;
 
       inDisabledR2Section = Boolean(ids.disableR2 && currentEnv === env && currentSection === 'r2');
       if (inDisabledR2Section) {
@@ -295,6 +335,14 @@ export function injectResolvedResourceIdsIntoToml(
         out.push(line);
       }
       continue;
+    }
+
+    if (currentSection === 'root' && /^keep_vars\s*=/.test(trimmed)) {
+      keepVarsFound = true;
+      if (ids.keepVars) {
+        out.push('keep_vars = true');
+        continue;
+      }
     }
 
     if (currentEnv === env && currentSection === 'd1' && ids.databaseName) {
@@ -327,6 +375,18 @@ export function injectResolvedResourceIdsIntoToml(
       }
     }
 
+    if (hasVarOverrides && currentEnv === env && currentSection === 'vars') {
+      const varLineMatch = trimmed.match(/^([A-Za-z0-9_]+)\s*=/);
+      if (varLineMatch && Object.prototype.hasOwnProperty.call(varOverrides, varLineMatch[1])) {
+        const varKey = varLineMatch[1];
+        if (!writtenOverrideKeys.has(varKey)) {
+          out.push(`${varKey} = ${JSON.stringify(varOverrides[varKey])}`);
+          writtenOverrideKeys.add(varKey);
+        }
+        continue;
+      }
+    }
+
     out.push(line);
   }
 
@@ -339,6 +399,23 @@ export function injectResolvedResourceIdsIntoToml(
   if (currentEnv === env && currentSection === 'kv' && !kvIdWritten && ids.kvNamespaceId) {
     out.push(`id = "${ids.kvNamespaceId}"`);
   }
+  if (hasVarOverrides && currentEnv === env && currentSection === 'vars') {
+    for (const [varKey, varVal] of Object.entries(varOverrides)) {
+      if (!writtenOverrideKeys.has(varKey)) {
+        out.push(`${varKey} = ${JSON.stringify(varVal)}`);
+        writtenOverrideKeys.add(varKey);
+      }
+    }
+  }
+  if (hasVarOverrides && !targetVarsSectionSeen) {
+    const remaining = Object.entries(varOverrides).filter(([k]) => !writtenOverrideKeys.has(k));
+    if (remaining.length > 0) {
+      out.push(env === 'production' ? '\n[vars]' : `\n[env.${env}.vars]`);
+      for (const [varKey, varVal] of remaining) {
+        out.push(`${varKey} = ${JSON.stringify(varVal)}`);
+      }
+    }
+  }
 
   return out.join('\n');
 }
@@ -349,8 +426,9 @@ export function generateEphemeralWranglerConfig(params: {
   resolvedConfig: WranglerEnvironmentConfig;
   allEnvs: Record<DeployEnvironment, WranglerEnvironmentConfig>;
   disableR2?: boolean;
+  varsOverrides?: Record<string, string>;
 }): EphemeralWranglerConfigHandle {
-  const { wranglerTomlPath, env, resolvedConfig, allEnvs } = params;
+  const { wranglerTomlPath, env, resolvedConfig, allEnvs, varsOverrides } = params;
   const disableR2 = params.disableR2 ?? (!resolvedConfig.r2Enabled && Boolean(allEnvs[env]?.r2Enabled));
 
   const updatedEnvs: Record<DeployEnvironment, WranglerEnvironmentConfig> = {
@@ -378,6 +456,8 @@ export function generateEphemeralWranglerConfig(params: {
     kvNamespaceId: resolvedConfig.kvNamespaceId,
     projectRoot: path.dirname(wranglerTomlPath),
     disableR2,
+    keepVars: true,
+    varsOverrides,
   });
 
   const tempPath = path.join(
@@ -411,6 +491,7 @@ export interface LiveEnvironmentResolutionDeps {
   liveWorkerBindingState?: LiveWorkerBindingState;
   prefetchedWorkerExists?: boolean;
   prefetchedSecretNames?: string[];
+  prefetchedPlainTextVars?: Record<string, string>;
   prefetchedD1Databases?: CloudflareD1Record[];
   prefetchedKvNamespaces?: CloudflareKvRecord[];
 }
@@ -422,6 +503,7 @@ export interface LiveEnvironmentResolutionResult {
   kvNamespaces: CloudflareKvRecord[];
   r2CapabilityEnabled?: boolean;
   r2Buckets?: CloudflareR2Record[];
+  liveWorkerPlainTextVars?: Record<string, string>;
   workerExistedBefore: boolean;
   auth: CloudflareAuthVerificationResult;
 }
@@ -603,14 +685,53 @@ export function resolveAndVerifyLiveEnvironment(
     );
   }
 
+  const livePlainTextVars = deps?.prefetchedPlainTextVars ?? {};
+  const initialSecretNames = preSecretProbe.ok ? preSecretProbe.names : [];
+  const conflictPolicy: ConfigConflictPolicy =
+    envVars.CLAREOS_CONFIG_SYNC_POLICY === 'prefer-github' ? 'prefer-github' : 'preserve-cloudflare';
+
+  const configReconciliation = reconcileDeploymentConfiguration({
+    env: opts.env,
+    wranglerConfig: discovery.resolvedConfig,
+    cloudflareSecretNames: initialSecretNames,
+    cloudflarePlainTextVars: livePlainTextVars,
+    envVars,
+    appUrlOverride: opts.appUrl,
+    allowKeyGeneration: opts.autoSecrets || !workerExistedBefore || opts.mode === 'install',
+    conflictPolicy,
+  });
+
+  const preDeployInvalidActions = configReconciliation.actions.filter(
+    (a) => a.action === 'rejected_invalid'
+  );
+  if (preDeployInvalidActions.length > 0) {
+    throw new Error(preDeployInvalidActions.map((a) => a.detail).join('\n'));
+  }
+
+  for (const conflict of configReconciliation.conflicts) {
+    console.log(`[config-sync] ${conflict.message}`);
+  }
+  if (configReconciliation.preservedDashboardOnlyVars.length > 0) {
+    console.log(
+      `[config-sync] Preserving dashboard variable(s) via keep_vars=true: ${configReconciliation.preservedDashboardOnlyVars.join(', ')}.`
+    );
+  }
+  const injectedVarKeys = Object.keys(configReconciliation.varsToInject);
+  if (injectedVarKeys.length > 0) {
+    console.log(
+      `[config-sync] Reconciling ephemeral [vars] for "${opts.env}": ${injectedVarKeys.join(', ')}.`
+    );
+  }
+
   let ephemeralHandle: EphemeralWranglerConfigHandle | null = null;
-  if (discovery.resolvedFromRemote) {
+  if (discovery.resolvedFromRemote || injectedVarKeys.length > 0) {
     ephemeralHandle = generateEphemeralWranglerConfig({
       wranglerTomlPath,
       env: opts.env,
       resolvedConfig: discovery.resolvedConfig,
       allEnvs,
       disableR2: fallbackR2ToD1,
+      varsOverrides: configReconciliation.varsToInject,
     });
     console.log(
       `[resource-resolve] Bound Cloudflare resources into ephemeral Wrangler config for "${opts.env}" (canonical wrangler.toml untouched): ` +
@@ -674,6 +795,7 @@ export function resolveAndVerifyLiveEnvironment(
     r2Buckets: discovery.r2Buckets,
     r2Error: discovery.r2Error,
     secretNames,
+    plainTextVars: { ...(finalConfig.vars ?? {}), ...livePlainTextVars },
   });
 
   if (!validation.valid) {
@@ -695,6 +817,7 @@ export function resolveAndVerifyLiveEnvironment(
     kvNamespaces: discovery.kvNamespaces,
     r2CapabilityEnabled: discovery.r2CapabilityEnabled,
     r2Buckets: discovery.r2Buckets,
+    liveWorkerPlainTextVars: livePlainTextVars,
     workerExistedBefore,
     auth,
   };
@@ -724,6 +847,7 @@ export async function resolveAndVerifyLiveEnvironmentAsync(
 
   let prefetchedWorkerExists = deps?.prefetchedWorkerExists;
   let prefetchedSecretNames = deps?.prefetchedSecretNames;
+  let prefetchedPlainTextVars = deps?.prefetchedPlainTextVars;
   let liveWorkerD1BindingId = deps?.liveWorkerD1BindingId;
   let liveWorkerBindingState = deps?.liveWorkerBindingState;
   let prefetchedD1Databases = deps?.prefetchedD1Databases;
@@ -749,6 +873,9 @@ export async function resolveAndVerifyLiveEnvironmentAsync(
     if (workerSummary.secretNames) {
       prefetchedSecretNames = workerSummary.secretNames;
     }
+    if (workerSummary.plainTextVars) {
+      prefetchedPlainTextVars = workerSummary.plainTextVars;
+    }
     if (!liveWorkerD1BindingId && workerSummary.d1DatabaseId) {
       liveWorkerD1BindingId = workerSummary.d1DatabaseId;
     }
@@ -773,6 +900,7 @@ export async function resolveAndVerifyLiveEnvironmentAsync(
     prefetchedAuth: auth,
     prefetchedWorkerExists,
     prefetchedSecretNames,
+    prefetchedPlainTextVars,
     liveWorkerD1BindingId,
     liveWorkerBindingState,
     prefetchedD1Databases,

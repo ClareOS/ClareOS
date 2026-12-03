@@ -97,6 +97,34 @@ Fork this repository and point the **Deploy to Cloudflare** button at your own G
 
 Set the Workers Builds **Build command** to `npm run build`, set the **Deploy command** to `npm run deploy`, set **Production branch** to `main`, and keep `DISABLE_RUNTIME_MIGRATIONS = "true"` in `wrangler.toml`.
 
+### 6. Configuration Persistence, Source-of-Truth Priority & GitHub Mapping (`scripts/deployment/config-manifest.ts`)
+
+ClareOS uses a single canonical manifest (`CONFIG_MANIFEST` in `scripts/deployment/config-manifest.ts`) and Wrangler's top-level **`keep_vars = true`** flag so rebuilds never wipe Cloudflare Dashboard-managed variables or existing Worker secrets:
+
+- **Dashboard Variable Persistence (`keep_vars = true`)**: `wrangler.toml` enables `keep_vars = true`, telling Wrangler to send `keep_bindings: ["plain_text", "json"]` on every deploy. Dashboard-only variables (such as `ALLOWED_HOSTS`, `APP_URL`, custom variables, or `ENCRYPTION_KEY_VERSION="v2"` rotated in the dashboard) are preserved across rebuilds. Mutable keys like `ENCRYPTION_KEY_VERSION` are intentionally omitted from `wrangler.toml` `[vars]` so repository defaults cannot overwrite rotated dashboard tags.
+- **Source-of-Truth & Conflict Priority**:
+  1. **Immutable Structural Invariants (`wrangler.toml`)**: `ENVIRONMENT`, `DISABLE_RUNTIME_MIGRATIONS="true"`, `ALLOW_AUTO_ENCRYPTION_KEY="false"`, `CLAREOS_BROKER_ENABLED="false"`, `CLAREOS_ALLOW_ENV_INSTALLATION_FALLBACK="false"`, `RATE_LIMIT_STRICT="true"`.
+  2. **Existing Cloudflare Worker Secrets & Live Dashboard Vars (Default: `preserve-cloudflare`)**: Existing secrets (`ENCRYPTION_KEY`, `SESSION_SECRET`, `APP_URL`, OAuth secrets, `APP_PRIVATE_KEY_GITHUB`, `RESEND_API_KEY`) and live Cloudflare variables win by default on rebuilds and upgrades. Setting `CLAREOS_CONFIG_SYNC_POLICY=prefer-github` lets non-immutable variables update from GitHub/CI inputs, while cryptographic/auth keys remain protected unless explicitly rotated.
+  3. **Missing-Only Additive Sync (`npm run deploy`)**: Missing Cloudflare secrets/vars supplied cleanly via GitHub/Workers Builds env inputs are validated and provisioned non-destructively. Empty strings, whitespace, and `<placeholder>` values are ignored safely, and invalid inputs fail fast before deployment without logging plaintext secrets.
+  4. **Self-Hosted & Cloudflare-Only Operation**: Deployments with zero GitHub Environment variables or secrets run identically using existing Cloudflare bindings or explicit CLI secrets.
+
+**GitHub `production` Environment -> Cloudflare Worker Runtime Mapping:**
+
+| GitHub `production` Name | GitHub Kind | Canonical Worker Binding | Domain / Role |
+| --- | --- | --- | --- |
+| `ENVIRONMENT` | Variable | `ENVIRONMENT` | Structural target environment (`wrangler.toml`) |
+| `CLOUDFLARE_ACCOUNT_ID` | Variable | *(Deployment check only)* | Verifies target 32-char Cloudflare Account ID |
+| `ENCRYPTION_KEY_VERSION` | Variable | `ENCRYPTION_KEY_VERSION` (`plain_text`) | Key rotation tag (`v1`, `v2`); omitted from `wrangler.toml` |
+| `CLOUDFLARE_OAUTH_CLIENT_ID` | Variable | `CLOUDFLARE_OAUTH_CLIENT_ID` (`plain_text` / `secret_text`) | Cloudflare Account OAuth PKCE client ID |
+| `EMAIL_FROM` | Variable | `EMAIL_FROM` (`plain_text` / `secret_text`) | Transactional sender identity |
+| `RESEND_API_KEY` | Secret | `RESEND_API_KEY` (`secret_text`) | Transactional email delivery via Resend |
+| `AUTH_GOOGLE_CLIENT_ID` / `AUTH_GOOGLE_CLIENT_SECRET` | Var / Secret | `AUTH_GOOGLE_CLIENT_ID` / `AUTH_GOOGLE_CLIENT_SECRET` | **Domain A**: Google SSO user sign-in |
+| `AUTH_GITHUB_CLIENT_ID` / `AUTH_GITHUB_CLIENT_SECRET` | Var / Secret | `AUTH_GITHUB_CLIENT_ID` / `AUTH_GITHUB_CLIENT_SECRET` | **Domain A**: GitHub SSO user sign-in (strictly isolated from Domain B) |
+| `INTEGRATION_CLIENT_ID_GITHUB` / `INTEGRATION_CLIENT_SECRET_GITHUB` | Var / Secret | `GITHUB_INTEGRATION_CLIENT_ID` / `GITHUB_INTEGRATION_CLIENT_SECRET` | **Domain B**: GitHub App/OAuth repository integration |
+| `APP_ID_GITHUB` / `APP_PRIVATE_KEY_GITHUB` | Var / Secret | `APP_ID_GITHUB` (`plain_text`) / `APP_PRIVATE_KEY_GITHUB` (`secret_text`) | **Domain B**: GitHub App numeric ID & PEM signing key |
+
+**Manual Sync Note (Workers Builds):** Because `.github/workflows/deploy.yml` runs account-independent Stage A validation with zero Cloudflare credentials, any runtime values stored in GitHub `production` Environment Variables/Secrets must be configured once in **Cloudflare Dashboard -> Workers & Pages -> `clareos` -> Settings -> Variables and Secrets** (or synced from a maintainer workstation via `npm run deploy` with those env vars exported). Thanks to `keep_vars = true`, configuring them once persists across all subsequent Workers Builds deployments.
+
 ---
 
 ## Option B: Self-Hosted Node.js Deployment (`server.ts`)

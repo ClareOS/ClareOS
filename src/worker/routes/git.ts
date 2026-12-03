@@ -120,10 +120,12 @@ gitRoutes.get('/api/git/triggers', authMiddleware(), requirePermission('projects
   ]);
   const ghClientId = c.env.GITHUB_INTEGRATION_CLIENT_ID || process.env.GITHUB_INTEGRATION_CLIENT_ID;
   const ghClientSecret = c.env.GITHUB_INTEGRATION_CLIENT_SECRET || process.env.GITHUB_INTEGRATION_CLIENT_SECRET;
+  const ghAppId = c.env.APP_ID_GITHUB || process.env.APP_ID_GITHUB;
+  const ghAppPrivateKey = c.env.APP_PRIVATE_KEY_GITHUB || process.env.APP_PRIVATE_KEY_GITHUB;
   return c.json({
     triggers,
     deliveries,
-    githubIntegrationConfigured: Boolean(ghClientId && ghClientSecret),
+    githubIntegrationConfigured: Boolean((ghClientId && ghClientSecret) || (ghAppId && ghAppPrivateKey)),
   });
 });
 

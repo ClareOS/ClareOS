@@ -18,6 +18,7 @@ export interface WranglerEnvironmentConfig {
   databaseId: string | null;
   kvNamespaceId: string | null;
   bucketNames: string[];
+  keepVars?: boolean;
   vars: Record<string, string>;
 }
 
@@ -210,9 +211,9 @@ export function isPlaceholderValue(value: string | null | undefined): boolean {
   const trimmed = value.trim();
   if (!trimmed) return true;
   return (
-    trimmed.startsWith('<') ||
-    trimmed.endsWith('>') ||
-    /^(your|replace|placeholder|todo|changeme|example)[_-]/i.test(trimmed) ||
+    (trimmed.startsWith('<') && trimmed.endsWith('>')) ||
+    /^your[_-]/i.test(trimmed) ||
+    /^(replace|placeholder|todo|changeme|example)[_-]/i.test(trimmed) ||
     /^(0{32}|0{8}-0{4}-0{4}-0{4}-0{12})$/i.test(trimmed)
   );
 }
@@ -560,6 +561,7 @@ export interface RemoteResourceValidationInput {
   r2Buckets?: Array<{ name: string; creation_date?: string }>;
   r2Error?: string;
   secretNames?: string[];
+  plainTextVars?: Record<string, string>;
 }
 
 export function validateRemoteResourcesAndSecrets(
@@ -684,12 +686,18 @@ export function validateRemoteResourcesAndSecrets(
   }
 
   if (secretNames) {
-    const present = new Set(secretNames);
-    const required = config.env === 'production' ? ['ENCRYPTION_KEY', 'APP_URL'] : ['ENCRYPTION_KEY'];
-    const missingSecrets = required.filter((key) => !present.has(key));
-    if (missingSecrets.length > 0) {
+    const presentSecrets = new Set(secretNames);
+    const presentVars = new Set(Object.keys(input.plainTextVars ?? {}));
+    const missingErrors: string[] = [];
+    if (!presentSecrets.has('ENCRYPTION_KEY')) {
+      missingErrors.push('ENCRYPTION_KEY');
+    }
+    if (config.env === 'production' && !presentSecrets.has('APP_URL') && !presentVars.has('APP_URL')) {
+      missingErrors.push('APP_URL');
+    }
+    if (missingErrors.length > 0) {
       errors.push(
-        `[${config.env}] Missing required Cloudflare Worker secret(s): ${missingSecrets.join(', ')}.`
+        `[${config.env}] Missing required Cloudflare Worker secret(s): ${missingErrors.join(', ')}.`
       );
     }
   }

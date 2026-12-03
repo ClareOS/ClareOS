@@ -50,7 +50,7 @@ jobs:
       - name: Validate production wrangler.toml isolation & database binding target
         run: |
           bun -e "
-            import { inspectWranglerConfig, parseDeployArgs, validateDatabaseBindingTarget, validateEnvironmentIsolation } from './scripts/cloudflare-deploy';
+            import { CONFIG_MANIFEST, inspectWranglerConfig, parseDeployArgs, validateDatabaseBindingTarget, validateEnvironmentIsolation } from './scripts/cloudflare-deploy';
             const cfg = inspectWranglerConfig('wrangler.toml');
             if (!cfg.exists) throw new Error('wrangler.toml missing');
             const iso = validateEnvironmentIsolation(cfg.environments);
@@ -58,6 +58,13 @@ jobs:
             const prod = cfg.environments.production;
             if (prod.workerName !== 'clareos' || prod.databaseName !== 'clareos-db') {
               throw new Error('Unexpected production binding: ' + prod.workerName + ' / ' + prod.databaseName);
+            }
+            if (!prod.keepVars) {
+              throw new Error('wrangler.toml must enable keep_vars = true to preserve dashboard variables across deploys');
+            }
+            const manifestBindings = new Set(CONFIG_MANIFEST.map((e) => e.workerBindingName));
+            for (const req of ['ENCRYPTION_KEY', 'APP_URL', 'AUTH_GITHUB_CLIENT_ID', 'GITHUB_INTEGRATION_CLIENT_ID', 'APP_ID_GITHUB', 'APP_PRIVATE_KEY_GITHUB']) {
+              if (!manifestBindings.has(req)) throw new Error('Missing CONFIG_MANIFEST entry: ' + req);
             }
             const targetCheck = validateDatabaseBindingTarget(
               parseDeployArgs(['--env=production', '--db-name=clareos-db']),

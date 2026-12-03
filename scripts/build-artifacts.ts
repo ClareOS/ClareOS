@@ -74,6 +74,11 @@ export function validateWranglerStructure(rootDir: string = process.cwd()): Wran
   if (!rawToml.includes('/api/*') || !rawToml.includes('/_proxy-gateway/*')) {
     errors.push('wrangler.toml [assets].run_worker_first must include "/api/*" and "/_proxy-gateway/*".');
   }
+  if (!inspection.environments.production.keepVars) {
+    errors.push(
+      'wrangler.toml must set keep_vars = true so Cloudflare Dashboard plaintext variables are preserved across deploys.'
+    );
+  }
 
   const isolation = validateEnvironmentIsolation(inspection.environments);
   if (!isolation.valid) {
@@ -104,6 +109,11 @@ export function validateWranglerStructure(rootDir: string = process.cwd()): Wran
     }
     if (cfg.vars.CLAREOS_ALLOW_ENV_INSTALLATION_FALLBACK !== 'false') {
       errors.push(`[${envName}] wrangler.toml must set CLAREOS_ALLOW_ENV_INSTALLATION_FALLBACK="false".`);
+    }
+    if (Object.prototype.hasOwnProperty.call(cfg.vars, 'ENCRYPTION_KEY_VERSION')) {
+      errors.push(
+        `[${envName}] wrangler.toml must not hardcode ENCRYPTION_KEY_VERSION in [vars]; manage key version via Dashboard or GitHub sync so rotation tags (e.g. v2) persist across rebuilds.`
+      );
     }
   }
 

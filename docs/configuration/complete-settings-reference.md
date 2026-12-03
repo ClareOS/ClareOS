@@ -75,11 +75,11 @@ This reference documents every verified runtime variable, Cloudflare binding, or
 - **Related Settings**: `ENCRYPTION_KEY`, `ENCRYPTION_KEY_VERSION`.
 
 ### `ENCRYPTION_KEY_VERSION`
-- **Location**: `.env` or `wrangler.toml` `[vars]`.
+- **Location**: `.env` or Cloudflare Worker Dashboard/Env var (omitted from `wrangler.toml` `[vars]` so dashboard updates persist via `keep_vars = true`).
 - **Exact Purpose**: Version label stored in metadata alongside encrypted values (`key_version` column).
-- **Plain-Language Explanation**: Tracks which master key generation encrypted each Cloudflare account token so admins can audit rotation progress.
+- **Plain-Language Explanation**: Tracks which master key generation encrypted each Cloudflare account token so admins can audit rotation progress without rebuilds resetting `v2` back to `v1`.
 - **Accepted Values / Format**: Short plain string tag (`v1`, `v2`, `2026-q4`).
-- **Default Value**: `"v1"`.
+- **Default Value**: `"v1"` at runtime if unset.
 - **Example**: `ENCRYPTION_KEY_VERSION="v2"`
 - **When to Use / Change**: Increment whenever you rotate `ENCRYPTION_KEY`.
 - **Risks & Impact**: Non-secret metadata only; mistyping does not prevent decryption (`decryptSecretWithEnv` iterates `ENCRYPTION_KEY` then `ENCRYPTION_KEY_PREVIOUS`), though it mislabels which generation encrypted new records.
@@ -192,15 +192,15 @@ This reference documents every verified runtime variable, Cloudflare binding, or
 - **Risks & Impact**: Strictly isolated from Cloudflare API tokens and GitHub repo integration (`GITHUB_INTEGRATION_*`). Callback URLs must match `<APP_URL>/api/auth/oauth/<provider>/callback`.
 - **Related Settings**: `APP_URL`, `GITHUB_INTEGRATION_CLIENT_ID`.
 
-### `GITHUB_INTEGRATION_CLIENT_ID` & `GITHUB_INTEGRATION_CLIENT_SECRET` (Domain B)
-- **Location**: `.env` or Cloudflare Worker Secrets.
-- **Exact Purpose**: Credentials flagging Domain B GitHub repository integration availability (`githubIntegrationConfigured` returned by `GET /api/git/triggers`).
-- **Plain-Language Explanation**: Separates CI/CD GitHub repository integration from user login SSO (`AUTH_GITHUB_*`).
-- **Accepted Values / Format**: GitHub App/OAuth Client ID & Secret.
+### `GITHUB_INTEGRATION_CLIENT_ID`, `GITHUB_INTEGRATION_CLIENT_SECRET`, `APP_ID_GITHUB`, & `APP_PRIVATE_KEY_GITHUB` (Domain B)
+- **Location**: `.env` or Cloudflare Worker Vars/Secrets (`APP_ID_GITHUB` as `plain_text`; client secret & `APP_PRIVATE_KEY_GITHUB` as `secret_text`).
+- **Exact Purpose**: Credentials enabling Domain B GitHub App / OAuth repository integration (`githubIntegrationConfigured` returned by `GET /api/git/triggers`).
+- **Plain-Language Explanation**: Separates CI/CD GitHub repository integration from user login SSO (`AUTH_GITHUB_*`). During `npm run deploy`, GitHub Environment aliases `INTEGRATION_CLIENT_ID_GITHUB` and `INTEGRATION_CLIENT_SECRET_GITHUB` map canonically to `GITHUB_INTEGRATION_CLIENT_ID` and `GITHUB_INTEGRATION_CLIENT_SECRET`.
+- **Accepted Values / Format**: GitHub App/OAuth Client ID & Secret, positive numeric `APP_ID_GITHUB`, and valid PEM `APP_PRIVATE_KEY_GITHUB`.
 - **Default Value**: `""`.
-- **Example**: `GITHUB_INTEGRATION_CLIENT_ID="YOUR_GH_APP_ID"`
-- **When to Use / Change**: When connecting organization-level GitHub integration credentials.
-- **Risks & Impact**: Never reuse `AUTH_GITHUB_*` credentials here; repo archive import (`POST /api/git/import-repo`) also accepts per-request `githubToken` PATs for private repos.
+- **Example**: `GITHUB_INTEGRATION_CLIENT_ID="YOUR_GH_APP_ID"`, `APP_ID_GITHUB="123456"`
+- **When to Use / Change**: When connecting organization-level GitHub integration or GitHub App credentials.
+- **Risks & Impact**: Never reuse `AUTH_GITHUB_*` credentials here; keep `APP_PRIVATE_KEY_GITHUB` and client secrets encrypted as Worker Secrets. Repo archive import (`POST /api/git/import-repo`) also accepts per-request `githubToken` PATs for private repos.
 - **Related Settings**: `AUTH_GITHUB_CLIENT_ID`.
 
 ### `GEMINI_API_KEY`

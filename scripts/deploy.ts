@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { redactSecrets } from '../src/worker/crypto';
 import { REQUIRED_MIGRATIONS } from '../src/worker/d1-bootstrap';
 import { type CloudflareAuthVerificationResult } from './deployment/auth';
+import { hasSyncableConfigInputs } from './deployment/config-manifest';
 import {
   inspectWranglerConfig,
   type LiveEnvironmentResolutionResult,
@@ -600,7 +601,12 @@ export async function executeDeployPlan(params: {
       }
       const candidateDeployUrl = deployedWorkerUrl || validWorkersCiUrl;
       let verifiedUrl: string | null = null;
-      if (opts.autoSecrets || !liveContext.workerExistedBefore || opts.mode === 'install') {
+      if (
+        opts.autoSecrets ||
+        !liveContext.workerExistedBefore ||
+        opts.mode === 'install' ||
+        hasSyncableConfigInputs(envVars)
+      ) {
         stages.secretProvisioning = 'pending';
         try {
           verifiedUrl = await provisionSecretsFn({
@@ -612,6 +618,7 @@ export async function executeDeployPlan(params: {
             deployedWorkerUrl: candidateDeployUrl,
             workerExistedBefore: liveContext.workerExistedBefore,
             accountId: liveContext.auth?.accountId ?? null,
+            existingPlainTextVars: liveContext.liveWorkerPlainTextVars,
             runCli,
             envVars,
           });
@@ -627,6 +634,7 @@ export async function executeDeployPlan(params: {
         verifiedUrl ||
         opts.appUrl ||
         envVars.APP_URL?.trim() ||
+        liveContext.liveWorkerPlainTextVars?.APP_URL?.trim() ||
         validWorkersCiUrl ||
         deployedWorkerUrl;
       if (!verifiedUrl) {

@@ -13,7 +13,7 @@ This guide covers how ClareOS reads environment variables across `.env` (Node.js
 | `PORT` | *(Unset; Node default `3000`)* | N/A (Workers runtime) | Express listen port in `server.ts` |
 | `ENCRYPTION_KEY` | `""` | *(Auto-provisioned once by `bun run deploy` if missing)* | **Mandatory in production** (`>=16` chars, 32-byte hex/base64; persisted once in `.data/` locally) |
 | `ENCRYPTION_KEY_PREVIOUS` | `""` | *(Optional secret)* | Comma-separated previous keys accepted during zero-downtime key rotation |
-| `ENCRYPTION_KEY_VERSION` | `"v1"` | `"v1"` | Tag recorded alongside newly encrypted rows |
+| `ENCRYPTION_KEY_VERSION` | `"v1"` | *(Omitted so dashboard rotations persist)* | Tag recorded alongside newly encrypted rows; preserved via `keep_vars = true` |
 | `ALLOW_AUTO_ENCRYPTION_KEY` | `"false"` | *(Unset)* | Keep `"false"` in production; only allows DB-coordinated auto-key when `"true"` and `DB` is bound |
 | `SESSION_SECRET` | `""` | *(Auto-provisioned once by `bun run deploy` if missing)* | Recommended 32-byte HMAC secret (persisted once in `.data/` locally when unset) |
 | `CSP_FRAME_ANCESTORS` | `""` | *(Unset)* | Leave empty for strict `'none'` (API) / `'self'` (HTML), or supply safe origin list |
@@ -59,7 +59,8 @@ This guide covers how ClareOS reads environment variables across `.env` (Node.js
 | `AUTH_GOOGLE_CLIENT_ID` / `AUTH_GOOGLE_CLIENT_SECRET` | Domain A: Google SSO Login | Callback: `<APP_URL>/api/auth/oauth/google/callback` |
 | `AUTH_GITHUB_CLIENT_ID` / `AUTH_GITHUB_CLIENT_SECRET` | Domain A: GitHub SSO Login | Callback: `<APP_URL>/api/auth/oauth/github/callback` |
 | `AUTH_MICROSOFT_CLIENT_ID` / `AUTH_MICROSOFT_CLIENT_SECRET` | Domain A: Microsoft SSO Login | Callback: `<APP_URL>/api/auth/oauth/microsoft/callback` |
-| `GITHUB_INTEGRATION_CLIENT_ID` / `GITHUB_INTEGRATION_CLIENT_SECRET` | Domain B: GitHub Repo Integration | Strictly separate from `AUTH_GITHUB_*` |
+| `GITHUB_INTEGRATION_CLIENT_ID` / `GITHUB_INTEGRATION_CLIENT_SECRET` | Domain B: GitHub Repo Integration | Strictly separate from `AUTH_GITHUB_*`; accepts GitHub env aliases `INTEGRATION_CLIENT_ID_GITHUB` / `INTEGRATION_CLIENT_SECRET_GITHUB` during `npm run deploy` |
+| `APP_ID_GITHUB` / `APP_PRIVATE_KEY_GITHUB` | Domain B: GitHub App Credentials | Numeric GitHub App ID and PEM private key used for repository integration (`server.ts` & Workers) |
 | `GEMINI_API_KEY` | Server-side AI assistant | Enables Code Assist, Diagnosis, and SQL Assist (`gemini-4-hydrogen`) |
 | `AI_DAILY_ORG_REQUEST_LIMIT` | Daily org AI request cap | Default `250` requests per UTC day per organization (`src/worker/routes/ai.ts`) |
 | `AI_DAILY_ORG_CHAR_LIMIT` | Daily org AI input-character cap | Default `500000` input characters per UTC day per organization (`src/worker/routes/ai.ts`) |
@@ -78,7 +79,7 @@ This guide covers how ClareOS reads environment variables across `.env` (Node.js
 
 ## Setting Secrets on Cloudflare Workers
 
-Never commit secrets to `wrangler.toml` or Git. Use Wrangler CLI:
+Never commit secrets to `wrangler.toml` or Git. Use Wrangler CLI (`wrangler.toml` enables `keep_vars = true`, so dashboard-managed plaintext vars and existing secrets are preserved automatically across deploys):
 
 ```bash
 npx wrangler secret put ENCRYPTION_KEY

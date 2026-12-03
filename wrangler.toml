@@ -2,6 +2,7 @@ name = "clareos"
 main = "src/worker/cloudflare-entry.ts"
 compatibility_date = "2026-01-01"
 compatibility_flags = ["nodejs_compat"]
+keep_vars = true
 
 [build]
 command = "npm run build:wrangler"
@@ -47,7 +48,6 @@ crons = ["*/15 * * * *"]
 [vars]
 ENVIRONMENT = "production"
 DISABLE_RUNTIME_MIGRATIONS = "true"
-ENCRYPTION_KEY_VERSION = "v1"
 ALLOW_AUTO_ENCRYPTION_KEY = "false"
 ALLOW_NON_DURABLE_QUEUE = "true"
 DEPLOY_MAX_CONCURRENCY = "5"
@@ -75,7 +75,6 @@ binding = "APP_KV"
 [env.staging.vars]
 ENVIRONMENT = "staging"
 DISABLE_RUNTIME_MIGRATIONS = "true"
-ENCRYPTION_KEY_VERSION = "v1"
 ALLOW_AUTO_ENCRYPTION_KEY = "false"
 ALLOW_NON_DURABLE_QUEUE = "true"
 DEPLOY_MAX_CONCURRENCY = "5"
@@ -103,7 +102,6 @@ binding = "APP_KV"
 [env.preview.vars]
 ENVIRONMENT = "preview"
 DISABLE_RUNTIME_MIGRATIONS = "true"
-ENCRYPTION_KEY_VERSION = "v1"
 ALLOW_AUTO_ENCRYPTION_KEY = "false"
 ALLOW_NON_DURABLE_QUEUE = "true"
 DEPLOY_MAX_CONCURRENCY = "5"
@@ -113,19 +111,22 @@ CLAREOS_BROKER_ENABLED = "false"
 CLAREOS_ALLOW_ENV_INSTALLATION_FALLBACK = "false"
 CLOUDFLARE_OAUTH_SCOPES = "openid profile email offline_access account:read workers-platform.read"
 
-# Required & Recommended Production Secrets (`wrangler secret put <KEY>`):
-# - ENCRYPTION_KEY (REQUIRED in production; 256-bit 64-char hex or 32-byte base64 AES-GCM master key; auto-provisioned by `npm run deploy`)
+# Dashboard & Secrets Persistence (`keep_vars = true` above preserves Cloudflare Dashboard plaintext variables across deploys;
+# `ENCRYPTION_KEY_VERSION` is omitted from `[vars]` so dashboard/GitHub key rotation versions such as `v2` are never reset to `v1`).
+#
+# Required & Recommended Production Secrets (`wrangler secret put <KEY>` or Workers Builds Variables & Secrets):
+# - ENCRYPTION_KEY (REQUIRED in production; 256-bit 64-char hex or 32-byte base64 AES-GCM master key; provisioned once by `npm run deploy` if missing)
 # - ENCRYPTION_KEY_PREVIOUS (optional comma-separated previous key(s) during zero-downtime key rotation)
-# - SESSION_SECRET (recommended HMAC-SHA256 secret)
+# - SESSION_SECRET (recommended HMAC-SHA256 secret; provisioned once if missing)
 # - RESEND_API_KEY & EMAIL_FROM (or EMAIL_WEBHOOK_URL / EMAIL_WEBHOOK_SECRET) for password reset & verification emails
 # - CLOUDFLARE_OAUTH_CLIENT_ID (public PKCE S256 client ID; CLOUDFLARE_OAUTH_REDIRECT_URI recommended)
 # - CLOUDFLARE_OAUTH_CLIENT_SECRET (optional; only needed if your Cloudflare OAuth app uses confidential client auth)
-# - AUTH_GOOGLE_CLIENT_ID / AUTH_GOOGLE_CLIENT_SECRET
-# - AUTH_GITHUB_CLIENT_ID / AUTH_GITHUB_CLIENT_SECRET
-# - AUTH_MICROSOFT_CLIENT_ID / AUTH_MICROSOFT_CLIENT_SECRET
-# - GITHUB_INTEGRATION_CLIENT_ID / GITHUB_INTEGRATION_CLIENT_SECRET
+# - AUTH_GOOGLE_CLIENT_ID / AUTH_GOOGLE_CLIENT_SECRET (Domain A: User SSO login)
+# - AUTH_GITHUB_CLIENT_ID / AUTH_GITHUB_CLIENT_SECRET (Domain A: User SSO login)
+# - AUTH_MICROSOFT_CLIENT_ID / AUTH_MICROSOFT_CLIENT_SECRET (Domain A: User SSO login)
+# - GITHUB_INTEGRATION_CLIENT_ID / GITHUB_INTEGRATION_CLIENT_SECRET (Domain B: mapped from INTEGRATION_CLIENT_ID_GITHUB / INTEGRATION_CLIENT_SECRET_GITHUB)
+# - APP_ID_GITHUB / APP_PRIVATE_KEY_GITHUB (Domain B: GitHub App ID & PEM private key)
 # - GEMINI_API_KEY
 # - APP_URL (REQUIRED in production; canonical https:// origin for OAuth redirects, WebAuthn RP ID, and email links)
 # - ALLOWED_HOSTS (optional comma-separated Host allowlist, e.g. clareos.example.com)
 # - TRUSTED_PROXIES (optional comma-separated proxy IPs/CIDRs permitted to supply X-Forwarded-* headers)
-

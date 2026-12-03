@@ -3,6 +3,11 @@ import crypto from 'node:crypto';
 import { redactSecrets, validateEncryptionKeyMaterial } from '../../src/worker/crypto';
 import type { CloudflareAuthVerificationResult } from './auth';
 import {
+  CONFIG_MANIFEST,
+  resolveCanonicalInputsFromEnv,
+  validateConfigEntryValue,
+} from './config-manifest';
+import {
   type CliRunnerFn,
   createScopedCliRunner,
   defaultRunCli,
@@ -130,6 +135,7 @@ export interface LiveWorkerBindingSummary {
   d1DatabaseName: string | null;
   kvNamespaceId: string | null;
   secretNames?: string[];
+  plainTextVars?: Record<string, string>;
   inspectedVia: 'api' | 'cli';
 }
 
@@ -582,6 +588,7 @@ export async function inspectLiveWorkerBindingsViaApi(params: {
     bindings?: Array<{
       type?: unknown;
       name?: unknown;
+      text?: unknown;
       id?: unknown;
       namespace_id?: unknown;
       database_name?: unknown;
@@ -628,6 +635,12 @@ export async function inspectLiveWorkerBindingsViaApi(params: {
   const secretNames = bindings
     .filter((b) => b?.type === 'secret_text' && typeof b?.name === 'string')
     .map((b) => String(b.name));
+  const plainTextVars: Record<string, string> = {};
+  for (const b of bindings) {
+    if (b?.type === 'plain_text' && typeof b?.name === 'string' && typeof b?.text === 'string') {
+      plainTextVars[b.name] = b.text;
+    }
+  }
 
   return {
     workerExists: true,
@@ -637,6 +650,7 @@ export async function inspectLiveWorkerBindingsViaApi(params: {
       d1Binding && typeof d1Binding.database_name === 'string' ? d1Binding.database_name.trim() : null,
     kvNamespaceId: kvBinding ? String(kvBinding.namespace_id ?? kvBinding.id).trim() : null,
     secretNames,
+    plainTextVars,
     inspectedVia: 'api',
   };
 }
@@ -1322,6 +1336,7 @@ export function autoCreateMissingCloudflareResources(params: {
 }
 
 const OPTIONAL_DEPLOY_SECRET_KEYS = [
+  'ENCRYPTION_KEY_PREVIOUS',
   'RESEND_API_KEY',
   'EMAIL_FROM',
   'EMAIL_WEBHOOK_URL',
@@ -1336,23 +1351,36 @@ const OPTIONAL_DEPLOY_SECRET_KEYS = [
   'AUTH_MICROSOFT_CLIENT_SECRET',
   'GITHUB_INTEGRATION_CLIENT_ID',
   'GITHUB_INTEGRATION_CLIENT_SECRET',
+  'APP_PRIVATE_KEY_GITHUB',
+  'GITHUB_CATALOG_TOKEN',
+  'CLOUDFLARE_TURNSTILE_SECRET_KEY',
   'GEMINI_API_KEY',
+  'CLAREOS_INSTALLATION_SECRET',
+  'CLAREOS_INSTALLATION_VERIFICATION_TOKEN',
 ] as const;
 
 export function planOneClickSecrets(input: {
   env: DeployEnvironment;
   existingSecretNames: string[];
+  existingPlainTextVars?: Record<string, string>;
   envVars: Record<string, string | undefined>;
   appUrlOverride?: string | null;
   deployedWorkerUrl?: string | null;
   allowKeyGeneration: boolean;
 }): { toProvision: PlannedSecretProvision[]; resolvedAppUrl: string | null; errors: string[] } {
-  const present = new Set(input.existingSecretNames);
+  const presentSecrets = new Set(input.existingSecretNames);
+  const presentVars = new Set(Object.keys(input.existingPlainTextVars ?? {}));
+  const isPresentOnCloudflare = (name: string) => presentSecrets.has(name) || presentVars.has(name);
   const toProvision: PlannedSecretProvision[] = [];
   const errors: string[] = [];
 
-  if (!present.has('ENCRYPTION_KEY')) {
-    const suppliedKey = input.envVars.ENCRYPTION_KEY?.trim();
+  const canonical = resolveCanonicalInputsFromEnv(input.envVars);
+  for (const conflict of canonical.aliasConflicts) {
+    errors.push(conflict.message);
+  }
+
+  if (!presentSecrets.has('ENCRYPTION_KEY')) {
+    const suppliedKey = canonical.values.ENCRYPTION_KEY?.value ?? input.envVars.ENCRYPTION_KEY?.trim();
     if (suppliedKey) {
       const check = validateEncryptionKeyMaterial(suppliedKey, { strictProduction: true });
       if (!check.valid) {
@@ -1375,10 +1403,15 @@ export function planOneClickSecrets(input: {
     }
   }
 
-  if (!present.has('SESSION_SECRET')) {
-    const suppliedSession = input.envVars.SESSION_SECRET?.trim();
+  if (!presentSecrets.has('SESSION_SECRET')) {
+    const suppliedSession = canonical.values.SESSION_SECRET?.value ?? input.envVars.SESSION_SECRET?.trim();
     if (suppliedSession) {
-      toProvision.push({ name: 'SESSION_SECRET', value: suppliedSession, source: 'env' });
+      const check = validateConfigEntryValue('SESSION_SECRET', suppliedSession, input.env);
+      if (!check.valid) {
+        errors.push(check.error!);
+      } else {
+        toProvision.push({ name: 'SESSION_SECRET', value: check.normalizedValue!, source: 'env' });
+      }
     } else if (input.allowKeyGeneration) {
       toProvision.push({
         name: 'SESSION_SECRET',
@@ -1388,23 +1421,21 @@ export function planOneClickSecrets(input: {
     }
   }
 
-  const envAppUrl = input.appUrlOverride?.trim() || input.envVars.APP_URL?.trim() || null;
-  const candidateAppUrl = envAppUrl || input.deployedWorkerUrl || null;
-  let resolvedAppUrl: string | null = null;
+  const envAppUrl =
+    input.appUrlOverride?.trim() || canonical.values.APP_URL?.value || input.envVars.APP_URL?.trim() || null;
+  const liveVarAppUrl = input.existingPlainTextVars?.APP_URL?.trim() || null;
+  const candidateAppUrl = envAppUrl || liveVarAppUrl || input.deployedWorkerUrl || null;
+  let resolvedAppUrl: string | null = liveVarAppUrl;
   if (candidateAppUrl) {
-    try {
-      const parsed = new URL(candidateAppUrl);
-      if (input.env === 'production' && parsed.protocol !== 'https:') {
-        errors.push(`[production] APP_URL must use https:// (got ${parsed.protocol}).`);
-      } else if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-        resolvedAppUrl = parsed.origin;
-      }
-    } catch {
-      errors.push(`[${input.env}] Candidate APP_URL is not a valid URL.`);
+    const appUrlCheck = validateConfigEntryValue('APP_URL', candidateAppUrl, input.env);
+    if (!appUrlCheck.valid) {
+      errors.push(appUrlCheck.error!);
+    } else {
+      resolvedAppUrl = appUrlCheck.normalizedValue!;
     }
   }
 
-  if (!present.has('APP_URL')) {
+  if (!isPresentOnCloudflare('APP_URL')) {
     if (resolvedAppUrl) {
       toProvision.push({
         name: 'APP_URL',
@@ -1419,10 +1450,19 @@ export function planOneClickSecrets(input: {
   }
 
   for (const key of OPTIONAL_DEPLOY_SECRET_KEYS) {
-    if (present.has(key)) continue;
-    const val = input.envVars[key]?.trim();
-    if (val) {
-      toProvision.push({ name: key, value: val, source: 'env' });
+    if (isPresentOnCloudflare(key)) continue;
+    const rawVal = canonical.values[key]?.value ?? input.envVars[key]?.trim();
+    if (!rawVal) continue;
+    const manifestEntry = CONFIG_MANIFEST.find((e) => e.workerBindingName === key);
+    if (manifestEntry) {
+      const check = validateConfigEntryValue(key, rawVal, input.env);
+      if (!check.valid) {
+        errors.push(check.error!);
+        continue;
+      }
+      toProvision.push({ name: key, value: check.normalizedValue!, source: 'env' });
+    } else {
+      toProvision.push({ name: key, value: rawVal, source: 'env' });
     }
   }
 
@@ -1522,6 +1562,7 @@ export async function provisionAndVerifyRequiredSecrets(params: {
   deployedWorkerUrl: string | null;
   workerExistedBefore: boolean;
   accountId?: string | null;
+  existingPlainTextVars?: Record<string, string>;
   runCli?: CliRunnerFn;
   runSecretPutCli?: (args: string[], stdinValue: string) => { status: number | null; stdout: string; stderr: string };
   envVars?: Record<string, string | undefined>;
@@ -1547,9 +1588,15 @@ export async function provisionAndVerifyRequiredSecrets(params: {
     );
   }
 
+  const effectivePlainTextVars = {
+    ...(params.resolvedConfig.vars ?? {}),
+    ...(params.existingPlainTextVars ?? {}),
+  };
+
   const plan = planOneClickSecrets({
     env: params.opts.env,
     existingSecretNames: secretList.names,
+    existingPlainTextVars: effectivePlainTextVars,
     envVars,
     appUrlOverride: params.opts.appUrl,
     deployedWorkerUrl: params.deployedWorkerUrl,
@@ -1598,6 +1645,7 @@ export async function provisionAndVerifyRequiredSecrets(params: {
     kvNamespaces: params.kvNamespaces,
     kvTitle: params.opts.kvTitle,
     secretNames: verifiedList.names,
+    plainTextVars: effectivePlainTextVars,
   });
 
   if (!finalCheck.valid) {

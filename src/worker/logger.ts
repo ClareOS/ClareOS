@@ -28,8 +28,12 @@ function extractEnvSecrets(env?: Partial<WorkerEnv>): string[] {
     env.AUTH_GITHUB_CLIENT_SECRET,
     env.AUTH_MICROSOFT_CLIENT_SECRET,
     env.GITHUB_INTEGRATION_CLIENT_SECRET,
+    env.APP_PRIVATE_KEY_GITHUB,
+    env.GITHUB_CATALOG_TOKEN,
     env.GEMINI_API_KEY,
     env.CLOUDFLARE_TURNSTILE_SECRET_KEY,
+    env.CLAREOS_INSTALLATION_SECRET,
+    env.CLAREOS_INSTALLATION_VERIFICATION_TOKEN,
   ];
   const out: string[] = [];
   for (const item of candidates) {

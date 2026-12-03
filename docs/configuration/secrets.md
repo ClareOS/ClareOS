@@ -10,7 +10,7 @@ ClareOS protects three distinct categories of secrets. Keeping them clearly sepa
 | --- | --- | --- |
 | `ENCRYPTION_KEY` | Encrypts all stored tokens and secrets via Web Crypto **AES-256-GCM** | 32-byte random secret (`openssl rand -base64 32`). Required (`>=16` chars) in production. Never commit to Git or place in `wrangler.toml` `[vars]`. |
 | `ENCRYPTION_KEY_PREVIOUS` | Comma-separated older keys accepted for **read-only decryption** during key rotation | Keep old key(s) here while rotating newly written records to `ENCRYPTION_KEY_VERSION="v2"`. |
-| `ENCRYPTION_KEY_VERSION` | Plain version tag (e.g., `v1`, `v2`) | Stored alongside ciphertext to track which key encrypted a record. |
+| `ENCRYPTION_KEY_VERSION` | Plain version tag (e.g., `v1`, `v2`) | Stored alongside ciphertext to track which key encrypted a record; omitted from `wrangler.toml` `[vars]` and preserved via `keep_vars = true`. |
 | `SESSION_SECRET` | HMAC-SHA256 secret | Generated with `openssl rand -base64 32`. |
 
 > **Audit Correction:** Older documentation stated ClareOS silently creates an auto-generated fallback AES key in `APP_KV` in production if `ENCRYPTION_KEY` is missing. In the current codebase (`src/worker/security.ts`), **production runtimes fail closed** unless `ENCRYPTION_KEY` is set explicitly (or both `ALLOW_AUTO_ENCRYPTION_KEY="true"` and an authoritative `DB` binding exist). Always configure an explicit `ENCRYPTION_KEY` in production.
@@ -39,7 +39,8 @@ Every sensitive token or secret stored in D1 is encrypted with `ENCRYPTION_KEY` 
 ## 4. Rotating Secrets Safely
 
 - **Cloudflare Account API Token**: Open **Cloudflare Accounts → Rotate Token** (`PATCH /api/accounts/:id`), paste the new scoped token, and verify health immediately.
-- **Master `ENCRYPTION_KEY`**: Move current key to `ENCRYPTION_KEY_PREVIOUS`, put the new key in `ENCRYPTION_KEY`, increment `ENCRYPTION_KEY_VERSION="v2"`, and restart/redeploy. See [Maintenance & Cleanup](../administration/maintenance.md).
+- **Master `ENCRYPTION_KEY`**: Move current key to `ENCRYPTION_KEY_PREVIOUS`, put the new key in `ENCRYPTION_KEY`, increment `ENCRYPTION_KEY_VERSION="v2"` in the Cloudflare Dashboard or deployment env (`keep_vars = true` preserves it across rebuilds), and restart/redeploy. See [Maintenance & Cleanup](../administration/maintenance.md).
+- **Domain B GitHub App Key (`APP_PRIVATE_KEY_GITHUB`)**: Store only as a Worker Secret / GitHub Environment Secret (never committed or logged; automatically scrubbed by `redactSecrets()` and `extractEnvSecrets()`).
 - **Proxy Gateway JWT Secret**: Use **Rotate JWT Secret** in **Worker Proxy → Mapping Details** to move the active secret to `jwtPreviousSecret` temporarily so both old and new JWTs validate during rollover, then click **Clear Previous Secret**.
 
 ---
