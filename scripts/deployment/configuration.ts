@@ -22,6 +22,7 @@ import {
   fetchRemoteCloudflareInventory,
   inspectLiveWorkerBindingsViaApi,
   listWorkerSecrets,
+  type LiveWorkerBindingState,
   resolveMissingResourceIdsFromRemote,
 } from './resources';
 import {
@@ -214,6 +215,7 @@ export function injectResolvedResourceIdsIntoToml(
     databaseName?: string | null;
     kvNamespaceId?: string | null;
     projectRoot?: string;
+    disableR2?: boolean;
   }
 ): string {
   const lines = rawToml.split(/\r?\n/);
@@ -224,6 +226,7 @@ export function injectResolvedResourceIdsIntoToml(
   let d1IdWritten = false;
   let d1NameWritten = false;
   let kvIdWritten = false;
+  let inDisabledR2Section = false;
 
   const normalizeSectionEnv = (sec: string): DeployEnvironment => {
     if (sec.startsWith('[env.staging') || sec.startsWith('[[env.staging')) return 'staging';
@@ -272,9 +275,25 @@ export function injectResolvedResourceIdsIntoToml(
       currentEnv = normalizeSectionEnv(sec);
       if (sec.includes('d1_databases')) currentSection = 'd1';
       else if (sec.includes('kv_namespaces')) currentSection = 'kv';
+      else if (sec.includes('r2_buckets')) currentSection = 'r2';
       else currentSection = sec;
 
+      inDisabledR2Section = Boolean(ids.disableR2 && currentEnv === env && currentSection === 'r2');
+      if (inDisabledR2Section) {
+        out.push(`# [r2-disabled-fallback] ${line}`);
+        continue;
+      }
+
       out.push(line);
+      continue;
+    }
+
+    if (inDisabledR2Section) {
+      if (trimmed.length > 0 && !trimmed.startsWith('#')) {
+        out.push(`# [r2-disabled-fallback] ${line}`);
+      } else {
+        out.push(line);
+      }
       continue;
     }
 
@@ -329,8 +348,10 @@ export function generateEphemeralWranglerConfig(params: {
   env: DeployEnvironment;
   resolvedConfig: WranglerEnvironmentConfig;
   allEnvs: Record<DeployEnvironment, WranglerEnvironmentConfig>;
+  disableR2?: boolean;
 }): EphemeralWranglerConfigHandle {
   const { wranglerTomlPath, env, resolvedConfig, allEnvs } = params;
+  const disableR2 = params.disableR2 ?? (!resolvedConfig.r2Enabled && Boolean(allEnvs[env]?.r2Enabled));
 
   const updatedEnvs: Record<DeployEnvironment, WranglerEnvironmentConfig> = {
     ...allEnvs,
@@ -356,6 +377,7 @@ export function generateEphemeralWranglerConfig(params: {
         : null,
     kvNamespaceId: resolvedConfig.kvNamespaceId,
     projectRoot: path.dirname(wranglerTomlPath),
+    disableR2,
   });
 
   const tempPath = path.join(
@@ -386,6 +408,7 @@ export interface LiveEnvironmentResolutionDeps {
   fetchFn?: typeof fetch;
   prefetchedAuth?: CloudflareAuthVerificationResult;
   liveWorkerD1BindingId?: string | null;
+  liveWorkerBindingState?: LiveWorkerBindingState;
   prefetchedWorkerExists?: boolean;
   prefetchedSecretNames?: string[];
   prefetchedD1Databases?: CloudflareD1Record[];
@@ -467,7 +490,18 @@ export function resolveAndVerifyLiveEnvironment(
     }
   }
 
+  const resolvedBindingState: LiveWorkerBindingState =
+    deps?.liveWorkerBindingState ??
+    (deps?.liveWorkerD1BindingId
+      ? 'bound'
+      : !workerExistedBefore
+        ? 'not_found'
+        : deps?.prefetchedWorkerExists === undefined && preSecretProbe.ok && preSecretProbe.names.length === 0
+          ? 'unbound'
+          : 'unknown');
+
   const includeR2 = opts.mode !== 'migrate' && opts.mode !== 'prepare';
+  let fallbackR2ToD1 = false;
   let discovery = discoverCloudflareResources({
     config: baseEnvConfig,
     auth,
@@ -475,6 +509,7 @@ export function resolveAndVerifyLiveEnvironment(
     includeR2,
     explicitDatabaseId: opts.databaseId,
     liveWorkerD1BindingId: deps?.liveWorkerD1BindingId,
+    liveWorkerBindingState: resolvedBindingState,
     prefetchedD1Databases: deps?.prefetchedD1Databases,
     prefetchedKvNamespaces: deps?.prefetchedKvNamespaces,
     runCli,
@@ -501,6 +536,13 @@ export function resolveAndVerifyLiveEnvironment(
       throw new Error(decision.errors.join('\n'));
     }
 
+    if (decision.fallbackR2ToD1) {
+      fallbackR2ToD1 = true;
+      console.log(
+        `[resource-resolve] Cloudflare R2 is not enabled on account ${auth.accountId}; activating D1/KV source storage fallback for "${opts.env}".`
+      );
+    }
+
     if (decision.createD1 || decision.createKv || decision.createR2Buckets.length > 0) {
       autoCreateMissingCloudflareResources({
         env: opts.env,
@@ -515,12 +557,25 @@ export function resolveAndVerifyLiveEnvironment(
         config: baseEnvConfig,
         auth,
         kvTitle: opts.kvTitle,
-        includeR2,
+        includeR2: includeR2 && !fallbackR2ToD1,
         explicitDatabaseId: opts.databaseId,
         liveWorkerD1BindingId: deps?.liveWorkerD1BindingId,
+        liveWorkerBindingState: resolvedBindingState,
         runCli,
       });
     }
+  }
+
+  if (fallbackR2ToD1 && discovery.resolvedConfig.r2Enabled) {
+    discovery.resolvedConfig = {
+      ...discovery.resolvedConfig,
+      r2Enabled: false,
+      bucketNames: [],
+    };
+    discovery.r2CapabilityEnabled = false;
+    discovery.r2Buckets = [];
+    discovery.missingR2Buckets = [];
+    discovery.resolvedFromRemote = true;
   }
 
   if (discovery.errors.length > 0) {
@@ -549,6 +604,7 @@ export function resolveAndVerifyLiveEnvironment(
       env: opts.env,
       resolvedConfig: discovery.resolvedConfig,
       allEnvs,
+      disableR2: fallbackR2ToD1,
     });
     console.log(
       `[resource-resolve] Bound Cloudflare resources into ephemeral Wrangler config for "${opts.env}" (canonical wrangler.toml untouched): ` +
@@ -658,6 +714,7 @@ export async function resolveAndVerifyLiveEnvironmentAsync(
   let prefetchedWorkerExists = deps?.prefetchedWorkerExists;
   let prefetchedSecretNames = deps?.prefetchedSecretNames;
   let liveWorkerD1BindingId = deps?.liveWorkerD1BindingId;
+  let liveWorkerBindingState = deps?.liveWorkerBindingState;
   let prefetchedD1Databases = deps?.prefetchedD1Databases;
   let prefetchedKvNamespaces = deps?.prefetchedKvNamespaces;
 
@@ -677,6 +734,7 @@ export async function resolveAndVerifyLiveEnvironmentAsync(
       fetchFn: deps?.fetchFn,
     });
     prefetchedWorkerExists = workerSummary.workerExists;
+    liveWorkerBindingState = liveWorkerBindingState ?? workerSummary.bindingState;
     if (workerSummary.secretNames) {
       prefetchedSecretNames = workerSummary.secretNames;
     }
@@ -705,6 +763,7 @@ export async function resolveAndVerifyLiveEnvironmentAsync(
     prefetchedWorkerExists,
     prefetchedSecretNames,
     liveWorkerD1BindingId,
+    liveWorkerBindingState,
     prefetchedD1Databases,
     prefetchedKvNamespaces,
   });

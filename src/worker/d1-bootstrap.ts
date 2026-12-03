@@ -43,6 +43,27 @@ export const REQUIRED_MIGRATIONS = [
 
 const bootstrapPromises = new WeakMap<object, Promise<void>>();
 
+export class D1SchemaNotReadyError extends Error {
+  public readonly migrationStatus: {
+    required: readonly string[];
+    applied: string[];
+    missing: string[];
+  };
+
+  constructor(
+    message: string,
+    migrationStatus: {
+      required: readonly string[];
+      applied: string[];
+      missing: string[];
+    }
+  ) {
+    super(message);
+    this.name = 'D1SchemaNotReadyError';
+    this.migrationStatus = migrationStatus;
+  }
+}
+
 async function ensureColumnExists(
   db: D1DatabaseLike,
   tableName: string,
@@ -3903,8 +3924,9 @@ async function performBootstrap(
   if (options?.disableRuntimeMutations) {
     const status = await getSchemaMigrationStatus(db);
     if (status.missing.length > 0) {
-      throw new Error(
-        `Runtime migrations are disabled (DISABLE_RUNTIME_MIGRATIONS=true), and database is missing required migrations: ${status.missing.join(', ')}. Run wrangler d1 migrations apply first.`
+      throw new D1SchemaNotReadyError(
+        `Runtime migrations are disabled (DISABLE_RUNTIME_MIGRATIONS=true), and database is missing required migrations: ${status.missing.join(', ')}. Run wrangler d1 migrations apply first.`,
+        status
       );
     }
     return;

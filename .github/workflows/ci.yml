@@ -60,6 +60,12 @@ jobs:
       - name: Build production frontend & Worker bundle artifacts
         run: bun run build
 
+      - name: Verify D1 migration policy & environment isolation (dry-run preflight)
+        run: |
+          bun run deploy -- --env=production --dry-run
+          bun run deploy -- --env=staging --dry-run
+          bun run deploy -- --env=preview --dry-run
+
   security:
     name: CodeQL & Dependency Security Analysis
     runs-on: ubuntu-latest

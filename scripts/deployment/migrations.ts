@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { redactSecrets } from '../../src/worker/crypto';
 import { REQUIRED_MIGRATIONS } from '../../src/worker/d1-bootstrap';
-import type { CliRunnerFn, DeployEnvironment } from './validation';
+import { type CliRunnerFn, defaultRunCli, type DeployEnvironment } from './validation';
 
 export const REQUIRED_CORE_APPLICATION_TABLES = [
   'd1_migrations',
@@ -416,6 +416,148 @@ export function runD1SchemaIntegrityAudit(
     tableColumns,
     foreignKeyViolations: fkRows.length,
   };
+}
+
+export function parseWranglerD1MigrationsListOutput(output: string): {
+  noPending: boolean;
+  pending: string[];
+} {
+  const clean = output.replace(/\u001b\[[0-9;]*m/g, '').trim();
+  if (!clean) {
+    throw new Error('Wrangler `d1 migrations list` returned empty output; refusing to assume migration state.');
+  }
+
+  if (/no migrations to apply/i.test(clean)) {
+    return { noPending: true, pending: [] };
+  }
+
+  const pending: string[] = [];
+  const seen = new Set<string>();
+  for (const match of clean.matchAll(/\b(\d{4}_[A-Za-z0-9_]+\.sql)\b/g)) {
+    const name = match[1];
+    if (!seen.has(name)) {
+      seen.add(name);
+      pending.push(name);
+    }
+  }
+
+  if (pending.length > 0 || /migrations to be applied/i.test(clean)) {
+    return { noPending: pending.length === 0, pending };
+  }
+
+  throw new Error(
+    `Unrecognized output from Wrangler \`d1 migrations list\` (${clean.slice(0, 200)}).`
+  );
+}
+
+export function verifyRemoteD1MigrationsApplied(params: {
+  databaseName: string;
+  env: DeployEnvironment;
+  resolvedConfigPath: string | null;
+  runCli?: CliRunnerFn;
+}): { pending: string[]; verified: boolean } {
+  const runCli = params.runCli ?? defaultRunCli;
+  const envArgs = params.env === 'production' ? [] : ['--env', params.env];
+  const cfgArgs = params.resolvedConfigPath ? ['--config', params.resolvedConfigPath] : [];
+
+  const listRes = runCli('bunx', [
+    '--no-install',
+    'wrangler',
+    'd1',
+    'migrations',
+    'list',
+    params.databaseName,
+    '--remote',
+    ...cfgArgs,
+    ...envArgs,
+  ]);
+  if (listRes.status !== 0) {
+    throw new Error(
+      `Failed to verify remote D1 migrations list on ${params.databaseName} (${redactSecrets((listRes.stderr || listRes.stdout || '').trim())}).`
+    );
+  }
+
+  const listOut = parseWranglerD1MigrationsListOutput(`${listRes.stdout || ''}\n${listRes.stderr || ''}`);
+  if (!listOut.noPending || listOut.pending.length > 0) {
+    throw new Error(
+      `Remote D1 database "${params.databaseName}" has pending migration(s): ${listOut.pending.join(', ')}`
+    );
+  }
+
+  const execBase = [
+    'bunx',
+    '--no-install',
+    'wrangler',
+    'd1',
+    'execute',
+    params.databaseName,
+    '--remote',
+    '--json',
+    '--command',
+    'SELECT name FROM d1_migrations ORDER BY id;',
+    ...cfgArgs,
+    ...envArgs,
+  ];
+
+  const histRes = runCli(execBase[0], execBase.slice(1));
+  if (histRes.status !== 0) {
+    throw new Error(
+      `Failed to query remote d1_migrations history on "${params.databaseName}" (${redactSecrets((histRes.stderr || histRes.stdout || '').trim())}).`
+    );
+  }
+
+  const extractVerifyD1Rows = <T extends Record<string, unknown>>(output: string): T[] => {
+    const parsed = JSON.parse(output.trim()) as unknown;
+    if (!Array.isArray(parsed) || parsed.length === 0) {
+      throw new Error('Wrangler returned an invalid D1 schema-inspection response.');
+    }
+    const rows: T[] = [];
+    for (const item of parsed) {
+      if (
+        typeof item !== 'object' ||
+        item === null ||
+        (item as { success?: unknown }).success === false ||
+        !Array.isArray((item as { results?: unknown }).results)
+      ) {
+        throw new Error('Wrangler returned an unsuccessful or invalid D1 schema-inspection result.');
+      }
+      for (const row of (item as { results: unknown[] }).results) {
+        if (typeof row === 'object' && row !== null) {
+          rows.push(row as T);
+        }
+      }
+    }
+    return rows;
+  };
+
+  const histRows = extractVerifyD1Rows<{ name?: unknown }>(histRes.stdout || '');
+  const appliedSet = new Set(
+    histRows.map((r) => (typeof r.name === 'string' ? r.name : '')).filter((n) => n.length > 0)
+  );
+  const missing = REQUIRED_MIGRATIONS.filter((m) => !appliedSet.has(m));
+  if (missing.length > 0) {
+    throw new Error(
+      `Remote D1 database "${params.databaseName}" is missing ${missing.length} required migration(s): ${missing.join(', ')}`
+    );
+  }
+
+  const failedCmd = execBase.map((arg) =>
+    arg.startsWith('SELECT name FROM d1_migrations')
+      ? "SELECT COUNT(*) AS failed_count FROM _wm_migrations WHERE status = 'failed';"
+      : arg
+  );
+  const failedRes = runCli(failedCmd[0], failedCmd.slice(1));
+  if (failedRes.status === 0 && (failedRes.stdout || '').trim()) {
+    const failedRows = extractVerifyD1Rows<{ failed_count?: unknown }>(failedRes.stdout || '');
+    const failedCount = Number(failedRows?.[0]?.failed_count ?? 0);
+    if (Number.isFinite(failedCount) && failedCount > 0) {
+      throw new Error(
+        `Remote D1 database "${params.databaseName}" has ${failedCount} failed migration record(s) in _wm_migrations.`
+      );
+    }
+  }
+
+  return { pending: [], verified: true };
 }
 
 export function createStage5ProofFile(params: {

@@ -11,20 +11,20 @@ ClareOS cleanly separates building and validating the application from authentic
 1. **Build & Validation (`npm run build`, 100% Account-Independent)**
    - Requires **zero** Cloudflare credentials (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, or Wrangler login are never needed).
    - Runs structural `wrangler.toml` + in-memory local D1 migration execution (`scripts/build-artifacts.ts`), TypeScript strict check (`tsc --noEmit`), Vite production frontend build (`dist/`), offline Worker bundle validation (`wrangler deploy --dry-run` -> `build/worker/cloudflare-entry.js`), and writes `build/artifact-manifest.json`.
-   - Verified automatically on every push/PR by `.github/workflows/ci-build.yml`, `.github/workflows/tests-and-migrations.yml`, and `.github/workflows/deploy.yml` with **zero Cloudflare secrets**.
+   - Verified automatically on every push/PR by `.github/workflows/ci.yml` and `.github/workflows/deploy.yml` with **zero Cloudflare secrets**.
 2. **Deployment (`npm run deploy`, Local & Cloudflare Workers Builds)**
    - Verifies production build artifacts exist (`dist/index.html` and `build/worker/cloudflare-entry.js`).
-   - Authenticates via Cloudflare Workers Builds native Git integration (`WORKERS_CI=1`) or an authorized local Wrangler session (`wrangler login` / token).
-   - Enforces `main`-branch restriction in CI/Workers Builds, verifies account ownership, discovers existing **D1 (`clareos-db`)**, **KV (`clareos-app-kv`)**, and **R2 (`clareos-source-bucket`)** resources, and safely provisions genuinely missing resources only on verified first-time installs (never replacing or resetting an existing production D1 database).
-   - Generates a temporary `0600` Wrangler config in `os.tmpdir()` (never mutating `wrangler.toml`), validates bindings, applies ordered D1 migrations (`migrations/0001_initial.sql` .. `0037_phaseE_integrity_closeout.sql`), verifies complete post-migration `d1_migrations` history & schema tables (Stage 5 proof), deploys the Worker, provisions any missing secrets (`ENCRYPTION_KEY`, `SESSION_SECRET`, `APP_URL`) without overwriting existing keys, and probes `GET /api/health`.
+   - Authenticates via Cloudflare Workers Builds native Git integration (`WORKERS_CI=1`), scoped `CLOUDFLARE_API_TOKEN`, or an authorized local Wrangler session (`wrangler login`).
+   - Enforces `main`-branch restriction in CI/Workers Builds, verifies account ownership, inspects live Worker bindings, and discovers existing **D1 (`clareos-db`)**, **KV (`clareos-app-kv`)**, and **R2 (`clareos-source-bucket`)** resources. When the Worker does not yet exist OR exists without any live `DB` binding (e.g., dashboard stub or partial setup), missing ClareOS resources are provisioned safely. If the live Worker already binds a `DB` database that cannot be resolved in account inventory, deployment fails closed rather than creating a duplicate production database.
+   - Generates a temporary `0600` Wrangler config in `os.tmpdir()` (never mutating `wrangler.toml`), omits `[[r2_buckets]]` automatically in that ephemeral config when R2 is disabled on the account (using D1/KV fallback in `src/worker/source-bucket.ts`), validates bindings, applies ordered D1 migrations (`migrations/0001_initial.sql` .. `0037_phaseE_integrity_closeout.sql`), verifies complete post-migration `d1_migrations` history & schema tables (Stage 5 proof), deploys the Worker, provisions any missing secrets (`ENCRYPTION_KEY`, `SESSION_SECRET`, `APP_URL`) without overwriting existing keys, and probes `GET /api/health`.
 
 ---
 
 ## Option A: Cloudflare Deployment (`npm run build` & `npm run deploy`)
 
 `wrangler.toml` omits static resource IDs (`account_id`, `database_id`, and KV `id`) and uses environment-scoped resource names (`clareos-db`, `clareos-db-staging`, `clareos-db-preview`) so canonical configuration never hardcodes account secrets or UUIDs. At deployment time, `scripts/deploy.ts` (and `scripts/deployment/*`) discovers and verifies resources automatically:
-- **D1 Database** (`DB`) — `npm run deploy` discovers `clareos-db` on the verified Cloudflare account (or safely provisions it on a verified fresh first-time install when the Worker does not already exist), checks pending migrations, applies `migrations/0001_initial.sql` through `0037_phaseE_integrity_closeout.sql`, verifies complete post-migration schema & `d1_migrations` history, and deploys the Worker **only after schema verification passes** (`DISABLE_RUNTIME_MIGRATIONS = "true"` in `wrangler.toml`).
-- **R2 Bucket** (`SOURCE_BUCKET`) — bound for Worker source bundles and revision snapshots (optional; D1/KV fallback active if R2 is disabled).
+- **D1 Database** (`DB`) — `npm run deploy` discovers `clareos-db` on the verified Cloudflare account (or safely provisions it on a verified fresh install or unbound Worker stub), checks pending migrations, applies `migrations/0001_initial.sql` through `0037_phaseE_integrity_closeout.sql`, verifies complete post-migration schema & `d1_migrations` history, and deploys the Worker **only after schema verification passes** (`DISABLE_RUNTIME_MIGRATIONS = "true"` in `wrangler.toml`).
+- **R2 Bucket** (`SOURCE_BUCKET`) — bound for Worker source bundles and revision snapshots (optional; automatically disabled in ephemeral deployment bindings with D1/KV fallback active if R2 is not enabled on the Cloudflare account).
 - **KV Namespace** (`APP_KV`) — bound for temporary OAuth/proxy state caching and rate limiting.
 - **SPA + API Routing** — `[assets]` serves the React dashboard with `run_worker_first = ["/api/*", "/_proxy-gateway/*", "/.well-known/*"]` so API routes, proxy health checks, and domain verification endpoints always execute in the Worker before SPA fallback, and `src/worker/cloudflare-entry.ts` enforces nonce-based CSP/HSTS/clickjacking headers across static and API responses.
 - **Workers Free & Paid Compatible** — `[[queues]]` are disabled by default in `wrangler.toml`; when `DEPLOY_QUEUE` is unbound, ClareOS executes deployments cleanly via `ctx.waitUntil` / inline tasks.
@@ -68,25 +68,24 @@ npm run test
 npm run deploy
 ```
 
-### Deployment concurrency and lock recovery
+### Deployment concurrency, resumable state, and lock recovery
 
-The deployment controller acquires an exclusive local lock before making Cloudflare API calls. It prevents overlapping deployments launched from the same working directory on the same host, and it verifies lock ownership before release.
+- **Isolated Environment Locking**: `scripts/deploy.ts` acquires an exclusive atomic local lock scoped by `(environment, databaseName)` before making Cloudflare API calls, blocking concurrent migrations or deployments targeting the same database while allowing isolated `staging` or `preview` runs.
+- **Safe Stale Lock Recovery**: Lock files store `{ token, pid, hostname, env, databaseKey, createdAt }`. Stale locks whose owning same-host PID has exited (`ESRCH`) or whose TTL (30 minutes) has expired are recovered automatically after verifying token consistency; live active locks and corrupt unreadable locks fail closed and require manual inspection.
+- **Resumable Non-Secret State (`.data/deploy-state-<env>.json`)**: Non-dry-run deployments record milestone progress (`auth_and_discovery`, `migrations`, `verification`, `deploy`, `secrets`, `health`) and non-secret resource identifiers (`accountId`, `databaseId`, `kvNamespaceId`, `deployedUrl`) in `.data/deploy-state-<env>.json` (strictly excluding tokens, `ENCRYPTION_KEY`, and `SESSION_SECRET`) and reconcile saved IDs against live Cloudflare inventory on subsequent runs.
 
-If a process is forcibly terminated, the local lock may remain. Do not delete it merely because it is old. First confirm that no deployment process is active, inspect the PID and creation time in the lock file under the operating system temporary directory, and then remove only that confirmed stale lock. Corrupt locks intentionally fail closed and require operator inspection.
-
-### 3. GitHub Actions Workflows (`ci-build.yml`, `tests-and-migrations.yml`, `deploy.yml`)
+### 3. GitHub Actions Workflows (`ci.yml`, `deploy.yml`)
 
 All GitHub Actions CI workflows run **without** Cloudflare API tokens, Cloudflare account IDs, or GitHub Environment deployment blockers:
 
-- **`.github/workflows/ci-build.yml`**: Runs `bun install --frozen-lockfile`, `bun run lint`, `bun run validate:wrangler`, and `bun run build` with **zero Cloudflare credentials**, producing `dist/`, `build/worker/cloudflare-entry.js`, and `build/artifact-manifest.json`.
-- **`.github/workflows/tests-and-migrations.yml`**: Runs `bun run migrations:check`, `bun run validate:wrangler` (including local in-memory D1 migration execution), `bun run validate:docs`, and `bun run test` with **zero Cloudflare credentials**.
+- **`.github/workflows/ci.yml`**: Runs `bun install --frozen-lockfile`, `bun run lint`, `bun run migrations:check`, `bun run security:scan-history`, `bun run validate:docs`, `bun run test:coverage`, `bun run validate:wrangler`, `bun run build`, and dry-run isolation checks (`bun run deploy -- --env=production|staging|preview --dry-run`) with **zero Cloudflare credentials**, plus CodeQL analysis.
 - **`.github/workflows/deploy.yml`**: Validates `refs/heads/main`, `wrangler.toml` production binding isolation (`clareos` / `clareos-db`), all 37 D1 migrations, unit tests, and `bun run build` without any deployment secrets. Production deployment itself is executed solely by **Cloudflare Workers Builds** (`npm run deploy`) so there are never two competing deployment pipelines.
 
-### 4. Unverified `wrangler deploy` & Pages Bypass Prevention (`scripts/wrangler-build-guard.ts`)
+### 4. Unverified `wrangler deploy`, Cloudflare Dashboard Uploads & Pages Bypass Prevention (`scripts/wrangler-build-guard.ts`)
 
 `wrangler.toml` configures `[build] command = "npm run build:wrangler"`. Before bundling or uploading during a `wrangler deploy` invocation, `scripts/wrangler-build-guard.ts`:
 - **Allows** deployments invoked via `npm run deploy` that arrive with a fresh ephemeral Stage 5 schema-verification proof (`CLAREOS_STAGE5_PROOF_FILE` + `CLAREOS_STAGE5_PROOF_TOKEN` generated after all 37 D1 migrations are verified), or an active `wrangler deploy --dry-run` (`CLAREOS_WRANGLER_DRY_RUN=1`).
-- **Blocks** direct unverified `wrangler deploy` invocations (including Workers Builds jobs misconfigured with bare `wrangler deploy` instead of `npm run deploy`) and Cloudflare Pages builds (`CF_PAGES=1`) so unmigrated Worker code can never ship ahead of D1 schema updates.
+- **Blocks** direct unverified `wrangler deploy` invocations (including Workers Builds jobs misconfigured with bare `wrangler deploy` instead of `npm run deploy`), Cloudflare Dashboard raw bundle uploads without D1 migrations, and Cloudflare Pages builds (`CF_PAGES=1`) so unmigrated Worker code can never ship ahead of D1 schema updates.
 
 ### 5. Deploy via Cloudflare Dashboard Button (Template Forks)
 

@@ -1,4 +1,4 @@
-import { ensureD1SchemaBootstrapped } from './d1-bootstrap';
+import { D1SchemaNotReadyError, ensureD1SchemaBootstrapped } from './d1-bootstrap';
 import { createWorkerApp, handleQueueBatch, handleScheduledSync } from './index';
 import { logWorkerEvent, toSafePublicError } from './logger';
 import { generateCspNonce, injectCspNonceIntoHtml, withSecurityHeaders } from './security-headers';
@@ -35,16 +35,32 @@ export default {
       } catch (err) {
         const requestId = crypto.randomUUID();
         const safeErr = toSafePublicError(err, { requestId, env });
+        const schemaStatus = err instanceof D1SchemaNotReadyError ? err.migrationStatus : null;
+        const migrationBypassDetected = Boolean(
+          schemaStatus && env.DISABLE_RUNTIME_MIGRATIONS === 'true' && schemaStatus.missing.length > 0
+        );
         logWorkerEvent(
           {
             level: 'error',
-            event: 'worker.d1_bootstrap_failed',
+            event: migrationBypassDetected
+              ? 'worker.d1_migration_bypass_detected'
+              : 'worker.d1_bootstrap_failed',
             requestId,
             method: request.method,
             path: url.pathname,
             status: 503,
             code: safeErr.code,
             error: err instanceof Error ? err.message : String(err),
+            details: schemaStatus
+              ? {
+                  environment: env.ENVIRONMENT || 'unknown',
+                  requiredMigrations: schemaStatus.required.length,
+                  appliedMigrations: schemaStatus.applied.length,
+                  missingCount: schemaStatus.missing.length,
+                  missingMigrations: schemaStatus.missing.slice(0, 10),
+                  bypassDetected: migrationBypassDetected,
+                }
+              : undefined,
           },
           env
         );
@@ -55,6 +71,16 @@ export default {
           error: safeErr.error,
           code: safeErr.code,
           requestId,
+          ...(schemaStatus
+            ? {
+                migrationBypassDetected,
+                migrations: {
+                  required: schemaStatus.required.length,
+                  applied: schemaStatus.applied.length,
+                  missingCount: schemaStatus.missing.length,
+                },
+              }
+            : {}),
         });
         return withSecurityHeaders(
           new Response(body, {

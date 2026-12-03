@@ -428,6 +428,91 @@ export function validateDatabaseBindingTarget(
   return { valid: errors.length === 0, errors };
 }
 
+export function assertProductionMigrationPolicy(
+  environments: Record<DeployEnvironment, WranglerEnvironmentConfig>
+): { valid: boolean; errors: string[] } {
+  const errors: string[] = [];
+  const prod = environments.production;
+
+  if (!prod) {
+    errors.push('[production] Missing production configuration in wrangler.toml.');
+    return { valid: false, errors };
+  }
+
+  if (prod.vars.DISABLE_RUNTIME_MIGRATIONS !== 'true') {
+    errors.push(
+      '[production] DISABLE_RUNTIME_MIGRATIONS must be "true" in wrangler.toml so schema mutations never execute inside Worker request handling.'
+    );
+  }
+
+  const isolation = validateEnvironmentIsolation(environments);
+  if (!isolation.valid) {
+    errors.push(...isolation.errors);
+  }
+
+  return { valid: errors.length === 0, errors };
+}
+
+export function validateEnvironmentTargetSafety(
+  target: {
+    env: DeployEnvironment;
+    databaseName: string;
+    kvTitle?: string;
+    databaseId?: string | null;
+  },
+  environments: Record<DeployEnvironment, WranglerEnvironmentConfig>
+): { valid: boolean; errors: string[] } {
+  const errors: string[] = [];
+  const targetCfg = environments[target.env];
+  if (!targetCfg) {
+    return { valid: false, errors: [`Unsupported target environment "${target.env}".`] };
+  }
+
+  if (target.env !== 'production') {
+    const prodDb = environments.production?.databaseName || 'clareos-db';
+    if (target.databaseName === prodDb) {
+      errors.push(
+        `[${target.env}] Environment isolation violation: refusing to target production D1 database "${prodDb}" from "${target.env}".`
+      );
+    }
+    const prodKvCandidates = environments.production
+      ? getKvTitleCandidates(environments.production).map((c) => c.toLowerCase())
+      : ['clareos-app-kv'];
+    if (target.kvTitle && prodKvCandidates.includes(target.kvTitle.toLowerCase())) {
+      errors.push(
+        `[${target.env}] Environment isolation violation: refusing to bind production KV namespace "${target.kvTitle}" in "${target.env}".`
+      );
+    }
+  } else {
+    const nonProdDbs = [
+      environments.staging?.databaseName,
+      environments.preview?.databaseName,
+      'clareos-db-staging',
+      'clareos-db-preview',
+    ].filter((v): v is string => Boolean(v));
+    if (nonProdDbs.includes(target.databaseName) || /-(staging|preview)$/i.test(target.databaseName)) {
+      errors.push(
+        `[production] Environment isolation violation: refusing to target non-production D1 database "${target.databaseName}" in production.`
+      );
+    }
+  }
+
+  const bindingCheck = validateDatabaseBindingTarget(
+    {
+      env: target.env,
+      databaseName: target.databaseName,
+      databaseId: target.databaseId ?? null,
+    },
+    targetCfg,
+    environments
+  );
+  if (!bindingCheck.valid) {
+    errors.push(...bindingCheck.errors);
+  }
+
+  return { valid: errors.length === 0, errors };
+}
+
 export function validateProductionWorkflowAuthorization(
   opts: Pick<DeployCliOptions, 'env' | 'dryRun' | 'mode'>,
   envVars: Record<string, string | undefined> = process.env

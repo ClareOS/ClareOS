@@ -69,10 +69,25 @@ export function validateLiveHealthPayload(
   return { valid: true };
 }
 
+export interface VerifyLiveHealthOptions {
+  retryDelaysMs?: readonly number[];
+  waitMsOverride?: readonly number[];
+  requireHealthy?: boolean;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}
+
 export async function verifyLiveHealthEndpoint(
   baseUrl: string,
-  retryDelaysMs: readonly number[] = [0, 2000, 3500]
+  optionsOrDelays: readonly number[] | VerifyLiveHealthOptions = [0, 2000, 3500]
 ): Promise<void> {
+  const opts: VerifyLiveHealthOptions = Array.isArray(optionsOrDelays)
+    ? { retryDelaysMs: optionsOrDelays }
+    : (optionsOrDelays as VerifyLiveHealthOptions);
+  const retryDelaysMs = opts.waitMsOverride ?? opts.retryDelaysMs ?? [0, 2000, 3500];
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const timeoutMs = opts.timeoutMs ?? 10_000;
+
   const healthUrl = `${baseUrl.replace(/\/+$/, '')}/api/health`;
   let lastStatus = 0;
   let lastDetail = '';
@@ -82,10 +97,17 @@ export async function verifyLiveHealthEndpoint(
       await new Promise((resolve) => setTimeout(resolve, waitMs));
     }
     try {
-      const res = await fetch(healthUrl, { method: 'GET' });
+      const signal =
+        typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+          ? AbortSignal.timeout(timeoutMs)
+          : undefined;
+      const res = await fetchImpl(healthUrl, {
+        method: 'GET',
+        ...(signal ? { signal } : {}),
+      });
       lastStatus = res.status;
+      const body = await res.json().catch(() => null);
       if (res.ok) {
-        const body = await res.json().catch(() => null);
         const check = validateLiveHealthPayload(body);
         if (check.valid) {
           console.log(
@@ -95,9 +117,22 @@ export async function verifyLiveHealthEndpoint(
         }
         lastDetail = `HTTP ${res.status} (${check.reason || 'invalid health payload'})`;
       } else {
+        const payload = body && typeof body === 'object' ? (body as Record<string, unknown>) : null;
+        if (
+          payload?.migrationBypassDetected === true ||
+          payload?.code === 'DATABASE_SCHEMA_NOT_READY' ||
+          payload?.database === 'migrations_pending'
+        ) {
+          throw new Error(
+            `[health-check] Deployment bypass or uninitialized D1 schema detected at ${healthUrl} (HTTP ${res.status}, code=${String(payload.code ?? payload.database ?? 'schema_not_ready')}).`
+          );
+        }
         lastDetail = `HTTP ${res.status}`;
       }
     } catch (err) {
+      if (err instanceof Error && err.message.includes('Deployment bypass or uninitialized D1 schema detected')) {
+        throw err;
+      }
       lastDetail = err instanceof Error ? err.message : String(err);
     }
   }

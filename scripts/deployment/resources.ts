@@ -120,8 +120,11 @@ export interface CloudflareR2Record {
   creation_date?: string;
 }
 
+export type LiveWorkerBindingState = 'bound' | 'unbound' | 'not_found' | 'unknown';
+
 export interface LiveWorkerBindingSummary {
   workerExists: boolean;
+  bindingState: LiveWorkerBindingState;
   d1DatabaseId: string | null;
   d1DatabaseName: string | null;
   kvNamespaceId: string | null;
@@ -144,6 +147,7 @@ export interface ResourceDiscoveryResult {
   missingKvTitle: string | null;
   missingR2Buckets: string[];
   liveWorkerD1BindingId?: string | null;
+  liveWorkerBindingState?: LiveWorkerBindingState;
   reconciledReason?: string | null;
   errors: string[];
 }
@@ -153,6 +157,7 @@ export interface FirstTimeProvisioningDecision {
   createD1: boolean;
   createKv: boolean;
   createR2Buckets: string[];
+  fallbackR2ToD1: boolean;
   errors: string[];
 }
 
@@ -304,49 +309,94 @@ function throwClassifiedInventoryFailure(
   );
 }
 
+interface CloudflareResultInfo {
+  page?: number;
+  per_page?: number;
+  total_pages?: number;
+  count?: number;
+  total_count?: number;
+}
+
 async function fetchCloudflareApiJson<T>(params: {
   url: string;
   apiToken: string;
   fetchFn?: typeof fetch;
   resourceLabel: string;
+  timeoutMs?: number;
+  retryDelaysMs?: readonly number[];
 }): Promise<{
   ok: boolean;
   status: number;
   result?: T;
-  resultInfo?: { page?: number; per_page?: number; total_pages?: number; count?: number };
+  resultInfo?: CloudflareResultInfo;
   errorDetail?: string;
 }> {
   const fetchImpl = params.fetchFn ?? fetch;
-  let response: Response;
-  try {
-    response = await fetchImpl(params.url, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${params.apiToken}`,
-        'Content-Type': 'application/json',
-      },
-    });
-  } catch (err) {
-    const classified = classifyCloudflareError({ err });
-    throw new CloudflareDiscoveryError(
-      classified.code,
-      `Failed to query ${params.resourceLabel} via Cloudflare API (${classified.detail}). Treating resource state as unknown.`
-    );
-  }
+  const timeoutMs = params.timeoutMs ?? 15_000;
+  const retryDelays = params.retryDelaysMs ?? [25, 50];
 
   interface CloudflareApiEnvelope<U> {
     success?: boolean;
     errors?: Array<{ code?: number; message?: string }>;
     result?: U;
-    result_info?: { page?: number; per_page?: number; total_pages?: number; count?: number };
+    result_info?: CloudflareResultInfo;
   }
 
-  let body: CloudflareApiEnvelope<T> | null = null;
-  try {
-    body = (await response.json()) as CloudflareApiEnvelope<T>;
-  } catch {
-    body = null;
+  let lastResponse: Response | null = null;
+  let lastBody: CloudflareApiEnvelope<T> | null = null;
+  let lastJsonMalformed = false;
+
+  for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+    if (attempt > 0) {
+      await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt - 1]));
+    }
+
+    let response: Response;
+    try {
+      const signal =
+        typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+          ? AbortSignal.timeout(timeoutMs)
+          : undefined;
+      response = await fetchImpl(params.url, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${params.apiToken}`,
+          'Content-Type': 'application/json',
+        },
+        ...(signal ? { signal } : {}),
+      });
+    } catch (err) {
+      if (attempt < retryDelays.length) {
+        continue;
+      }
+      const classified = classifyCloudflareError({ err });
+      throw new CloudflareDiscoveryError(
+        classified.code,
+        `Failed to query ${params.resourceLabel} via Cloudflare API (${classified.detail}). Treating resource state as unknown.`
+      );
+    }
+
+    let body: CloudflareApiEnvelope<T> | null = null;
+    let jsonMalformed = false;
+    try {
+      body = (await response.json()) as CloudflareApiEnvelope<T>;
+    } catch {
+      body = null;
+      jsonMalformed = true;
+    }
+
+    lastResponse = response;
+    lastBody = body;
+    lastJsonMalformed = jsonMalformed;
+
+    if ((response.status === 429 || response.status >= 500) && attempt < retryDelays.length) {
+      continue;
+    }
+    break;
   }
+
+  const response = lastResponse!;
+  const body = lastBody;
 
   const errDetail = redactSecrets(
     body?.errors?.map((e) => `${e.message || 'error'}${e.code ? ` [code: ${e.code}]` : ''}`).join('; ') ||
@@ -361,7 +411,7 @@ async function fetchCloudflareApiJson<T>(params: {
     };
   }
 
-  if (!body || body.result === undefined) {
+  if (lastJsonMalformed || !body || body.result === undefined) {
     throw new CloudflareDiscoveryError(
       'MALFORMED_RESPONSE',
       `Cloudflare API returned malformed payload for ${params.resourceLabel}; refusing to assume resource absence.`,
@@ -387,6 +437,9 @@ export async function fetchAccountScopedD1ViaApi(params: {
   let collected: CloudflareD1Record[] = [];
   let page = 1;
   const perPage = 100;
+  let expectedTotalCount: number | undefined;
+  let expectedTotalPages: number | undefined;
+  const maxPages = 20;
 
   while (true) {
     const apiRes = await fetchCloudflareApiJson<Array<{ uuid?: unknown; name?: unknown }>>({
@@ -411,6 +464,27 @@ export async function fetchAccountScopedD1ViaApi(params: {
       );
     }
 
+    if (typeof apiRes.resultInfo?.page === 'number' && apiRes.resultInfo.page !== page) {
+      throw new CloudflareDiscoveryError(
+        'MALFORMED_RESPONSE',
+        `Incomplete paginated Cloudflare D1 response: requested page ${page}, received page ${apiRes.resultInfo.page}.`
+      );
+    }
+
+    if (typeof apiRes.resultInfo?.total_count === 'number') {
+      expectedTotalCount = apiRes.resultInfo.total_count;
+    }
+    const totalPages = apiRes.resultInfo?.total_pages;
+    if (typeof totalPages === 'number') {
+      if (expectedTotalPages !== undefined && totalPages < page && page <= expectedTotalPages) {
+        throw new CloudflareDiscoveryError(
+          'MALFORMED_RESPONSE',
+          `Incomplete paginated Cloudflare D1 response: total_pages shrunk from ${expectedTotalPages} to ${totalPages} at page ${page}.`
+        );
+      }
+      expectedTotalPages = totalPages;
+    }
+
     const pageRecords: CloudflareD1Record[] = apiRes.result
       .filter(
         (item): item is { uuid: string; name: string } =>
@@ -423,16 +497,40 @@ export async function fetchAccountScopedD1ViaApi(params: {
 
     collected = mergeD1Records(collected, pageRecords);
 
-    const totalPages = apiRes.resultInfo?.total_pages;
     if (typeof totalPages === 'number' && page < totalPages) {
+      if (pageRecords.length === 0) {
+        throw new CloudflareDiscoveryError(
+          'MALFORMED_RESPONSE',
+          `Incomplete paginated Cloudflare D1 response: page ${page} of ${totalPages} returned zero records.`
+        );
+      }
+      if (page >= maxPages) {
+        throw new CloudflareDiscoveryError(
+          'MALFORMED_RESPONSE',
+          `Incomplete paginated Cloudflare D1 response: exceeded ${maxPages} pages while total_pages=${totalPages}.`
+        );
+      }
       page += 1;
       continue;
     }
-    if (pageRecords.length >= perPage && totalPages === undefined && page < 20) {
+    if (pageRecords.length >= perPage && totalPages === undefined) {
+      if (page >= maxPages) {
+        throw new CloudflareDiscoveryError(
+          'MALFORMED_RESPONSE',
+          `Incomplete paginated Cloudflare D1 response: exceeded ${maxPages} pages without total_pages metadata.`
+        );
+      }
       page += 1;
       continue;
     }
     break;
+  }
+
+  if (typeof expectedTotalCount === 'number' && collected.length < expectedTotalCount) {
+    throw new CloudflareDiscoveryError(
+      'MALFORMED_RESPONSE',
+      `Incomplete paginated Cloudflare D1 response: received ${collected.length} of ${expectedTotalCount} total databases.`
+    );
   }
 
   const directLookups = [params.targetDatabaseId, params.targetDatabaseName].filter(
@@ -502,6 +600,7 @@ export async function inspectLiveWorkerBindingsViaApi(params: {
     if (classified.code === 'NOT_FOUND') {
       return {
         workerExists: false,
+        bindingState: 'not_found',
         d1DatabaseId: null,
         d1DatabaseName: null,
         kvNamespaceId: null,
@@ -531,6 +630,7 @@ export async function inspectLiveWorkerBindingsViaApi(params: {
 
   return {
     workerExists: true,
+    bindingState: d1Binding ? 'bound' : 'unbound',
     d1DatabaseId: d1Binding ? String(d1Binding.id).trim() : null,
     d1DatabaseName:
       d1Binding && typeof d1Binding.database_name === 'string' ? d1Binding.database_name.trim() : null,
@@ -548,6 +648,9 @@ export async function fetchAccountScopedKvViaApi(params: {
   const records: CloudflareKvRecord[] = [];
   let page = 1;
   const perPage = 100;
+  let expectedTotalCount: number | undefined;
+  let expectedTotalPages: number | undefined;
+  const maxPages = 20;
 
   while (true) {
     const res = await fetchCloudflareApiJson<Array<{ id?: unknown; title?: unknown }>>({
@@ -572,22 +675,67 @@ export async function fetchAccountScopedKvViaApi(params: {
       );
     }
 
+    if (typeof res.resultInfo?.page === 'number' && res.resultInfo.page !== page) {
+      throw new CloudflareDiscoveryError(
+        'MALFORMED_RESPONSE',
+        `Incomplete paginated Cloudflare KV response: requested page ${page}, received page ${res.resultInfo.page}.`
+      );
+    }
+
+    if (typeof res.resultInfo?.total_count === 'number') {
+      expectedTotalCount = res.resultInfo.total_count;
+    }
+    const totalPages = res.resultInfo?.total_pages;
+    if (typeof totalPages === 'number') {
+      if (expectedTotalPages !== undefined && totalPages < page && page <= expectedTotalPages) {
+        throw new CloudflareDiscoveryError(
+          'MALFORMED_RESPONSE',
+          `Incomplete paginated Cloudflare KV response: total_pages shrunk from ${expectedTotalPages} to ${totalPages} at page ${page}.`
+        );
+      }
+      expectedTotalPages = totalPages;
+    }
+
     for (const item of res.result) {
       if (typeof item?.id === 'string' && item.id.trim() && typeof item?.title === 'string') {
         records.push({ id: item.id.trim(), title: item.title.trim() });
       }
     }
 
-    const totalPages = res.resultInfo?.total_pages;
     if (typeof totalPages === 'number' && page < totalPages) {
+      if (res.result.length === 0) {
+        throw new CloudflareDiscoveryError(
+          'MALFORMED_RESPONSE',
+          `Incomplete paginated Cloudflare KV response: page ${page} of ${totalPages} returned zero records.`
+        );
+      }
+      if (page >= maxPages) {
+        throw new CloudflareDiscoveryError(
+          'MALFORMED_RESPONSE',
+          `Incomplete paginated Cloudflare KV response: exceeded ${maxPages} pages while total_pages=${totalPages}.`
+        );
+      }
       page += 1;
       continue;
     }
-    if (res.result.length >= perPage && totalPages === undefined && page < 20) {
+    if (res.result.length >= perPage && totalPages === undefined) {
+      if (page >= maxPages) {
+        throw new CloudflareDiscoveryError(
+          'MALFORMED_RESPONSE',
+          `Incomplete paginated Cloudflare KV response: exceeded ${maxPages} pages without total_pages metadata.`
+        );
+      }
       page += 1;
       continue;
     }
     break;
+  }
+
+  if (typeof expectedTotalCount === 'number' && records.length < expectedTotalCount) {
+    throw new CloudflareDiscoveryError(
+      'MALFORMED_RESPONSE',
+      `Incomplete paginated Cloudflare KV response: received ${records.length} of ${expectedTotalCount} total namespaces.`
+    );
   }
 
   return records;
@@ -916,6 +1064,7 @@ export function discoverCloudflareResources(options: {
   includeR2?: boolean;
   explicitDatabaseId?: string | null;
   liveWorkerD1BindingId?: string | null;
+  liveWorkerBindingState?: LiveWorkerBindingState;
   prefetchedD1Databases?: CloudflareD1Record[];
   prefetchedKvNamespaces?: CloudflareKvRecord[];
   runCli?: CliRunnerFn;
@@ -959,6 +1108,10 @@ export function discoverCloudflareResources(options: {
       ? options.config.bucketNames.filter((name) => !r2Inventory!.buckets.some((b) => b.name === name))
       : [];
 
+  const liveWorkerBindingState: LiveWorkerBindingState =
+    options.liveWorkerBindingState ??
+    (options.liveWorkerD1BindingId ? 'bound' : 'unknown');
+
   return {
     verifiedAccountId: options.auth.accountId,
     auth: options.auth,
@@ -974,6 +1127,7 @@ export function discoverCloudflareResources(options: {
     missingKvTitle: resolved.missingKvTitle,
     missingR2Buckets,
     liveWorkerD1BindingId: options.liveWorkerD1BindingId ?? null,
+    liveWorkerBindingState,
     reconciledReason: resolved.reconciledReason,
     errors: resolved.errors,
   };
@@ -998,10 +1152,15 @@ export function evaluateFirstTimeProvisioningSafety(params: {
     errors.push(...nonMissingErrors);
   }
 
+  let fallbackR2ToD1 = false;
   if (discovery.r2CapabilityEnabled === false && discovery.resolvedConfig.r2Enabled) {
-    errors.push(
-      `[${env}] Cloudflare R2 is not enabled on account ${discovery.verifiedAccountId} (${redactSecrets(discovery.r2Error || 'enable R2 in the Cloudflare Dashboard or remove [[r2_buckets]] from wrangler.toml')}).`
-    );
+    if (autoCreate && (mode === 'install' || mode === 'upgrade' || mode === 'repair')) {
+      fallbackR2ToD1 = true;
+    } else {
+      errors.push(
+        `[${env}] Cloudflare R2 is not enabled on account ${discovery.verifiedAccountId} (${redactSecrets(discovery.r2Error || 'enable R2 in the Cloudflare Dashboard or remove [[r2_buckets]] from wrangler.toml')}).`
+      );
+    }
   }
 
   let createD1 = false;
@@ -1013,21 +1172,29 @@ export function evaluateFirstTimeProvisioningSafety(params: {
       discovery.d1Databases.length > 0
         ? discovery.d1Databases.map((d) => `${d.name} (${d.uuid})`).join(', ')
         : 'none';
+    const bindingState =
+      discovery.liveWorkerBindingState ??
+      (discovery.liveWorkerD1BindingId ? 'bound' : 'unknown');
+
     if (!autoCreate) {
       errors.push(
         `[${env}] Refusing to automatically create or replace ${env === 'production' ? 'production ' : ''}D1 database "${discovery.missingD1Name}" because --no-auto-create is active. Verify CLOUDFLARE_ACCOUNT_ID (${discovery.verifiedAccountId}) and existing D1 databases via \`wrangler d1 list\` (visible: ${visibleDbs}).`
       );
-    } else if (mode !== 'install') {
+    } else if (mode !== 'install' && mode !== 'repair') {
       errors.push(
-        `[${env}] Refusing to automatically create D1 database "${discovery.missingD1Name}" in "${mode}" mode. Automatic first-time D1 provisioning is restricted to fresh installation.`
-      );
-    } else if (env === 'production' && workerExistedBefore) {
-      errors.push(
-        `[production] Worker "${discovery.resolvedConfig.workerName || 'clareos'}" already exists on Cloudflare account ${discovery.verifiedAccountId}, yet D1 database "${discovery.missingD1Name}" was not found. Refusing to create a replacement production database. Diagnostics: authSource=${discovery.auth.authSource}, liveWorkerDB=${discovery.liveWorkerD1BindingId || 'unbound'}, accountD1Databases=[${visibleDbs}]. Verify that the Workers Builds / token account matches your production database account and has D1:Read permission, or pass --db-id=<uuid> if the production database uses a custom name.`
+        `[${env}] Refusing to automatically create D1 database "${discovery.missingD1Name}" in "${mode}" mode. Automatic D1 provisioning is restricted to install/repair deployments.`
       );
     } else if (!discovery.d1InventoryVerified) {
       errors.push(
         `[${env}] Refusing to provision D1 database "${discovery.missingD1Name}" without a verified remote D1 inventory response.`
+      );
+    } else if (env === 'production' && workerExistedBefore && bindingState === 'unbound') {
+      // Worker exists on the account WITHOUT a live DB binding (incomplete install / dashboard-created stub
+      // or unrelated D1 databases only): safe to provision ClareOS D1 and reconcile bindings cleanly.
+      createD1 = true;
+    } else if (env === 'production' && workerExistedBefore) {
+      errors.push(
+        `[production] Worker "${discovery.resolvedConfig.workerName || 'clareos'}" already exists on Cloudflare account ${discovery.verifiedAccountId}, yet D1 database "${discovery.missingD1Name}" was not found. Refusing to create a replacement production database. Diagnostics: authSource=${discovery.auth.authSource}, bindingState=${bindingState}, liveWorkerDB=${discovery.liveWorkerD1BindingId || 'unbound'}, accountD1Databases=[${visibleDbs}]. Verify that the Workers Builds / token account matches your production database account and has D1:Read permission, or pass --db-id=<uuid> if the production database uses a custom name.`
       );
     } else {
       createD1 = true;
@@ -1044,7 +1211,7 @@ export function evaluateFirstTimeProvisioningSafety(params: {
     }
   }
 
-  if (discovery.missingR2Buckets.length > 0) {
+  if (discovery.missingR2Buckets.length > 0 && !fallbackR2ToD1) {
     if (!autoCreate || mode === 'migrate' || mode === 'prepare') {
       for (const bucketName of discovery.missingR2Buckets) {
         errors.push(
@@ -1061,6 +1228,7 @@ export function evaluateFirstTimeProvisioningSafety(params: {
     createD1,
     createKv,
     createR2Buckets,
+    fallbackR2ToD1,
     errors,
   };
 }

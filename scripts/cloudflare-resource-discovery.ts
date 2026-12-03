@@ -27,6 +27,7 @@ export {
   type CloudflareKvRecord,
   type CloudflareR2Record,
   type FirstTimeProvisioningDecision,
+  type LiveWorkerBindingState,
   type LiveWorkerBindingSummary,
   type ResourceDiscoveryResult,
   classifyCloudflareError,

@@ -251,6 +251,80 @@ export function verifyCloudflareAuthentication(options?: {
   };
 }
 
+export function fetchWhoAmIInfo(
+  runCli: CliRunnerFn = defaultRunCli
+): {
+  loggedIn: boolean;
+  authType: string | null;
+  email: string | null;
+  accounts: CloudflareAccountSummary[];
+  accountIds: string[];
+  tokenPermissions: string[];
+} {
+  let res = runCli('bunx', ['--no-install', 'wrangler', 'whoami', '--json']);
+  let output = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
+
+  if (res.status !== 0 && /unknown argument|unknown option/i.test(output)) {
+    res = runCli('bunx', ['--no-install', 'wrangler', 'whoami']);
+    output = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
+  }
+
+  if (res.status !== 0) {
+    const cleanErr = redactSecrets(output);
+    throw new Error(
+      `Cloudflare Wrangler authentication verification failed (${cleanErr || 'exit code non-zero'}). Connect Git in Cloudflare Workers Builds or run \`wrangler login\`.`
+    );
+  }
+
+  const trimmed = (res.stdout || '').trim();
+  const jsonStart = trimmed.indexOf('{');
+  if (jsonStart >= 0) {
+    let parsed: {
+      loggedIn?: unknown;
+      authType?: unknown;
+      email?: unknown;
+      accounts?: Array<{ id?: unknown; name?: unknown }>;
+      tokenPermissions?: unknown;
+    };
+    try {
+      parsed = JSON.parse(trimmed.slice(jsonStart)) as typeof parsed;
+    } catch {
+      throw new Error('Wrangler whoami returned malformed JSON; refusing to continue.');
+    }
+    if (parsed.loggedIn === false) {
+      throw new Error('Cloudflare session is not authenticated (loggedIn=false).');
+    }
+    const details = parseWranglerWhoAmIDetails(trimmed);
+    if (details.accountIds.length === 0) {
+      throw new Error('Cloudflare session is not authenticated (no Cloudflare Account ID returned).');
+    }
+    return {
+      loggedIn: true,
+      authType: details.authType,
+      email: details.email,
+      accounts: details.accounts,
+      accountIds: details.accountIds,
+      tokenPermissions: details.tokenPermissions,
+    };
+  }
+
+  const details = parseWranglerWhoAmIDetails(output);
+  if (details.accountIds.length === 0) {
+    throw new Error(
+      'Wrangler whoami returned malformed JSON or no verifiable Cloudflare Account ID; refusing to continue.'
+    );
+  }
+
+  return {
+    loggedIn: true,
+    authType: details.authType,
+    email: details.email,
+    accounts: details.accounts,
+    accountIds: details.accountIds,
+    tokenPermissions: details.tokenPermissions,
+  };
+}
+
 export function verifyAuthenticatedCloudflareAccount(
   expectedAccountId?: string | null,
   runCli: CliRunnerFn = defaultRunCli
@@ -262,26 +336,12 @@ export async function verifyTokenAccountConsistencyViaApi(params: {
   accountId: string;
   apiToken: string;
   fetchFn?: typeof fetch;
+  timeoutMs?: number;
+  retryDelaysMs?: readonly number[];
 }): Promise<{ verified: boolean; accountName?: string }> {
   const fetchImpl = params.fetchFn ?? fetch;
-  let response: Response;
-  try {
-    response = await fetchImpl(
-      `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(params.accountId)}`,
-      {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${params.apiToken}`,
-          'Content-Type': 'application/json',
-        },
-      }
-    );
-  } catch (err) {
-    const detail = redactSecrets(err instanceof Error ? err.message : String(err));
-    throw new Error(
-      `Cloudflare API network failure while verifying account ownership (${detail || 'request failed'}). Treating account state as unknown.`
-    );
-  }
+  const timeoutMs = params.timeoutMs ?? 15_000;
+  const retryDelays = params.retryDelaysMs ?? [25, 50];
 
   interface CloudflareAccountEnvelope {
     success?: boolean;
@@ -289,12 +349,57 @@ export async function verifyTokenAccountConsistencyViaApi(params: {
     result?: { id?: string; name?: string };
   }
 
-  let body: CloudflareAccountEnvelope | null = null;
-  try {
-    body = (await response.json()) as CloudflareAccountEnvelope;
-  } catch {
-    body = null;
+  let lastResponse: Response | null = null;
+  let lastBody: CloudflareAccountEnvelope | null = null;
+
+  for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+    if (attempt > 0) {
+      await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt - 1]));
+    }
+    let response: Response;
+    try {
+      const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+        ? AbortSignal.timeout(timeoutMs)
+        : undefined;
+      response = await fetchImpl(
+        `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(params.accountId)}`,
+        {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${params.apiToken}`,
+            'Content-Type': 'application/json',
+          },
+          ...(signal ? { signal } : {}),
+        }
+      );
+    } catch (err) {
+      if (attempt < retryDelays.length) {
+        continue;
+      }
+      const detail = redactSecrets(err instanceof Error ? err.message : String(err));
+      throw new Error(
+        `Cloudflare API network failure while verifying account ownership (${detail || 'request failed'}). Treating account state as unknown.`
+      );
+    }
+
+    let body: CloudflareAccountEnvelope | null = null;
+    try {
+      body = (await response.json()) as CloudflareAccountEnvelope;
+    } catch {
+      body = null;
+    }
+
+    lastResponse = response;
+    lastBody = body;
+
+    if ((response.status === 429 || response.status >= 500) && attempt < retryDelays.length) {
+      continue;
+    }
+    break;
   }
+
+  const response = lastResponse!;
+  const body = lastBody;
 
   const errSummary = redactSecrets(
     body?.errors?.map((e) => `${e.message || 'error'}${e.code ? ` [code: ${e.code}]` : ''}`).join('; ') ||

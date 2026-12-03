@@ -67,6 +67,17 @@ Resolve issues when validating projects, uploading ZIP source archives, running 
 
 ---
 
+## D1 Schema Not Ready / Migration Bypass Detected (`503 DATABASE_SCHEMA_NOT_READY`)
+
+- **Symptom**: `/api/health` or `/api/auth/register` returns HTTP `503` with `code: "DATABASE_SCHEMA_NOT_READY"`, `migrationBypassDetected: true`, and `"Database schema is not initialized or migrations are pending. Apply D1 migrations and retry."`.
+- **Cause**: `wrangler.toml` enforces `DISABLE_RUNTIME_MIGRATIONS = "true"` so Worker requests fail closed instead of running concurrent DDL. Deploying via raw Cloudflare Dashboard bundle uploads, misconfigured Workers Builds (`npm run build` + bare `wrangler deploy`), or bypassing the deployment controller skips `wrangler d1 migrations apply`.
+- **Resolution**:
+  1. Run dry-run preflight checks (`npm run deploy -- --env=production --dry-run`).
+  2. Build and deploy through the unified controller (`npm run build && npm run deploy`), or apply only migrations cleanly via `npm run deploy -- --mode=migrate` (`--env=staging` for `clareos-db-staging`, `--env=preview` for `clareos-db-preview`).
+  3. Confirm Stage 5 verification passes and `GET /api/health` returns HTTP `200` with `database: "ready"`.
+
+---
+
 ## Related Guides
 
 - [Deploy a Worker Tutorial](../tutorials/deploy-worker.md)

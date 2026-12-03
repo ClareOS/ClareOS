@@ -22,6 +22,7 @@ Start here if something in ClareOS fails unexpectedly. Match your symptom below 
 | Forgot Password returns `503` | Neither `RESEND_API_KEY` nor `EMAIL_WEBHOOK_URL` is configured | [Configuration & Startup Errors](./configuration-errors.md#outbound-email-returns-503) |
 | AI Studio Assistant returns `503` / disabled error | `GEMINI_API_KEY` is not configured on the server | [AI Features Guide](../user-guide/ai-features.md) |
 | D1/R2/KV/Worker API calls fail on Cloudflare | Missing API Token permissions or expired token | [Cloudflare API Errors](./cloudflare-errors.md) |
+| HTTP `503 DATABASE_SCHEMA_NOT_READY`: `Database schema is not initialized or migrations are pending` | Worker deployed without applying D1 migrations via `npm run deploy` (`DISABLE_RUNTIME_MIGRATIONS="true"`) | [Deployment Errors](./deployment-errors.md#d1-schema-not-ready--migration-bypass-detected-503-database_schema_not_ready) |
 
 ---
 

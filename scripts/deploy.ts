@@ -27,8 +27,18 @@ import {
 } from './deployment/migrations';
 import { provisionAndVerifyRequiredSecrets } from './deployment/resources';
 import {
+  createInitialDeploymentState,
+  type DeploymentStateRecord,
+  type DeployStepKey,
+  getDeployStateFilePath,
+  loadDeploymentState,
+  reconcileDeploymentStateWithLive,
+  saveDeploymentState,
+} from './deployment/state';
+import {
   type CliRunnerFn,
   type DeployCliOptions,
+  type DeployEnvironment,
   type DeployPlanStep,
   type DeployStageStatuses,
   parseDeployArgs,
@@ -392,6 +402,7 @@ export async function executeDeployPlan(params: {
   provisionSecretsFn?: typeof provisionAndVerifyRequiredSecrets;
   verifyHealthFn?: (baseUrl: string) => Promise<void>;
   envVars?: Record<string, string | undefined>;
+  stateFilePath?: string;
 }): Promise<DeployExecutionResult> {
   const { opts, plan, targetEnvConfig, resolveEnvironmentFn, runCli } = params;
   const envVars = params.envVars ?? process.env;
@@ -412,6 +423,35 @@ export async function executeDeployPlan(params: {
     healthCheck: opts.dryRun || !plan.some((s) => s.id === 'deploy-worker') ? 'skipped' : 'pending',
   };
 
+  const statePath = !opts.dryRun ? params.stateFilePath : undefined;
+  const priorState = statePath ? loadDeploymentState(statePath) : null;
+  const stateRecord: DeploymentStateRecord =
+    priorState && priorState.env === opts.env
+      ? {
+          ...priorState,
+          workerName: targetEnvConfig.workerName || priorState.workerName,
+          databaseName: targetEnvConfig.databaseName || opts.databaseName,
+          lastError: null,
+        }
+      : createInitialDeploymentState({
+          env: opts.env,
+          workerName: targetEnvConfig.workerName,
+          databaseName: opts.databaseName,
+        });
+
+  const recordMilestone = (step: DeployStepKey, errorMsg?: string | null) => {
+    stateRecord.lastStep = step;
+    if (errorMsg) {
+      stateRecord.lastError = errorMsg;
+    } else if (!stateRecord.completedSteps.includes(step)) {
+      stateRecord.completedSteps.push(step);
+      stateRecord.lastError = null;
+    }
+    if (statePath) {
+      saveDeploymentState(statePath, stateRecord);
+    }
+  };
+
   let liveContext:
     | (Omit<ReturnType<typeof resolveAndVerifyLiveEnvironment>, 'auth'> & { auth?: CloudflareAuthVerificationResult })
     | null = null;
@@ -421,14 +461,41 @@ export async function executeDeployPlan(params: {
   let stage5ProofPath: string | null = null;
 
   try {
-    for (const step of plan) {
+    for (let idx = 0; idx < plan.length; idx++) {
+      const step = plan[idx];
       if (step.id === 'inspect-secrets' && !opts.dryRun) {
-        console.log(`\n==> [${step.id}] ${step.label}`);
+        console.log(`\n==> [${idx + 1}/${plan.length}] [${step.id}] ${step.label}`);
         try {
           liveContext = await resolveEnvironmentFn();
           stages.authAndDiscovery = 'passed';
+
+          if (statePath && liveContext.auth?.accountId) {
+            const reconciliation = reconcileDeploymentStateWithLive(priorState, {
+              env: opts.env,
+              accountId: liveContext.auth.accountId,
+              d1Databases: liveContext.d1Databases,
+              kvNamespaces: liveContext.kvNamespaces,
+            });
+            if (reconciliation.discardedReason) {
+              console.log(`[deploy-state] Discarded stale saved state: ${reconciliation.discardedReason}`);
+              stateRecord.completedSteps = [];
+            } else if (reconciliation.resumed && priorState?.lastStep) {
+              console.log(
+                `[deploy-state] Reconciled prior deployment state (lastStep=${priorState.lastStep}, D1=${reconciliation.verifiedDatabaseId || 'pending'}).`
+              );
+            }
+          }
+
+          stateRecord.accountId = liveContext.auth?.accountId ?? stateRecord.accountId;
+          stateRecord.workerName = liveContext.resolvedConfig.workerName ?? stateRecord.workerName;
+          stateRecord.databaseName = liveContext.resolvedConfig.databaseName ?? stateRecord.databaseName;
+          stateRecord.databaseId = liveContext.resolvedConfig.databaseId ?? stateRecord.databaseId;
+          stateRecord.kvNamespaceId = liveContext.resolvedConfig.kvNamespaceId ?? stateRecord.kvNamespaceId;
+          stateRecord.r2FallbackActive = !liveContext.resolvedConfig.r2Enabled;
+          recordMilestone('auth_and_discovery');
         } catch (err) {
           stages.authAndDiscovery = 'failed';
+          recordMilestone('auth_and_discovery', err instanceof Error ? err.message : String(err));
           throw err;
         }
         continue;
@@ -481,10 +548,12 @@ export async function executeDeployPlan(params: {
         );
         if (step.id === 'apply-d1-migrations' && !opts.dryRun) {
           stages.migrations = 'passed';
+          recordMilestone('migrations');
         }
         if (stepRes.stage5Verified) {
           stage5Proof = stepRes.stage5Verified;
           stages.stage5SchemaVerification = 'passed';
+          recordMilestone('verification');
         }
         if (step.id === 'deploy-worker' && !opts.dryRun) {
           stages.workerDeploy = 'passed';
@@ -492,16 +561,25 @@ export async function executeDeployPlan(params: {
             stepRes.output,
             liveContext?.resolvedConfig.workerName ?? targetEnvConfig.workerName
           );
+          if (deployedWorkerUrl) {
+            stateRecord.deployedUrl = deployedWorkerUrl;
+          }
+          recordMilestone('deploy');
         }
       } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
         if (step.id === 'wrangler-whoami') {
           stages.authAndDiscovery = 'failed';
+          recordMilestone('auth_and_discovery', msg);
         } else if (step.id === 'apply-d1-migrations' || step.id === 'check-pending-migrations') {
           stages.migrations = 'failed';
+          recordMilestone('migrations', msg);
         } else if (step.id === 'verify-d1-schema-post-migration') {
           stages.stage5SchemaVerification = 'failed';
+          recordMilestone('verification', msg);
         } else if (step.id === 'deploy-worker') {
           stages.workerDeploy = 'failed';
+          recordMilestone('deploy', msg);
         }
         throw err;
       }
@@ -524,8 +602,10 @@ export async function executeDeployPlan(params: {
             envVars,
           });
           stages.secretProvisioning = 'passed';
+          recordMilestone('secrets');
         } catch (err) {
           stages.secretProvisioning = 'failed';
+          recordMilestone('secrets', err instanceof Error ? err.message : String(err));
           throw err;
         }
       }
@@ -537,21 +617,27 @@ export async function executeDeployPlan(params: {
         deployedWorkerUrl;
       if (!verifiedUrl) {
         stages.healthCheck = 'failed';
-        throw new Error(
-          '[health-check] Cannot determine a verified deployment URL. Set APP_URL or ensure Wrangler reports the deployed *.workers.dev URL.'
-        );
+        const msg =
+          '[health-check] Cannot determine a verified deployment URL. Set APP_URL or ensure Wrangler reports the deployed *.workers.dev URL.';
+        recordMilestone('health', msg);
+        throw new Error(msg);
       }
       if (opts.env === 'production' && new URL(verifiedUrl).protocol !== 'https:') {
         stages.healthCheck = 'failed';
-        throw new Error('[health-check] Production health-check URL must use HTTPS.');
+        const msg = '[health-check] Production health-check URL must use HTTPS.';
+        recordMilestone('health', msg);
+        throw new Error(msg);
       }
       stages.healthCheck = 'pending';
       try {
         await verifyHealthFn(verifiedUrl);
         stages.healthCheck = 'passed';
         verifiedHealthUrl = verifiedUrl;
+        stateRecord.deployedUrl = verifiedHealthUrl;
+        recordMilestone('health');
       } catch (err) {
         stages.healthCheck = 'failed';
+        recordMilestone('health', err instanceof Error ? err.message : String(err));
         throw err;
       }
     }
@@ -582,22 +668,63 @@ export async function executeDeployPlan(params: {
   };
 }
 
-export interface DeployLockHandle {
+export interface DeployLockMetadata {
   path: string;
   token: string;
+  env: DeployEnvironment;
+  databaseKey: string;
 }
 
-export function acquireDeployLock(rootDir: string = process.cwd()): DeployLockHandle {
-  const key = crypto.createHash('sha256').update(path.resolve(rootDir)).digest('hex').slice(0, 16);
-  const lockPath = path.join(os.tmpdir(), `clareos-deploy-${key}.lock`);
+export type DeployLockHandle = (() => void) & DeployLockMetadata;
+
+export interface AcquireDeployLockOptions {
+  rootDir?: string;
+  env?: DeployEnvironment;
+  databaseKey?: string;
+  lockDir?: string;
+  ttlMs?: number;
+}
+
+function isProcessAliveOnSameHost(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+export function acquireDeployLock(
+  rootDirOrOptions: string | AcquireDeployLockOptions = process.cwd()
+): DeployLockHandle {
+  const opts: AcquireDeployLockOptions =
+    typeof rootDirOrOptions === 'string' ? { rootDir: rootDirOrOptions } : rootDirOrOptions;
+  const env: DeployEnvironment = opts.env ?? 'production';
+  const databaseKey = opts.databaseKey?.trim() || (env === 'production' ? 'clareos-db' : `clareos-db-${env}`);
+  const rootDir = path.resolve(opts.rootDir ?? process.cwd());
+  const lockDir = opts.lockDir ? path.resolve(opts.lockDir) : os.tmpdir();
+  const ttlMs = opts.ttlMs ?? 30 * 60 * 1000;
+
+  fs.mkdirSync(lockDir, { recursive: true });
+  const key = crypto
+    .createHash('sha256')
+    .update(`${opts.lockDir ? 'scoped' : rootDir}:${env}:${databaseKey}`)
+    .digest('hex')
+    .slice(0, 16);
+  const lockPath = path.join(lockDir, `clareos-deploy-${env}-${key}.lock`);
   const token = crypto.randomUUID();
   const payload = JSON.stringify({
     token,
     pid: process.pid,
+    hostname: os.hostname(),
+    env,
+    databaseKey,
     createdAt: new Date().toISOString(),
-    cwd: path.resolve(rootDir),
+    cwd: rootDir,
   });
-  try {
+
+  const tryCreateExclusive = (): void => {
     const fd = fs.openSync(lockPath, 'wx', 0o600);
     try {
       fs.writeFileSync(fd, payload, 'utf8');
@@ -605,25 +732,76 @@ export function acquireDeployLock(rootDir: string = process.cwd()): DeployLockHa
     } finally {
       fs.closeSync(fd);
     }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+  };
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      tryCreateExclusive();
+      const metadata: DeployLockMetadata = { path: lockPath, token, env, databaseKey };
+      const releaseFn = (() => {
+        releaseDeployLock(metadata);
+      }) as DeployLockHandle;
+      releaseFn.path = lockPath;
+      releaseFn.token = token;
+      releaseFn.env = env;
+      releaseFn.databaseKey = databaseKey;
+      return releaseFn;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+        throw err;
+      }
+
       let owner = 'unknown owner';
+      let staleReason: string | null = null;
+      let existingToken: string | undefined;
+
       try {
-        const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { pid?: number; createdAt?: string };
-        owner = `pid=${parsed.pid ?? 'unknown'}, createdAt=${parsed.createdAt ?? 'unknown'}`;
+        const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as {
+          token?: string;
+          pid?: number;
+          hostname?: string;
+          createdAt?: string;
+        };
+        existingToken = parsed.token;
+        owner = `pid=${parsed.pid ?? 'unknown'}, host=${parsed.hostname ?? 'unknown'}, createdAt=${parsed.createdAt ?? 'unknown'}`;
+
+        const createdMs = parsed.createdAt ? Date.parse(parsed.createdAt) : Number.NaN;
+        if (Number.isFinite(createdMs) && Date.now() - createdMs > ttlMs) {
+          staleReason = `lock TTL expired (${Math.round((Date.now() - createdMs) / 1000)}s > ${Math.round(ttlMs / 1000)}s)`;
+        } else if (
+          (!parsed.hostname || parsed.hostname === os.hostname()) &&
+          typeof parsed.pid === 'number' &&
+          !isProcessAliveOnSameHost(parsed.pid)
+        ) {
+          staleReason = `owning PID ${parsed.pid} is no longer running`;
+        }
       } catch {
         owner = 'lock file is unreadable/corrupt';
       }
+
+      if (attempt === 0 && staleReason) {
+        try {
+          const current = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { token?: string };
+          if (current.token === existingToken) {
+            fs.unlinkSync(lockPath);
+            console.log(`[deploy-lock] Recovered stale deployment lock (${staleReason}) at ${lockPath}.`);
+            continue;
+          }
+        } catch {
+          // Fall through to fail-closed error below
+        }
+      }
+
       throw new Error(
-        `Another ClareOS deployment may be active (${owner}). Refusing concurrent execution. Inspect and remove ${lockPath} manually only after confirming no deployment is running.`
+        `Concurrent deployment or migration operation already in progress for "${env}" (${databaseKey}) (${owner}). Refusing concurrent execution. Inspect and remove ${lockPath} manually only after confirming no deployment is running.`
       );
     }
-    throw err;
   }
-  return { path: lockPath, token };
+
+  throw new Error(`Failed to acquire deployment lock at ${lockPath}.`);
 }
 
-export function releaseDeployLock(lock: DeployLockHandle): void {
+export function releaseDeployLock(lock: DeployLockMetadata | DeployLockHandle): void {
   try {
     const current = JSON.parse(fs.readFileSync(lock.path, 'utf8')) as { token?: string };
     if (current.token !== lock.token) {
@@ -697,7 +875,11 @@ export async function runDeploy(
   }
 
   const wranglerTomlPath = path.resolve(rootDir, 'wrangler.toml');
-  const deployLock = acquireDeployLock(rootDir);
+  const deployLock = acquireDeployLock({
+    rootDir,
+    env: opts.env,
+    databaseKey: opts.databaseName,
+  });
   try {
     if (opts.syncWrangler) {
       syncWranglerTomlFromRemote(wranglerTomlPath);
@@ -729,6 +911,7 @@ export async function runDeploy(
       `[clareos deploy] Target environment: ${opts.env} (worker=${targetEnvConfig.workerName || 'clareos'}, database=${opts.databaseName})`
     );
     const plan = buildDeployPlan(opts);
+    const stateFilePath = opts.dryRun ? undefined : getDeployStateFilePath(rootDir, opts.env);
     const result = await executeDeployPlan({
       opts,
       plan,
@@ -743,6 +926,7 @@ export async function runDeploy(
       provisionSecretsFn: deps?.provisionSecretsFn,
       verifyHealthFn: deps?.verifyHealthFn,
       envVars,
+      stateFilePath,
     });
 
     console.log('\n=== ClareOS Deployment Summary ===');

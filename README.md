@@ -106,8 +106,9 @@ npm run deploy
 - **Build command:** `npm run build`
 - **Deploy command:** `npm run deploy`
 - **Production branch:** `main`
+- **Preview / Staging branches:** `npm run deploy -- --env=preview` / `npm run deploy -- --env=staging`
 
-`npm run build` validates TypeScript, local D1 migrations, `wrangler.toml`, frontend assets (`dist/`), and the Worker bundle (`build/worker/cloudflare-entry.js`) with **zero** Cloudflare credentials. `npm run deploy` authenticates with Cloudflare, discovers or safely provisions resources into an ephemeral configuration (never mutating `wrangler.toml`), runs ordered D1 migrations + Stage 5 schema verification, deploys the Worker, provisions any missing secrets without overwriting existing keys, and verifies `GET /api/health`.
+`npm run build` validates TypeScript, local D1 migrations, `wrangler.toml`, frontend assets (`dist/`), and the Worker bundle (`build/worker/cloudflare-entry.js`) with **zero** Cloudflare credentials. `npm run deploy` authenticates with Cloudflare, inspects live Worker bindings (safely provisioning missing `clareos-db` / `clareos-app-kv` when a fresh Worker or an unbound Worker stub lacks a `DB` binding, while refusing to overwrite an existing bound D1 database), activates automatic D1/KV source storage fallback when R2 is disabled on the account, binds resolved IDs strictly into an ephemeral config (never mutating `wrangler.toml`), runs ordered D1 migrations + Stage 5 schema verification, deploys the Worker, provisions any missing secrets without overwriting existing keys, and verifies `GET /api/health`.
 
 On Cloudflare Workers, `/api/*`, `/_proxy-gateway/*`, and `/.well-known/*` always execute before SPA static assets (`run_worker_first`), `APP_URL` is auto-detected for `*.workers.dev` deployments when unset, and optional integrations (AI, email delivery, external OAuth, broker) degrade cleanly without blocking user registration or sign-in. See [DEPLOYMENT.md](./DEPLOYMENT.md) and [docs/getting-started/installation.md](./docs/getting-started/installation.md) for full Cloudflare and self-hosted setup details.
 
