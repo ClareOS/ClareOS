@@ -442,6 +442,10 @@ CREATE TRIGGER IF NOT EXISTS trg_catalog_promo_validate_insert
       THEN RAISE(ABORT, 'Promotion candidates cannot be inserted directly in published state')
     END;
     SELECT CASE
+      WHEN NEW.lifecycle_status NOT IN ('candidate_created', 'validation_pending', 'validation_failed', 'ready_for_review')
+      THEN RAISE(ABORT, 'Promotion candidates must start in an initial pre-review lifecycle status')
+    END;
+    SELECT CASE
       WHEN NEW.promotion_mode = 'create_new' AND (
         NEW.target_template_id IS NOT NULL
         OR EXISTS (
@@ -524,7 +528,20 @@ CREATE TRIGGER IF NOT EXISTS trg_catalog_promo_validate_insert
         WHERE v2.supersedes_verification_id = NEW.verification_id
           AND v2.decision = 'revoked'
       )
-      THEN RAISE(ABORT, 'Promotion candidate cannot reference a revoked curator approval')
+      OR EXISTS (
+        SELECT 1
+        FROM catalog_curator_verifications v
+        JOIN catalog_curator_verifications v2
+          ON v2.catalog_repository_id = v.catalog_repository_id
+        WHERE v.id = NEW.verification_id
+          AND v2.id != v.id
+          AND (
+            v2.supersedes_verification_id = v.id
+            OR v2.verified_at > v.verified_at
+            OR (v2.verified_at = v.verified_at AND v2.rowid > v.rowid)
+          )
+      )
+      THEN RAISE(ABORT, 'Promotion candidate cannot reference a revoked or superseded curator approval')
     END;
   END;
 
@@ -546,6 +563,7 @@ CREATE TRIGGER IF NOT EXISTS trg_catalog_promo_validate_update
         OR (NEW.parent_version_id IS NOT OLD.parent_version_id)
         OR NEW.policy_version != OLD.policy_version
         OR NEW.created_by != OLD.created_by
+        OR NEW.created_by_snapshot_json != OLD.created_by_snapshot_json
         OR NEW.created_at != OLD.created_at
         OR (OLD.publish_idempotency_key IS NOT NULL AND (NEW.publish_idempotency_key IS NOT OLD.publish_idempotency_key))
       THEN RAISE(ABORT, 'Promotion candidate immutable source provenance fields cannot be modified')
@@ -559,14 +577,28 @@ CREATE TRIGGER IF NOT EXISTS trg_catalog_promo_validate_update
       THEN RAISE(ABORT, 'Promotion candidate can only be published from ready_for_review status')
     END;
     SELECT CASE
+      WHEN (OLD.lifecycle_status = 'candidate_created' AND NEW.lifecycle_status NOT IN ('candidate_created', 'validation_pending', 'validation_failed', 'ready_for_review', 'changes_requested', 'rejected', 'withdrawn', 'stale'))
+        OR (OLD.lifecycle_status = 'validation_pending' AND NEW.lifecycle_status NOT IN ('validation_pending', 'validation_failed', 'ready_for_review', 'changes_requested', 'rejected', 'withdrawn', 'stale'))
+        OR (OLD.lifecycle_status = 'validation_failed' AND NEW.lifecycle_status NOT IN ('validation_pending', 'validation_failed', 'ready_for_review', 'changes_requested', 'rejected', 'withdrawn', 'stale'))
+        OR (OLD.lifecycle_status = 'ready_for_review' AND NEW.lifecycle_status NOT IN ('validation_pending', 'validation_failed', 'ready_for_review', 'changes_requested', 'rejected', 'withdrawn', 'stale', 'published'))
+        OR (OLD.lifecycle_status = 'changes_requested' AND NEW.lifecycle_status NOT IN ('validation_pending', 'validation_failed', 'ready_for_review', 'changes_requested', 'rejected', 'withdrawn', 'stale'))
+      THEN RAISE(ABORT, 'Invalid promotion candidate lifecycle transition')
+    END;
+    SELECT CASE
       WHEN NEW.lifecycle_status = 'published' AND (
         NEW.published_template_id IS NULL
+        OR TRIM(NEW.published_template_id) = ''
         OR NEW.published_template_version_id IS NULL
+        OR TRIM(NEW.published_template_version_id) = ''
         OR NEW.published_version_number IS NULL
+        OR NEW.published_version_number < 1
         OR NEW.reviewed_by IS NULL
-        OR (NEW.promotion_mode = 'new_version' AND NEW.published_template_id != NEW.target_template_id)
+        OR TRIM(NEW.reviewed_by) = ''
+        OR NEW.published_at IS NULL
+        OR TRIM(NEW.published_at) = ''
+        OR (NEW.promotion_mode = 'new_version' AND (NEW.target_template_id IS NULL OR NEW.published_template_id IS NOT NEW.target_template_id))
       )
-      THEN RAISE(ABORT, 'Publishing a promotion candidate requires valid published template ID, version ID, version number, and reviewer identity')
+      THEN RAISE(ABORT, 'Publishing a promotion candidate requires valid published template ID, version ID, version number, published_at, and reviewer identity')
     END;
     SELECT CASE
       WHEN NEW.lifecycle_status = 'published' AND NOT EXISTS (
@@ -648,22 +680,30 @@ CREATE TRIGGER IF NOT EXISTS trg_catalog_promo_validate_update
           SELECT 1 FROM application_templates t
           WHERE t.id = NEW.published_template_id
             AND t.source_type = 'platform_catalog'
+            AND t.organization_id IS NULL
             AND t.status = 'published'
             AND t.catalog_repository_id = NEW.catalog_repository_id
-            AND t.latest_version_id = NEW.published_template_version_id
+            AND (t.catalog_repo_full_name IS NEW.repo_full_name)
+            AND (COALESCE(t.catalog_subdir_path, '') = NEW.subdir_path)
+            AND (t.latest_version_id IS NEW.published_template_version_id)
             AND t.latest_version_number = NEW.published_version_number
-            AND t.promotion_candidate_id = NEW.id
+            AND (t.promotion_candidate_id IS NEW.id)
+            AND (t.latest_source_commit_sha IS NEW.source_commit_sha)
+            AND (t.latest_evaluation_run_id IS NEW.evaluation_run_id)
+            AND (t.latest_verification_id IS NEW.verification_id)
         )
         OR NOT EXISTS (
           SELECT 1 FROM application_template_versions vrow
           WHERE vrow.id = NEW.published_template_version_id
             AND vrow.template_id = NEW.published_template_id
+            AND vrow.organization_id IS NULL
             AND vrow.version_number = NEW.published_version_number
+            AND vrow.is_published = 1
             AND vrow.catalog_repository_id = NEW.catalog_repository_id
-            AND vrow.source_commit_sha = NEW.source_commit_sha
-            AND vrow.evaluation_run_id = NEW.evaluation_run_id
-            AND vrow.verification_id = NEW.verification_id
-            AND vrow.promotion_candidate_id = NEW.id
+            AND (vrow.source_commit_sha IS NEW.source_commit_sha)
+            AND (vrow.evaluation_run_id IS NEW.evaluation_run_id)
+            AND (vrow.verification_id IS NEW.verification_id)
+            AND (vrow.promotion_candidate_id IS NEW.id)
         )
       )
       THEN RAISE(ABORT, 'Cannot publish promotion candidate without matching backed platform template and version records')

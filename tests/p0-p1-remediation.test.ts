@@ -581,4 +581,115 @@ describe('P0/P1 Production Safety Remediations', () => {
       .run('deadbeef'.repeat(8), '0034_phaseD_catalog_template_promotion.sql');
     expect(() => db.applyMigrations(migrationsDir)).toThrow(/Migration checksum drift detected/);
   });
+
+  it('enforces hardened SQL migration safety checks and fail-closed stale backup detection', () => {
+    const migrationsDir = path.resolve(process.cwd(), 'migrations');
+    const diskFiles = fs.readdirSync(migrationsDir).filter((f) => f.endsWith('.sql')).sort();
+    for (const file of diskFiles) {
+      const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
+      expect(inspectMigrationSqlSafety(file, sql)).toEqual([]);
+    }
+
+    expect(inspectMigrationSqlSafety('9999_pragma.sql', 'PRAGMA foreign_keys = OFF;').length).toBeGreaterThan(0);
+    expect(
+      inspectMigrationSqlSafety(
+        '9999_stale_backup.sql',
+        'CREATE TABLE IF NOT EXISTS _mig9999_bak AS SELECT * FROM users; DROP TABLE _mig9999_bak;'
+      ).length
+    ).toBeGreaterThan(0);
+    expect(
+      inspectMigrationSqlSafety(
+        '9999_if_not_exists_new.sql',
+        'CREATE TABLE IF NOT EXISTS users_new (id TEXT); INSERT INTO users_new SELECT id FROM users; DROP TABLE users; ALTER TABLE users_new RENAME TO users;'
+      ).length
+    ).toBeGreaterThan(0);
+    expect(
+      inspectMigrationSqlSafety(
+        '9999_insert_ignore_rebuild.sql',
+        'CREATE TABLE users_new (id TEXT); INSERT OR IGNORE INTO users_new SELECT id FROM users; DROP TABLE users; ALTER TABLE users_new RENAME TO users;'
+      ).length
+    ).toBeGreaterThan(0);
+
+    // Simulate a stale leftover backup table before running 0034 -> must abort and leave application_templates intact
+    const localDb = new LocalD1Database(':memory:');
+    cleanups.push(() => localDb.raw.close());
+    const tmpPreDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clareos-stale0034-'));
+    cleanups.push(() => fs.rmSync(tmpPreDir, { recursive: true, force: true }));
+    for (const f of diskFiles.filter((name) => name < '0034_')) {
+      fs.copyFileSync(path.join(migrationsDir, f), path.join(tmpPreDir, f));
+    }
+    localDb.applyMigrations(tmpPreDir);
+    seedPre0034TemplateData(localDb.raw);
+    localDb.raw.exec(`CREATE TABLE _mig0034_template_versions_backup (id TEXT);`);
+
+    expect(() => localDb.applyMigrations(migrationsDir)).toThrow(/already exists/i);
+    const intactTemplates = localDb.raw.prepare(`SELECT COUNT(*) AS cnt FROM application_templates`).get() as { cnt: number };
+    expect(intactTemplates.cnt).toBe(2);
+  });
+
+  it('preserves organization_members across 0005 SQL rebuild and preserves custom_permissions_json in bootstrap when upgrading', async () => {
+    const migrationsDir = path.resolve(process.cwd(), 'migrations');
+    const diskFiles = fs.readdirSync(migrationsDir).filter((f) => f.endsWith('.sql')).sort();
+
+    // 1. Raw SQL 0001..0004 -> seed members -> apply 0005
+    const rawDb = new DatabaseSync(':memory:');
+    cleanups.push(() => rawDb.close());
+    rawDb.exec('PRAGMA foreign_keys = ON;');
+    for (const f of diskFiles.filter((name) => name < '0005_')) {
+      rawDb.exec(fs.readFileSync(path.join(migrationsDir, f), 'utf8'));
+    }
+    const now = '2026-01-01T00:00:00.000Z';
+    rawDb.exec(`
+      INSERT INTO users (id, email, password_hash, full_name, created_at, updated_at)
+        VALUES ('u_admin', 'a@example.com', 'h', 'Admin', '${now}', '${now}'),
+               ('u_dev', 'd@example.com', 'h', 'Dev', '${now}', '${now}');
+      INSERT INTO organizations (id, name, slug, owner_user_id, created_at, updated_at)
+        VALUES ('o1', 'Org 1', 'org-1', 'u_admin', '${now}', '${now}');
+      INSERT INTO organization_members (id, organization_id, user_id, role, invited_by, created_at, updated_at)
+        VALUES ('m1', 'o1', 'u_admin', 'org_admin', NULL, '${now}', '${now}'),
+               ('m2', 'o1', 'u_dev', 'developer', 'u_admin', '${now}', '${now}');
+    `);
+    rawDb.exec('BEGIN;');
+    rawDb.exec(fs.readFileSync(path.join(migrationsDir, '0005_identity_and_rbac.sql'), 'utf8'));
+    rawDb.exec('COMMIT;');
+
+    const members = rawDb.prepare(`SELECT id, role, custom_permissions_json FROM organization_members ORDER BY id`).all() as Array<{
+      id: string;
+      role: string;
+      custom_permissions_json: string;
+    }>;
+    expect(members).toEqual([
+      { id: 'm1', role: 'org_admin', custom_permissions_json: '{}' },
+      { id: 'm2', role: 'developer', custom_permissions_json: '{}' },
+    ]);
+    // Operator role now allowed; invalid role rejected
+    rawDb.exec(`INSERT INTO users (id, email, password_hash, full_name, created_at, updated_at) VALUES ('u_op', 'op@example.com', 'h', 'Op', '${now}', '${now}');`);
+    expect(() =>
+      rawDb.exec(`INSERT INTO organization_members (id, organization_id, user_id, role, custom_permissions_json, created_at, updated_at) VALUES ('m3', 'o1', 'u_op', 'operator', '{"deploy":true}', '${now}', '${now}');`)
+    ).not.toThrow();
+    expect(() =>
+      rawDb.exec(`INSERT INTO organization_members (id, organization_id, user_id, role, custom_permissions_json, created_at, updated_at) VALUES ('m4', 'o1', 'u_op', 'invalid_role', '{}', '${now}', '${now}');`)
+    ).toThrow(/CHECK constraint failed/i);
+
+    // 2. Bootstrap upgrade preserves non-empty custom_permissions_json when table had custom_permissions_json without operator role
+    const bootDb = new LocalD1Database(':memory:');
+    cleanups.push(() => bootDb.raw.close());
+    for (const f of diskFiles.filter((name) => name < '0005_')) {
+      bootDb.raw.exec(fs.readFileSync(path.join(migrationsDir, f), 'utf8'));
+    }
+    bootDb.raw.exec(`
+      INSERT INTO users (id, email, password_hash, full_name, created_at, updated_at)
+        VALUES ('u1', 'u1@example.com', 'h', 'User One', '${now}', '${now}');
+      INSERT INTO organizations (id, name, slug, owner_user_id, created_at, updated_at)
+        VALUES ('o1', 'Org 1', 'org-1', 'u1', '${now}', '${now}');
+      ALTER TABLE organization_members ADD COLUMN custom_permissions_json TEXT NOT NULL DEFAULT '{}';
+      INSERT INTO organization_members (id, organization_id, user_id, role, custom_permissions_json, created_at, updated_at)
+        VALUES ('m_custom', 'o1', 'u1', 'developer', '{"secrets.read":true}', '${now}', '${now}');
+    `);
+    await ensureD1SchemaBootstrapped(bootDb);
+    const preserved = bootDb.raw
+      .prepare(`SELECT role, custom_permissions_json FROM organization_members WHERE id = 'm_custom'`)
+      .get() as { role: string; custom_permissions_json: string };
+    expect(preserved).toEqual({ role: 'developer', custom_permissions_json: '{"secrets.read":true}' });
+  });
 });

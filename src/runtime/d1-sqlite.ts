@@ -282,13 +282,33 @@ export class LocalD1Database implements D1DatabaseLike {
 
       if (existing && (existing.status ?? 'applied') === 'applied') {
         if (existing.checksum && existing.checksum !== checksum) {
-          // Allow seamless in-place upgrade from the pre-P0.1 0034 migration checksum
-          // to the FK-safe snapshot/restore 0034 checksum (identical resulting schema).
-          const isSuperseded0034Upgrade =
-            file === '0034_phaseD_catalog_template_promotion.sql' &&
-            existing.checksum === '715a50bb4ac98db6e432857dc9c0fa0466351b84cdf007ee680e9e3ce2bc870e' &&
-            checksum === 'e95542d7cc3d7b0c409d5dfe593ba8867018da01efc473dd0334d317d90cec34';
-          if (isSuperseded0034Upgrade) {
+          // Allow seamless in-place upgrade from recognized prior migration checksums
+          // whose resulting schema is equivalent or strengthened in-place.
+          const SUPERSEDED_MIGRATION_CHECKSUMS: Record<string, { old: string[]; current: string }> = {
+            '0005_identity_and_rbac.sql': {
+              old: ['570ad0328e7a404c9b7f21c51534fd2a3db96a096c57514a0098ad171be93890'],
+              current: 'e75425fab2980e7c2b06c0d90ccdc96e6b32e10cfcbb188e9c0d23acea42e1db',
+            },
+            '0034_phaseD_catalog_template_promotion.sql': {
+              old: [
+                '715a50bb4ac98db6e432857dc9c0fa0466351b84cdf007ee680e9e3ce2bc870e',
+                'e95542d7cc3d7b0c409d5dfe593ba8867018da01efc473dd0334d317d90cec34',
+                '41d10cd3653e7d1fc992dc91650855351fa5ed55cc772056f587da12ff01b255',
+                '645e88ade5fdacdf128b2587feba973ada543455bd02f6a0b06de4a14f05f2cd',
+              ],
+              current: '8dc1c4a7211af65a4d860de6e82f064ad8987bd834eeb0f2f054d96ab6692961',
+            },
+            '0035_phaseD_integrity_closeout.sql': {
+              old: ['8e0796deb571886160572edf29552d5a9eb073ad87c8f2edff24cc6cf2544260'],
+              current: '7ee9cfced1bed68dfcfe65816fefd9df8804c6c7c20cba04264a6fb4f497b004',
+            },
+          };
+          const upgradeSpec = SUPERSEDED_MIGRATION_CHECKSUMS[file];
+          if (
+            upgradeSpec &&
+            upgradeSpec.old.includes(existing.checksum) &&
+            checksum === upgradeSpec.current
+          ) {
             this.raw
               .prepare(`UPDATE _wm_migrations SET checksum = ? WHERE name = ?`)
               .run(checksum, file);
@@ -323,6 +343,18 @@ export class LocalD1Database implements D1DatabaseLike {
           const fkViolations = this.raw.prepare('PRAGMA foreign_key_check;').all();
           if (fkViolations.length > 0) {
             throw new Error(`Foreign key integrity violation after migration "${file}"`);
+          }
+          const leftoverTemp = this.raw
+            .prepare(
+              `SELECT name FROM sqlite_master
+               WHERE type = 'table'
+                 AND (name LIKE '\\_mig%' ESCAPE '\\' OR name LIKE '%\\_new' ESCAPE '\\')`
+            )
+            .all() as Array<{ name: string }>;
+          if (leftoverTemp.length > 0) {
+            throw new Error(
+              `Leftover staging/rebuild tables detected after migration "${file}": ${leftoverTemp.map((r) => r.name).join(', ')}`
+            );
           }
         }
       } catch (err) {

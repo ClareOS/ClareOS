@@ -6,26 +6,40 @@
 -- Preserve dependent rows and FK links in application_template_versions, application_template_update_proposals,
 -- and worker_projects even when SQLite/D1 executes this migration inside a transaction with PRAGMA foreign_keys = ON
 -- (where PRAGMA foreign_keys = OFF is a no-op and ON DELETE CASCADE / ON DELETE SET NULL fire on DROP TABLE).
-CREATE TABLE IF NOT EXISTS _mig0034_template_versions_backup AS
+CREATE TABLE _mig0034_expected_counts (
+  metric TEXT PRIMARY KEY,
+  expected_count INTEGER NOT NULL
+);
+
+INSERT INTO _mig0034_expected_counts (metric, expected_count)
+SELECT 'templates', COUNT(*) FROM application_templates;
+INSERT INTO _mig0034_expected_counts (metric, expected_count)
+SELECT 'versions', COUNT(*) FROM application_template_versions;
+INSERT INTO _mig0034_expected_counts (metric, expected_count)
+SELECT 'proposals', COUNT(*) FROM application_template_update_proposals;
+INSERT INTO _mig0034_expected_counts (metric, expected_count)
+SELECT 'project_refs', COUNT(*) FROM worker_projects WHERE template_id IS NOT NULL OR template_version_id IS NOT NULL;
+
+CREATE TABLE _mig0034_template_versions_backup AS
   SELECT
     id, template_id, organization_id, version_number, changelog,
     compatibility_requirements_json, blueprint_json, validation_json,
     checksum_sha256, is_published, published_by, published_at, created_at
   FROM application_template_versions;
 
-CREATE TABLE IF NOT EXISTS _mig0034_template_proposals_backup AS
+CREATE TABLE _mig0034_template_proposals_backup AS
   SELECT
     id, organization_id, project_id, template_id, from_version_id, to_version_id,
     status, diff_json, conflicts_json, resolution_choices_json,
     confirmation_digest, applied_by, applied_at, created_by, created_at, updated_at
   FROM application_template_update_proposals;
 
-CREATE TABLE IF NOT EXISTS _mig0034_project_template_refs_backup AS
+CREATE TABLE _mig0034_project_template_refs_backup AS
   SELECT id AS project_id, template_id, template_version_id
   FROM worker_projects
   WHERE template_id IS NOT NULL OR template_version_id IS NOT NULL;
 
-CREATE TABLE IF NOT EXISTS application_templates_new (
+CREATE TABLE application_templates_new (
   id TEXT PRIMARY KEY,
   organization_id TEXT REFERENCES organizations(id) ON DELETE CASCADE,
   source_type TEXT NOT NULL CHECK (source_type IN ('builtin', 'organization', 'platform_catalog')),
@@ -58,7 +72,7 @@ CREATE TABLE IF NOT EXISTS application_templates_new (
   )
 );
 
-INSERT OR IGNORE INTO application_templates_new (
+INSERT INTO application_templates_new (
   id, organization_id, source_type, slug, name, description,
   category, application_type, status, source_project_id,
   latest_version_number, latest_version_id, preview_compatible,
@@ -71,30 +85,46 @@ SELECT
   created_by, updated_by, archived_at, created_at, updated_at
 FROM application_templates;
 
+CREATE TABLE _mig0034_verify_integrity (
+  check_name TEXT PRIMARY KEY,
+  expected_count INTEGER NOT NULL,
+  actual_count INTEGER NOT NULL,
+  CHECK (actual_count = expected_count)
+);
+
+INSERT INTO _mig0034_verify_integrity (check_name, expected_count, actual_count)
+SELECT 'pre_drop_templates', (SELECT expected_count FROM _mig0034_expected_counts WHERE metric = 'templates'), (SELECT COUNT(*) FROM application_templates_new);
+
 DROP TABLE application_templates;
 ALTER TABLE application_templates_new RENAME TO application_templates;
 
-INSERT OR IGNORE INTO application_template_versions (
+INSERT INTO application_template_versions (
   id, template_id, organization_id, version_number, changelog,
   compatibility_requirements_json, blueprint_json, validation_json,
   checksum_sha256, is_published, published_by, published_at, created_at
 )
 SELECT
-  id, template_id, organization_id, version_number, changelog,
-  compatibility_requirements_json, blueprint_json, validation_json,
-  checksum_sha256, is_published, published_by, published_at, created_at
-FROM _mig0034_template_versions_backup;
+  b.id, b.template_id, b.organization_id, b.version_number, b.changelog,
+  b.compatibility_requirements_json, b.blueprint_json, b.validation_json,
+  b.checksum_sha256, b.is_published, b.published_by, b.published_at, b.created_at
+FROM _mig0034_template_versions_backup b
+WHERE NOT EXISTS (
+  SELECT 1 FROM application_template_versions existing WHERE existing.id = b.id
+);
 
-INSERT OR IGNORE INTO application_template_update_proposals (
+INSERT INTO application_template_update_proposals (
   id, organization_id, project_id, template_id, from_version_id, to_version_id,
   status, diff_json, conflicts_json, resolution_choices_json,
   confirmation_digest, applied_by, applied_at, created_by, created_at, updated_at
 )
 SELECT
-  id, organization_id, project_id, template_id, from_version_id, to_version_id,
-  status, diff_json, conflicts_json, resolution_choices_json,
-  confirmation_digest, applied_by, applied_at, created_by, created_at, updated_at
-FROM _mig0034_template_proposals_backup;
+  b.id, b.organization_id, b.project_id, b.template_id, b.from_version_id, b.to_version_id,
+  b.status, b.diff_json, b.conflicts_json, b.resolution_choices_json,
+  b.confirmation_digest, b.applied_by, b.applied_at, b.created_by, b.created_at, b.updated_at
+FROM _mig0034_template_proposals_backup b
+WHERE NOT EXISTS (
+  SELECT 1 FROM application_template_update_proposals existing WHERE existing.id = b.id
+);
 
 UPDATE worker_projects
 SET
@@ -110,9 +140,35 @@ WHERE EXISTS (
   SELECT 1 FROM _mig0034_project_template_refs_backup b WHERE b.project_id = worker_projects.id
 );
 
-DROP TABLE IF EXISTS _mig0034_project_template_refs_backup;
-DROP TABLE IF EXISTS _mig0034_template_proposals_backup;
-DROP TABLE IF EXISTS _mig0034_template_versions_backup;
+INSERT INTO _mig0034_verify_integrity (check_name, expected_count, actual_count)
+SELECT 'templates_count', (SELECT expected_count FROM _mig0034_expected_counts WHERE metric = 'templates'), (SELECT COUNT(*) FROM application_templates);
+INSERT INTO _mig0034_verify_integrity (check_name, expected_count, actual_count)
+SELECT 'versions_count', (SELECT expected_count FROM _mig0034_expected_counts WHERE metric = 'versions'), (SELECT COUNT(*) FROM application_template_versions);
+INSERT INTO _mig0034_verify_integrity (check_name, expected_count, actual_count)
+SELECT 'proposals_count', (SELECT expected_count FROM _mig0034_expected_counts WHERE metric = 'proposals'), (SELECT COUNT(*) FROM application_template_update_proposals);
+INSERT INTO _mig0034_verify_integrity (check_name, expected_count, actual_count)
+SELECT 'project_refs_count', (SELECT expected_count FROM _mig0034_expected_counts WHERE metric = 'project_refs'), (SELECT COUNT(*) FROM worker_projects WHERE template_id IS NOT NULL OR template_version_id IS NOT NULL);
+INSERT INTO _mig0034_verify_integrity (check_name, expected_count, actual_count)
+SELECT 'orphan_versions', 0, (SELECT COUNT(*) FROM application_template_versions v WHERE NOT EXISTS (SELECT 1 FROM application_templates t WHERE t.id = v.template_id));
+INSERT INTO _mig0034_verify_integrity (check_name, expected_count, actual_count)
+SELECT 'orphan_proposals', 0, (
+  SELECT COUNT(*) FROM application_template_update_proposals p
+  WHERE NOT EXISTS (SELECT 1 FROM application_templates t WHERE t.id = p.template_id)
+     OR NOT EXISTS (SELECT 1 FROM application_template_versions tv WHERE tv.id = p.to_version_id)
+     OR (p.from_version_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM application_template_versions fv WHERE fv.id = p.from_version_id))
+);
+INSERT INTO _mig0034_verify_integrity (check_name, expected_count, actual_count)
+SELECT 'orphan_project_refs', 0, (
+  SELECT COUNT(*) FROM worker_projects wp
+  WHERE (wp.template_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM application_templates t WHERE t.id = wp.template_id))
+     OR (wp.template_version_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM application_template_versions v WHERE v.id = wp.template_version_id))
+);
+
+DROP TABLE _mig0034_verify_integrity;
+DROP TABLE _mig0034_expected_counts;
+DROP TABLE _mig0034_project_template_refs_backup;
+DROP TABLE _mig0034_template_proposals_backup;
+DROP TABLE _mig0034_template_versions_backup;
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_app_templates_builtin_slug
   ON application_templates(slug)
@@ -285,6 +341,33 @@ CREATE TRIGGER IF NOT EXISTS trg_catalog_promo_validate_insert
       THEN RAISE(ABORT, 'Promotion candidates cannot be inserted directly in published state')
     END;
     SELECT CASE
+      WHEN NEW.lifecycle_status NOT IN ('candidate_created', 'validation_pending', 'validation_failed', 'ready_for_review')
+      THEN RAISE(ABORT, 'Promotion candidates must start in an initial pre-review lifecycle status')
+    END;
+    SELECT CASE
+      WHEN NEW.promotion_mode = 'create_new' AND (
+        NEW.target_template_id IS NOT NULL
+        OR EXISTS (
+          SELECT 1 FROM application_templates t
+          WHERE t.source_type = 'platform_catalog'
+            AND t.catalog_repository_id = NEW.catalog_repository_id
+        )
+      )
+      THEN RAISE(ABORT, 'create_new promotion candidate cannot be created when a platform catalog template already exists for this repository')
+    END;
+    SELECT CASE
+      WHEN NEW.promotion_mode = 'new_version' AND (
+        NEW.target_template_id IS NULL
+        OR NOT EXISTS (
+          SELECT 1 FROM application_templates t
+          WHERE t.id = NEW.target_template_id
+            AND t.source_type = 'platform_catalog'
+            AND t.catalog_repository_id = NEW.catalog_repository_id
+        )
+      )
+      THEN RAISE(ABORT, 'new_version promotion candidate must target the existing platform catalog template for this repository')
+    END;
+    SELECT CASE
       WHEN NOT EXISTS (
         SELECT 1 FROM catalog_repositories r
         WHERE r.id = NEW.catalog_repository_id
@@ -344,7 +427,20 @@ CREATE TRIGGER IF NOT EXISTS trg_catalog_promo_validate_insert
         WHERE v2.supersedes_verification_id = NEW.verification_id
           AND v2.decision = 'revoked'
       )
-      THEN RAISE(ABORT, 'Promotion candidate cannot reference a revoked curator approval')
+      OR EXISTS (
+        SELECT 1
+        FROM catalog_curator_verifications v
+        JOIN catalog_curator_verifications v2
+          ON v2.catalog_repository_id = v.catalog_repository_id
+        WHERE v.id = NEW.verification_id
+          AND v2.id != v.id
+          AND (
+            v2.supersedes_verification_id = v.id
+            OR v2.verified_at > v.verified_at
+            OR (v2.verified_at = v.verified_at AND v2.rowid > v.rowid)
+          )
+      )
+      THEN RAISE(ABORT, 'Promotion candidate cannot reference a revoked or superseded curator approval')
     END;
   END;
 
@@ -360,7 +456,11 @@ CREATE TRIGGER IF NOT EXISTS trg_catalog_promo_validate_update
         OR NEW.evaluation_run_id != OLD.evaluation_run_id
         OR NEW.verification_id != OLD.verification_id
         OR NEW.promotion_mode != OLD.promotion_mode
+        OR (NEW.target_template_id IS NOT OLD.target_template_id)
+        OR (NEW.parent_version_id IS NOT OLD.parent_version_id)
+        OR NEW.policy_version != OLD.policy_version
         OR NEW.created_by != OLD.created_by
+        OR NEW.created_by_snapshot_json != OLD.created_by_snapshot_json
         OR NEW.created_at != OLD.created_at
       THEN RAISE(ABORT, 'Promotion candidate immutable source provenance fields cannot be modified')
     END;
@@ -373,18 +473,35 @@ CREATE TRIGGER IF NOT EXISTS trg_catalog_promo_validate_update
       THEN RAISE(ABORT, 'Promotion candidate can only be published from ready_for_review status')
     END;
     SELECT CASE
+      WHEN (OLD.lifecycle_status = 'candidate_created' AND NEW.lifecycle_status NOT IN ('candidate_created', 'validation_pending', 'validation_failed', 'ready_for_review', 'changes_requested', 'rejected', 'withdrawn', 'stale'))
+        OR (OLD.lifecycle_status = 'validation_pending' AND NEW.lifecycle_status NOT IN ('validation_pending', 'validation_failed', 'ready_for_review', 'changes_requested', 'rejected', 'withdrawn', 'stale'))
+        OR (OLD.lifecycle_status = 'validation_failed' AND NEW.lifecycle_status NOT IN ('validation_pending', 'validation_failed', 'ready_for_review', 'changes_requested', 'rejected', 'withdrawn', 'stale'))
+        OR (OLD.lifecycle_status = 'ready_for_review' AND NEW.lifecycle_status NOT IN ('validation_pending', 'validation_failed', 'ready_for_review', 'changes_requested', 'rejected', 'withdrawn', 'stale', 'published'))
+        OR (OLD.lifecycle_status = 'changes_requested' AND NEW.lifecycle_status NOT IN ('validation_pending', 'validation_failed', 'ready_for_review', 'changes_requested', 'rejected', 'withdrawn', 'stale'))
+      THEN RAISE(ABORT, 'Invalid promotion candidate lifecycle transition')
+    END;
+    SELECT CASE
       WHEN NEW.lifecycle_status = 'published' AND (
         NEW.published_template_id IS NULL
+        OR TRIM(NEW.published_template_id) = ''
         OR NEW.published_template_version_id IS NULL
+        OR TRIM(NEW.published_template_version_id) = ''
         OR NEW.published_version_number IS NULL
+        OR NEW.published_version_number < 1
         OR NEW.reviewed_by IS NULL
+        OR TRIM(NEW.reviewed_by) = ''
+        OR NEW.published_at IS NULL
+        OR TRIM(NEW.published_at) = ''
+        OR (NEW.promotion_mode = 'new_version' AND (NEW.target_template_id IS NULL OR NEW.published_template_id IS NOT NEW.target_template_id))
       )
-      THEN RAISE(ABORT, 'Publishing a promotion candidate requires published template ID, version ID, version number, and reviewer identity')
+      THEN RAISE(ABORT, 'Publishing a promotion candidate requires valid published template ID, version ID, version number, published_at, and reviewer identity')
     END;
     SELECT CASE
       WHEN NEW.lifecycle_status = 'published' AND NOT EXISTS (
         SELECT 1 FROM catalog_repositories r
         WHERE r.id = NEW.catalog_repository_id
+          AND r.repo_full_name = NEW.repo_full_name
+          AND r.subdir_path = NEW.subdir_path
           AND r.latest_commit_sha IS NOT NULL
           AND r.latest_commit_sha = NEW.source_commit_sha
           AND r.archived = 0
@@ -393,8 +510,27 @@ CREATE TRIGGER IF NOT EXISTS trg_catalog_promo_validate_update
       THEN RAISE(ABORT, 'Cannot publish promotion candidate when repository commit changed or repository is archived/disabled')
     END;
     SELECT CASE
+      WHEN NEW.lifecycle_status = 'published' AND NOT EXISTS (
+        SELECT 1 FROM catalog_evaluation_runs e
+        WHERE e.id = NEW.evaluation_run_id
+          AND e.catalog_repository_id = NEW.catalog_repository_id
+          AND e.repository_commit_sha = NEW.source_commit_sha
+          AND e.evaluation_status = 'completed'
+          AND e.suggested_classification NOT IN ('deprecated', 'not_deployable')
+      )
+      THEN RAISE(ABORT, 'Cannot publish promotion candidate without a completed eligible evaluation run matching exact commit SHA')
+    END;
+    SELECT CASE
       WHEN NEW.lifecycle_status = 'published' AND (
-        EXISTS (
+        NOT EXISTS (
+          SELECT 1 FROM catalog_curator_verifications v
+          WHERE v.id = NEW.verification_id
+            AND v.catalog_repository_id = NEW.catalog_repository_id
+            AND v.repository_commit_sha = NEW.source_commit_sha
+            AND v.evaluation_run_id = NEW.evaluation_run_id
+            AND v.decision = 'approved'
+        )
+        OR EXISTS (
           SELECT 1 FROM catalog_curator_verifications rev
           WHERE rev.supersedes_verification_id = NEW.verification_id
             AND rev.decision = 'revoked'
@@ -433,6 +569,40 @@ CREATE TRIGGER IF NOT EXISTS trg_catalog_promo_validate_update
           )
       )
       THEN RAISE(ABORT, 'Cannot publish promotion candidate because evaluation was superseded by a newer completed evaluation')
+    END;
+    SELECT CASE
+      WHEN NEW.lifecycle_status = 'published' AND (
+        NOT EXISTS (
+          SELECT 1 FROM application_templates t
+          WHERE t.id = NEW.published_template_id
+            AND t.source_type = 'platform_catalog'
+            AND t.organization_id IS NULL
+            AND t.status = 'published'
+            AND t.catalog_repository_id = NEW.catalog_repository_id
+            AND (t.catalog_repo_full_name IS NEW.repo_full_name)
+            AND (COALESCE(t.catalog_subdir_path, '') = NEW.subdir_path)
+            AND (t.latest_version_id IS NEW.published_template_version_id)
+            AND t.latest_version_number = NEW.published_version_number
+            AND (t.promotion_candidate_id IS NEW.id)
+            AND (t.latest_source_commit_sha IS NEW.source_commit_sha)
+            AND (t.latest_evaluation_run_id IS NEW.evaluation_run_id)
+            AND (t.latest_verification_id IS NEW.verification_id)
+        )
+        OR NOT EXISTS (
+          SELECT 1 FROM application_template_versions vrow
+          WHERE vrow.id = NEW.published_template_version_id
+            AND vrow.template_id = NEW.published_template_id
+            AND vrow.organization_id IS NULL
+            AND vrow.version_number = NEW.published_version_number
+            AND vrow.is_published = 1
+            AND vrow.catalog_repository_id = NEW.catalog_repository_id
+            AND (vrow.source_commit_sha IS NEW.source_commit_sha)
+            AND (vrow.evaluation_run_id IS NEW.evaluation_run_id)
+            AND (vrow.verification_id IS NEW.verification_id)
+            AND (vrow.promotion_candidate_id IS NEW.id)
+        )
+      )
+      THEN RAISE(ABORT, 'Cannot publish promotion candidate without matching backed platform template and version records')
     END;
   END;
 
@@ -479,7 +649,10 @@ CREATE TRIGGER IF NOT EXISTS trg_catalog_promo_events_immutable_delete
   WHEN EXISTS (
     SELECT 1 FROM catalog_template_promotion_candidates c
     WHERE c.id = OLD.candidate_id
+  ) AND EXISTS (
+    SELECT 1 FROM catalog_repositories r
+    WHERE r.id = OLD.catalog_repository_id
   )
   BEGIN
-    SELECT RAISE(ABORT, 'Promotion audit events cannot be deleted while the candidate exists');
+    SELECT RAISE(ABORT, 'Promotion audit events cannot be deleted while the candidate and repository exist');
   END;

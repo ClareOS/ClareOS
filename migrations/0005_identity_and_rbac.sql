@@ -1,7 +1,11 @@
 -- FlareOS Phase 2 Migration: Identity, Sessions, MFA, WebAuthn, Social SSO, Granular RBAC & Account Metadata
 
 -- Extend organization_members to support 'operator' role and granular custom permissions
-CREATE TABLE IF NOT EXISTS organization_members_new (
+CREATE TABLE _mig0005_expected (expected_count INTEGER NOT NULL);
+INSERT INTO _mig0005_expected (expected_count)
+SELECT COUNT(*) FROM organization_members;
+
+CREATE TABLE organization_members_new (
   id TEXT PRIMARY KEY,
   organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -13,13 +17,29 @@ CREATE TABLE IF NOT EXISTS organization_members_new (
   UNIQUE(organization_id, user_id)
 );
 
-INSERT OR IGNORE INTO organization_members_new (id, organization_id, user_id, role, custom_permissions_json, invited_by, created_at, updated_at)
+INSERT INTO organization_members_new (id, organization_id, user_id, role, custom_permissions_json, invited_by, created_at, updated_at)
 SELECT id, organization_id, user_id, role, '{}', invited_by, created_at, updated_at FROM organization_members;
+
+CREATE TABLE _mig0005_verify (
+  check_name TEXT NOT NULL,
+  expected_count INTEGER NOT NULL,
+  actual_count INTEGER NOT NULL,
+  CHECK (actual_count = expected_count)
+);
+
+INSERT INTO _mig0005_verify (check_name, expected_count, actual_count)
+SELECT 'pre_drop_copy', (SELECT expected_count FROM _mig0005_expected), (SELECT COUNT(*) FROM organization_members_new);
 
 DROP TABLE organization_members;
 ALTER TABLE organization_members_new RENAME TO organization_members;
 CREATE INDEX IF NOT EXISTS idx_org_members_org ON organization_members(organization_id);
 CREATE INDEX IF NOT EXISTS idx_org_members_user ON organization_members(user_id);
+
+INSERT INTO _mig0005_verify (check_name, expected_count, actual_count)
+SELECT 'post_rename_members', (SELECT expected_count FROM _mig0005_expected), (SELECT COUNT(*) FROM organization_members);
+
+DROP TABLE _mig0005_verify;
+DROP TABLE _mig0005_expected;
 
 -- Extend users for lockout & verification tracking
 ALTER TABLE users ADD COLUMN failed_login_attempts INTEGER NOT NULL DEFAULT 0;

@@ -97,4 +97,10 @@ Welcome to the official documentation for **ClareOS** — a multi-tenant control
 - [Cloudflare OAuth 2.0 + PKCE Architecture](./architecture/cloudflare-oauth-architecture.md)
 - [Cloudflare Service Matrix](./architecture/cloudflare-service-matrix.md)
 
+### Database & Migration Audits
+- [D1 Migration Audit (`0001`–`0037`)](./audits/D1_MIGRATION_AUDIT.md)
+- [D1 Migration Dependency Map](./audits/D1_MIGRATION_DEPENDENCY_MAP.md)
+- [D1 Migration Remediation Report](./audits/D1_MIGRATION_REMEDIATION_REPORT.md)
+- [D1 Production Readiness Report](./audits/D1_PRODUCTION_READINESS.md)
+
 > **Note on Legacy Root Docs:** Earlier standalone Markdown files at the repository root (`API.md`, `DATABASE.md`, `SECURITY.md`, etc.) document the initial release (`0001`–`0003` migrations). This `docs/` guide covers the complete current codebase including migrations `0001`–`0017` (RBAC overrides, WebAuthn passkeys, canary rollouts, Git auto-deploy triggers, observability live tail, alerting webhooks, hardened proxy gateway policies, and Cloudflare OAuth 2.0 + PKCE account integrations).

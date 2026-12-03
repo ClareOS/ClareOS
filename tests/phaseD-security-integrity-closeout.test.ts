@@ -1473,4 +1473,87 @@ describe('Phase D — Final Integrity, Concurrency, Recovery & Security Closeout
     );
     expect(afterRevokeRes.status).toBe(403);
   });
+
+  it('6. enforces explicit 9-state promotion candidate transition matrix and initial insert guards at DB trigger level', async () => {
+    const commit1 = '9999aaaa9999aaaa9999aaaa9999aaaa9999aaaa';
+    const repoMap: Record<string, MockRepoSpec> = {
+      'cloudflare/matrix-worker': {
+        commitSha: commit1,
+        files: {
+          'wrangler.toml': `name = "matrix-worker"\nmain = "src/index.ts"\ncompatibility_date = "2026-01-01"\n`,
+          'package.json': JSON.stringify({ name: 'matrix-worker', license: 'MIT' }),
+          LICENSE: 'MIT License',
+          'src/index.ts': `export default { async fetch() { return new Response("matrix"); } };`,
+        },
+      },
+    };
+    const ctx = createTestEnv(createGithubMockFetch(repoMap));
+    cleanups.push(ctx.cleanup);
+
+    const curator = await setupVerifiedCurator(ctx, 'curator-matrix@example.com', 'Matrix Curator', 'Matrix Org');
+    const repo = await upsertDiscoveredCatalogEntry(ctx.env, {
+      sourceKey: 'github:org:cloudflare',
+      repoFullName: 'cloudflare/matrix-worker',
+      latestCommitSha: commit1,
+      licenseSpdx: 'MIT',
+    });
+    const eval1 = await evaluateCatalogRepository(ctx.env, repo.id);
+    const { verification } = await approveRepo({
+      ctx,
+      curator,
+      repoId: repo.id,
+      commitSha: commit1,
+      evaluationRunId: eval1.id,
+    });
+
+    const now = new Date().toISOString();
+    // Disallow inserting directly in changes_requested or stale states
+    await expect(
+      ctx.env.DB.prepare(
+        `INSERT INTO catalog_template_promotion_candidates (
+           id, catalog_repository_id, repo_full_name, subdir_path, source_commit_sha,
+           evaluation_run_id, verification_id, promotion_mode, lifecycle_status,
+           template_name, template_slug, blueprint_json, build_classification,
+           policy_version, validator_version, created_by, created_at, updated_at
+         ) VALUES ('bad-init-1', ?, 'cloudflare/matrix-worker', '', ?, ?, ?, 'create_new', 'changes_requested',
+           'Matrix', 'matrix', '{}', 'clareos_module_ready', 'p1', 'v1', ?, ?, ?)`
+      )
+        .bind(repo.id, commit1, eval1.id, verification.id, curator.user.id, now, now)
+        .run()
+    ).rejects.toThrow(/pre-review lifecycle status/i);
+
+    const { candidate } = await createCandidate({ ctx, curator, repoId: repo.id });
+    expect(candidate.lifecycleStatus).toBe('ready_for_review');
+
+    // Backward transition ready_for_review -> candidate_created is rejected
+    await expect(
+      ctx.env.DB.prepare(`UPDATE catalog_template_promotion_candidates SET lifecycle_status = 'candidate_created' WHERE id = ?`)
+        .bind(candidate.id)
+        .run()
+    ).rejects.toThrow(/Invalid promotion candidate lifecycle transition/i);
+
+    // Request changes -> changes_requested
+    const reqChangesRes = await ctx.app.fetch(
+      new Request(`https://test.worker-manager.local/api/catalog/curator/promotion-candidates/${candidate.id}/review`, {
+        method: 'POST',
+        headers: authHeaders(curator.sessionToken, curator.csrfToken),
+        body: JSON.stringify({ action: 'request_changes', reason: 'Needs tighter blueprint defaults.' }),
+      }),
+      ctx.env
+    );
+    expect(reqChangesRes.status).toBe(200);
+
+    // Cannot revert from changes_requested -> candidate_created or publish without revalidating to ready_for_review
+    await expect(
+      ctx.env.DB.prepare(`UPDATE catalog_template_promotion_candidates SET lifecycle_status = 'candidate_created' WHERE id = ?`)
+        .bind(candidate.id)
+        .run()
+    ).rejects.toThrow(/Invalid promotion candidate lifecycle transition/i);
+
+    await expect(
+      ctx.env.DB.prepare(`UPDATE catalog_template_promotion_candidates SET lifecycle_status = 'published' WHERE id = ?`)
+        .bind(candidate.id)
+        .run()
+    ).rejects.toThrow(/ready_for_review/i);
+  });
 });
