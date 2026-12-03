@@ -156,20 +156,30 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
     expect(tables.length).toBeGreaterThan(0);
   });
 
-  it('classifies a fresh D1 database as safe for initial migrations', () => {
+  it('classifies a fresh D1 database as safe for initial migrations even when Cloudflare _cf_* internal tables exist', () => {
     expect(validateD1MigrationTableState([])).toEqual({ fresh: true });
+    expect(validateD1MigrationTableState(['_cf_KV'])).toEqual({ fresh: true });
+    expect(validateD1MigrationTableState(['_cf_KV', '_cf_METADATA', 'sqlite_sequence'])).toEqual({
+      fresh: true,
+    });
   });
 
   it('accepts an existing D1 database when migration history is present', () => {
     expect(
       validateD1MigrationTableState(['users', 'organizations', 'd1_migrations'])
     ).toEqual({ fresh: false });
+    expect(
+      validateD1MigrationTableState(['_cf_KV', 'users', 'organizations', 'd1_migrations'])
+    ).toEqual({ fresh: false });
   });
 
-  it('rejects existing application tables when D1 migration history is missing', () => {
+  it('rejects existing application tables when D1 migration history is missing (excluding _cf_* from table list)', () => {
     expect(() =>
       validateD1MigrationTableState(['users', 'organizations'])
     ).toThrow(/no d1_migrations history table/);
+    expect(() =>
+      validateD1MigrationTableState(['_cf_KV', 'users'])
+    ).toThrow(/no d1_migrations history table \(users\)/);
   });
 
   it('fails closed on malformed, unsuccessful, or duplicate D1 table results', () => {

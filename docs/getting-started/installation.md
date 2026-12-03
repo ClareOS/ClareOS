@@ -35,7 +35,7 @@ Copy `.env.example` to `.env`:
 cp .env.example .env
 ```
 
-By default, `.env.example` sets `ENVIRONMENT="development"` and `APP_URL="http://localhost:3000"`. In development mode:
+`.env.example` provides blank starter templates for optional overrides; when left unset locally, ClareOS defaults to `ENVIRONMENT="development"` and `APP_URL="http://localhost:3000"`. In development mode:
 
 - If `ENCRYPTION_KEY` is left empty, `ensureAutoEncryptionKey` automatically generates and persists a durable key into local SQLite (`_wm_system_secrets`) and local KV on first boot.
 - For consistent restarts or staging/production parity, it is best practice to generate and set explicit `ENCRYPTION_KEY` and `SESSION_SECRET` values right away (see [First-Time Setup](./first-setup.md)).

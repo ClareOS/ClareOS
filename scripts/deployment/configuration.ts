@@ -449,12 +449,13 @@ export function resolveAndVerifyLiveEnvironment(
   );
 
   // Pin every subsequent Wrangler subprocess to the verified Cloudflare account
-  // so multi-account OAuth or Workers Builds environments never query the wrong account.
+  // and clear inherited CLOUDFLARE_ENV so `kv namespace create` does not double-prefix
+  // staging/preview namespace titles (env-scoped commands pass `--env` explicitly).
   const runCli =
     deps?.runCli ??
     createScopedCliRunner({
       CLOUDFLARE_ACCOUNT_ID: auth.accountId,
-      CLOUDFLARE_ENV: opts.env === 'production' ? '' : opts.env,
+      CLOUDFLARE_ENV: '',
     });
 
   // Inspect existing Worker state BEFORE any first-time resource provisioning decision
@@ -544,14 +545,19 @@ export function resolveAndVerifyLiveEnvironment(
     }
 
     if (decision.createD1 || decision.createKv || decision.createR2Buckets.length > 0) {
-      autoCreateMissingCloudflareResources({
+      const provisionResult = autoCreateMissingCloudflareResources({
         env: opts.env,
         missingD1Name: decision.createD1 ? discovery.missingD1Name : null,
         missingKvTitle: decision.createKv ? discovery.missingKvTitle : null,
         missingR2Buckets: decision.createR2Buckets,
         allowProductionD1Create: decision.createD1,
+        allowR2FallbackOnDisabled:
+          opts.autoCreate && (opts.mode === 'install' || opts.mode === 'upgrade' || opts.mode === 'repair'),
         runCli,
       });
+      if (provisionResult?.r2DisabledFallback) {
+        fallbackR2ToD1 = true;
+      }
 
       discovery = discoverCloudflareResources({
         config: baseEnvConfig,
@@ -626,7 +632,12 @@ export function resolveAndVerifyLiveEnvironment(
 
   const secretsList = preSecretProbe.ok
     ? preSecretProbe
-    : listWorkerSecrets({ env: opts.env, resolvedConfigPath, runCli });
+    : listWorkerSecrets({
+        env: opts.env,
+        resolvedConfigPath,
+        workerName: finalConfig.workerName,
+        runCli,
+      });
   let secretNames: string[] | undefined;
   const deferSecretProvisioning = opts.autoSecrets || opts.mode === 'install';
 

@@ -15,26 +15,56 @@ export interface WranglerBuildGateResult {
   reason: string;
 }
 
+function readLinuxProcProcessInfo(pid: number): { ppid: number; cmdLine: string } | null {
+  try {
+    const statText = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const closeParenIdx = statText.lastIndexOf(')');
+    if (closeParenIdx < 0) return null;
+    const afterComm = statText.slice(closeParenIdx + 1).trim().split(/\s+/);
+    const ppid = Number(afterComm[1]);
+    if (!Number.isInteger(ppid)) return null;
+    let cmdLine = '';
+    try {
+      cmdLine = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0+/g, ' ').trim();
+    } catch {
+      cmdLine = '';
+    }
+    return { ppid, cmdLine };
+  } catch {
+    return null;
+  }
+}
+
 export function collectAncestorProcessCommands(startPid: number = process.ppid, maxDepth = 12): string[] {
   const commands: string[] = [];
   let currentPid = startPid;
   for (let i = 0; i < maxDepth && Number.isInteger(currentPid) && currentPid > 1; i++) {
+    let parentPid: number | null = null;
+    let cmdLine = '';
     try {
       const output = execFileSync('ps', ['-o', 'ppid=,args=', '-p', String(currentPid)], {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'ignore'],
       }).trim();
-      if (!output) break;
       const match = output.match(/^(\d+)\s+(.*)$/);
-      if (!match) break;
-      const parentPid = Number(match[1]);
-      const cmdLine = match[2].trim();
-      if (cmdLine) commands.push(cmdLine);
-      if (!Number.isInteger(parentPid) || parentPid === currentPid) break;
-      currentPid = parentPid;
+      if (match) {
+        parentPid = Number(match[1]);
+        cmdLine = match[2].trim();
+      }
     } catch {
-      break;
+      // Fall back to procfs on minimal containers lacking `ps`
     }
+
+    if (parentPid === null) {
+      const procInfo = readLinuxProcProcessInfo(currentPid);
+      if (!procInfo) break;
+      parentPid = procInfo.ppid;
+      cmdLine = procInfo.cmdLine;
+    }
+
+    if (cmdLine) commands.push(cmdLine);
+    if (!Number.isInteger(parentPid) || parentPid === currentPid) break;
+    currentPid = parentPid;
   }
   return commands;
 }

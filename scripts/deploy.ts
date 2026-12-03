@@ -145,7 +145,7 @@ export function buildDeployPlan(opts: DeployCliOptions): DeployPlanStep[] {
         '--remote',
         '--json',
         '--command',
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name;",
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' ORDER BY name;",
         ...envArgs,
       ],
       requiredInModes: ['install', 'upgrade', 'repair', 'migrate', 'prepare'],
@@ -171,7 +171,7 @@ export function buildDeployPlan(opts: DeployCliOptions): DeployPlanStep[] {
       '--remote',
       '--json',
       '--command',
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name;",
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' ORDER BY name;",
       ...envArgs,
     ],
     requiredInModes: ['install', 'upgrade', 'repair', 'migrate'],
@@ -502,7 +502,7 @@ export async function executeDeployPlan(params: {
       }
 
       const stepEnv: Record<string, string | undefined> = {
-        CLOUDFLARE_ENV: opts.env === 'production' ? '' : opts.env,
+        CLOUDFLARE_ENV: '',
         CLAREOS_DEPLOY_ENV: opts.env,
       };
       const verifiedAccountId = liveContext?.auth?.accountId ?? envVars.CLOUDFLARE_ACCOUNT_ID?.trim();
@@ -586,6 +586,19 @@ export async function executeDeployPlan(params: {
     }
 
     if (!opts.dryRun && liveContext && plan.some((s) => s.id === 'deploy-worker')) {
+      let validWorkersCiUrl: string | null = null;
+      const rawWorkersCiUrl = envVars.WORKERS_CI_URL?.trim();
+      if (rawWorkersCiUrl) {
+        try {
+          const parsedCiUrl = new URL(rawWorkersCiUrl);
+          if (parsedCiUrl.protocol === 'https:' || parsedCiUrl.protocol === 'http:') {
+            validWorkersCiUrl = parsedCiUrl.origin;
+          }
+        } catch {
+          // Ignore non-URL WORKERS_CI_URL values cleanly
+        }
+      }
+      const candidateDeployUrl = deployedWorkerUrl || validWorkersCiUrl;
       let verifiedUrl: string | null = null;
       if (opts.autoSecrets || !liveContext.workerExistedBefore || opts.mode === 'install') {
         stages.secretProvisioning = 'pending';
@@ -596,8 +609,9 @@ export async function executeDeployPlan(params: {
             resolvedConfigPath: liveContext.resolvedConfigPath,
             d1Databases: liveContext.d1Databases,
             kvNamespaces: liveContext.kvNamespaces,
-            deployedWorkerUrl,
+            deployedWorkerUrl: candidateDeployUrl,
             workerExistedBefore: liveContext.workerExistedBefore,
+            accountId: liveContext.auth?.accountId ?? null,
             runCli,
             envVars,
           });
@@ -613,7 +627,7 @@ export async function executeDeployPlan(params: {
         verifiedUrl ||
         opts.appUrl ||
         envVars.APP_URL?.trim() ||
-        envVars.WORKERS_CI_URL?.trim() ||
+        validWorkersCiUrl ||
         deployedWorkerUrl;
       if (!verifiedUrl) {
         stages.healthCheck = 'failed';

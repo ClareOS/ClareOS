@@ -4,6 +4,7 @@ import { redactSecrets, validateEncryptionKeyMaterial } from '../../src/worker/c
 import type { CloudflareAuthVerificationResult } from './auth';
 import {
   type CliRunnerFn,
+  createScopedCliRunner,
   defaultRunCli,
   type DeployCliOptions,
   type DeployEnvironment,
@@ -171,7 +172,7 @@ export { findMatchingKvNamespaces, getKvTitleCandidates };
 
 export function isR2NotEnabledError(output?: string): boolean {
   if (!output) return false;
-  return /enable r2|r2.*not enabled|10042|r2 subscription|activate r2/i.test(output);
+  return /enable r2|r2[\s\S]*not enabled|\b10042\b|r2 subscription|activate r2|please enable r2/i.test(output);
 }
 
 export function parseWranglerKvNamespaceListOutput(output: string): CloudflareKvRecord[] {
@@ -1249,9 +1250,12 @@ export function autoCreateMissingCloudflareResources(params: {
   missingKvTitle: string | null;
   missingR2Buckets?: string[];
   allowProductionD1Create?: boolean;
+  allowR2FallbackOnDisabled?: boolean;
   runCli?: CliRunnerFn;
-}): void {
-  const runCli = params.runCli ?? defaultRunCli;
+}): { r2DisabledFallback: boolean } {
+  const runCli = params.runCli ?? createScopedCliRunner({ CLOUDFLARE_ENV: '' });
+  let r2DisabledFallback = false;
+
   if (params.missingD1Name) {
     if (params.env === 'production' && !params.allowProductionD1Create) {
       throw new Error(
@@ -1260,10 +1264,17 @@ export function autoCreateMissingCloudflareResources(params: {
     }
     console.log(`[auto-provision] Creating missing D1 database "${params.missingD1Name}"...`);
     const created = runProvisionCommand('bunx', ['--no-install', 'wrangler', 'd1', 'create', params.missingD1Name], runCli);
-    if (!created.ok && !/already exists|7406/i.test(created.output)) {
-      throw new Error(
-        `Failed to auto-create D1 database "${params.missingD1Name}": ${redactSecrets(created.output || 'unknown error')}`
-      );
+    if (!created.ok) {
+      if (/\b7406\b|maximum number of d1 databases/i.test(created.output)) {
+        throw new Error(
+          `Failed to auto-create D1 database "${params.missingD1Name}": Cloudflare D1 database limit reached on this account (${redactSecrets(created.output)}). Delete an unused D1 database or pass --db-id=<uuid> to reuse an existing database.`
+        );
+      }
+      if (!/already exists|\b7502\b/i.test(created.output)) {
+        throw new Error(
+          `Failed to auto-create D1 database "${params.missingD1Name}": ${redactSecrets(created.output || 'unknown error')}`
+        );
+      }
     }
     console.log(`[auto-provision] Provisioned D1 database "${params.missingD1Name}".`);
   }
@@ -1290,13 +1301,24 @@ export function autoCreateMissingCloudflareResources(params: {
       ['--no-install', 'wrangler', 'r2', 'bucket', 'create', bucketName],
       runCli
     );
-    if (!created.ok && !/10004|already exists/i.test(created.output)) {
-      throw new Error(
-        `Failed to auto-create R2 bucket "${bucketName}": ${redactSecrets(created.output || 'unknown error')}`
-      );
+    if (!created.ok) {
+      if (isR2NotEnabledError(created.output) && params.allowR2FallbackOnDisabled) {
+        r2DisabledFallback = true;
+        console.log(
+          `[auto-provision] Cloudflare R2 is not enabled on this account; activating D1/KV source storage fallback for "${params.env}".`
+        );
+        break;
+      }
+      if (!/10004|already exists/i.test(created.output)) {
+        throw new Error(
+          `Failed to auto-create R2 bucket "${bucketName}": ${redactSecrets(created.output || 'unknown error')}`
+        );
+      }
     }
     console.log(`[auto-provision] Provisioned R2 bucket "${bucketName}".`);
   }
+
+  return { r2DisabledFallback };
 }
 
 const OPTIONAL_DEPLOY_SECRET_KEYS = [
@@ -1445,22 +1467,36 @@ export function putWorkerSecret(params: {
   value: string;
   env: DeployEnvironment;
   resolvedConfigPath: string | null;
+  accountId?: string | null;
+  workerName?: string | null;
   runSecretPutCli?: (args: string[], stdinValue: string) => { status: number | null; stdout: string; stderr: string };
 }): void {
   const envArgs = params.env === 'production' ? [] : ['--env', params.env];
   const cfgArgs = params.resolvedConfigPath ? ['--config', params.resolvedConfigPath] : [];
-  const rawArgs = ['secret', 'put', params.name, ...cfgArgs, ...envArgs];
+  const nameArgs = !params.resolvedConfigPath && params.workerName ? ['--name', params.workerName] : [];
+  const rawArgs = [
+    'secret',
+    'put',
+    params.name,
+    ...nameArgs,
+    ...cfgArgs,
+    ...(nameArgs.length > 0 ? [] : envArgs),
+  ];
   const res = params.runSecretPutCli
     ? params.runSecretPutCli(rawArgs, params.value)
     : (() => {
         const resolved = resolveCliInvocation('wrangler', rawArgs);
+        const spawnEnv: NodeJS.ProcessEnv = {
+          ...process.env,
+          CLOUDFLARE_ENV: '',
+        };
+        if (params.accountId?.trim()) {
+          spawnEnv.CLOUDFLARE_ACCOUNT_ID = params.accountId.trim();
+        }
         const proc = spawnSync(resolved.cmd, resolved.args, {
           input: params.value,
           encoding: 'utf8',
-          env: {
-            ...process.env,
-            CLOUDFLARE_ENV: params.env === 'production' ? '' : params.env,
-          },
+          env: spawnEnv,
           shell: false,
         });
         return {
@@ -1485,15 +1521,25 @@ export async function provisionAndVerifyRequiredSecrets(params: {
   kvNamespaces: CloudflareKvRecord[];
   deployedWorkerUrl: string | null;
   workerExistedBefore: boolean;
+  accountId?: string | null;
   runCli?: CliRunnerFn;
   runSecretPutCli?: (args: string[], stdinValue: string) => { status: number | null; stdout: string; stderr: string };
   envVars?: Record<string, string | undefined>;
 }): Promise<string | null> {
   const envVars = params.envVars ?? process.env;
+  const effectiveAccountId = params.accountId?.trim() || envVars.CLOUDFLARE_ACCOUNT_ID?.trim() || null;
+  const scopedRunCli =
+    params.runCli ??
+    createScopedCliRunner({
+      ...(effectiveAccountId ? { CLOUDFLARE_ACCOUNT_ID: effectiveAccountId } : {}),
+      CLOUDFLARE_ENV: '',
+    });
+
   const secretList = listWorkerSecrets({
     env: params.opts.env,
     resolvedConfigPath: params.resolvedConfigPath,
-    runCli: params.runCli,
+    workerName: params.resolvedConfig.workerName,
+    runCli: scopedRunCli,
   });
   if (!secretList.ok) {
     throw new Error(
@@ -1520,6 +1566,8 @@ export async function provisionAndVerifyRequiredSecrets(params: {
       value: item.value,
       env: params.opts.env,
       resolvedConfigPath: params.resolvedConfigPath,
+      accountId: effectiveAccountId,
+      workerName: params.resolvedConfig.workerName,
       runSecretPutCli: params.runSecretPutCli,
     });
     const sourceLabel =
@@ -1534,7 +1582,8 @@ export async function provisionAndVerifyRequiredSecrets(params: {
   const verifiedList = listWorkerSecrets({
     env: params.opts.env,
     resolvedConfigPath: params.resolvedConfigPath,
-    runCli: params.runCli,
+    workerName: params.resolvedConfig.workerName,
+    runCli: scopedRunCli,
   });
   if (!verifiedList.ok) {
     throw new Error(
@@ -1544,7 +1593,7 @@ export async function provisionAndVerifyRequiredSecrets(params: {
 
   const finalCheck = validateRemoteResourcesAndSecrets({
     config: params.resolvedConfig,
-    expectedAccountId: envVars.CLOUDFLARE_ACCOUNT_ID?.trim() || undefined,
+    expectedAccountId: effectiveAccountId || undefined,
     d1Databases: params.d1Databases,
     kvNamespaces: params.kvNamespaces,
     kvTitle: params.opts.kvTitle,

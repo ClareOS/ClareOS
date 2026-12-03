@@ -134,11 +134,17 @@ export function parseWranglerD1TableNames(output: string): string[] {
   return names;
 }
 
+export function isInternalD1SystemTable(name: string): boolean {
+  return /^(?:sqlite_|_cf_)/i.test(name);
+}
+
 export function validateD1MigrationTableState(
   tables: readonly string[]
 ): { fresh: boolean } {
   const hasMigrationTable = tables.includes('d1_migrations');
-  const applicationTables = tables.filter((name) => name !== 'd1_migrations');
+  const applicationTables = tables.filter(
+    (name) => name !== 'd1_migrations' && !isInternalD1SystemTable(name)
+  );
 
   if (!hasMigrationTable && applicationTables.length > 0) {
     throw new Error(
@@ -333,11 +339,23 @@ export function validatePostMigrationSchemaState(input: {
     );
   }
 
+  const applicationTableCount = input.tables.filter((name) => !isInternalD1SystemTable(name)).length;
+
   return {
     appliedCount: applied.length,
-    tableCount: input.tables.length,
+    tableCount: applicationTableCount,
     ...(input.indexes !== undefined ? { indexCount: input.indexes.length } : {}),
   };
+}
+
+function buildD1SqlCommand(baseExecuteCommand: string[], sql: string): string[] {
+  const cmd = [...baseExecuteCommand];
+  const commandIndex = cmd.indexOf('--command');
+  if (commandIndex < 0 || !cmd[commandIndex + 1]) {
+    throw new Error('Cannot safely construct the read-only D1 schema verification query.');
+  }
+  cmd[commandIndex + 1] = sql;
+  return cmd;
 }
 
 function runD1SqlCommand(
@@ -345,12 +363,7 @@ function runD1SqlCommand(
   sql: string,
   runCli: CliRunnerFn
 ): string {
-  const cmd = [...baseExecuteCommand];
-  const commandIndex = cmd.indexOf('--command');
-  if (commandIndex < 0 || !cmd[commandIndex + 1]) {
-    throw new Error('Cannot safely construct the read-only D1 schema verification query.');
-  }
-  cmd[commandIndex + 1] = sql;
+  const cmd = buildD1SqlCommand(baseExecuteCommand, sql);
 
   console.log(`    $ ${cmd.join(' ')}`);
   const result = runCli(cmd[0], cmd.slice(1));
@@ -382,7 +395,7 @@ export function runD1SchemaIntegrityAudit(
 } {
   const indexOutput = runD1SqlCommand(
     baseExecuteCommand,
-    "SELECT name FROM sqlite_schema WHERE type = 'index' AND name NOT LIKE 'sqlite_%' ORDER BY name;",
+    "SELECT name FROM sqlite_schema WHERE type = 'index' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' ORDER BY name;",
     runCli
   );
   const indexRows = parseWranglerD1Rows<{ name?: unknown }>(indexOutput);
@@ -405,8 +418,28 @@ export function runD1SchemaIntegrityAudit(
       .filter((name) => name.length > 0);
   }
 
-  const fkOutput = runD1SqlCommand(baseExecuteCommand, 'PRAGMA foreign_key_check;', runCli);
-  const fkRows = parseWranglerD1Rows<Record<string, unknown>>(fkOutput);
+  const fkCmd = buildD1SqlCommand(baseExecuteCommand, 'PRAGMA foreign_key_check;');
+  console.log(`    $ ${fkCmd.join(' ')}`);
+  const fkRes = runCli(fkCmd[0], fkCmd.slice(1));
+  if (fkRes.status !== 0) {
+    const combinedOutput = `${fkRes.stderr || ''}\n${fkRes.stdout || ''}`;
+    if (/(?:not authori[sz]ed|SQLITE_AUTH)/i.test(combinedOutput)) {
+      console.log(
+        '    [schema-verify] Remote D1 restricts PRAGMA foreign_key_check (SQLITE_AUTH); continuing with table, index, and column verification.'
+      );
+      return { indexes, tableColumns };
+    }
+    if (fkRes.stderr) {
+      process.stderr.write(redactSecrets(fkRes.stderr));
+    }
+    throw new Error(
+      `Remote D1 query "PRAGMA foreign_key_check;" failed with exit code ${fkRes.status ?? 'unknown'}.`
+    );
+  }
+  if (fkRes.stderr) {
+    process.stderr.write(redactSecrets(fkRes.stderr));
+  }
+  const fkRows = parseWranglerD1Rows<Record<string, unknown>>(fkRes.stdout.trim());
   if (fkRows === null) {
     return { indexes, tableColumns };
   }

@@ -49,7 +49,7 @@ export async function exportD1SchemaAndData(
     token,
     accountId,
     databaseId,
-    `SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY CASE type WHEN 'table' THEN 1 WHEN 'index' THEN 2 WHEN 'view' THEN 3 ELSE 4 END, name ASC`
+    `SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' ORDER BY CASE type WHEN 'table' THEN 1 WHEN 'index' THEN 2 WHEN 'view' THEN 3 ELSE 4 END, name ASC`
   );
   const statements = (schemaRows[0]?.results || [])
     .map((r) => (typeof r.sql === 'string' ? `${r.sql.trim()};` : ''))

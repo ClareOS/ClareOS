@@ -92,7 +92,9 @@ Open `http://localhost:3000` and register an organization and Super Admin user.
 
 ClareOS is pre-configured for installation-independent Cloudflare deployment with automatic discovery and safe provisioning of **D1 (`DB`)**, **R2 (`SOURCE_BUCKET`)**, and **KV (`APP_KV`)** — compatible with both **Workers Free** and **Workers Paid** plans, and supporting self-hosted Node.js (`npm run build && npm run start`) out of the box:
 
-*(Fork this repository and point a Cloudflare Deploy button at your fork's repository URL to deploy from the Cloudflare Dashboard, or deploy locally / via Cloudflare Workers Builds below.)*
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ClareOS/ClareOS)
+
+> **Important Workers Builds Settings:** When deploying via **Deploy to Cloudflare** (or **Cloudflare Workers Builds** from `ClareOS/ClareOS` or your fork), set **Build command** to `npm run build`, **Deploy command** to `npm run deploy`, and **Production branch** to `main`. Bare `wrangler deploy` is intentionally blocked so D1 migrations and Stage 5 schema verification always complete before Worker rollout.
 
 **Local deployment:**
 

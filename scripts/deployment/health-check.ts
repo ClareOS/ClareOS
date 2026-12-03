@@ -79,12 +79,12 @@ export interface VerifyLiveHealthOptions {
 
 export async function verifyLiveHealthEndpoint(
   baseUrl: string,
-  optionsOrDelays: readonly number[] | VerifyLiveHealthOptions = [0, 2000, 3500]
+  optionsOrDelays: readonly number[] | VerifyLiveHealthOptions = [0, 2000, 3500, 5000]
 ): Promise<void> {
   const opts: VerifyLiveHealthOptions = Array.isArray(optionsOrDelays)
     ? { retryDelaysMs: optionsOrDelays }
     : (optionsOrDelays as VerifyLiveHealthOptions);
-  const retryDelaysMs = opts.waitMsOverride ?? opts.retryDelaysMs ?? [0, 2000, 3500];
+  const retryDelaysMs = opts.waitMsOverride ?? opts.retryDelaysMs ?? [0, 2000, 3500, 5000];
   const fetchImpl = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? 10_000;
 

@@ -3,8 +3,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { resolveUnifiedDeployOptions, runDeploy } from '../scripts/deploy';
-import { REQUIRED_CORE_APPLICATION_TABLES } from '../scripts/deployment/migrations';
 import {
+  REQUIRED_CORE_APPLICATION_TABLES,
+  REQUIRED_CRITICAL_INDEXES,
+} from '../scripts/deployment/migrations';
+import {
+  autoCreateMissingCloudflareResources,
+  provisionAndVerifyRequiredSecrets,
+} from '../scripts/deployment/resources';
+import {
+  collectAncestorProcessCommands,
   evaluateWranglerBuildGate,
   hasVerifiedPrebuiltArtifacts,
 } from '../scripts/wrangler-build-guard';
@@ -444,5 +452,354 @@ describe('Simplified Two-Command Deployment (npm run build & npm run deploy)', (
       secretProvisioning: 'passed',
       healthCheck: 'failed',
     });
+  });
+
+  it('distinguishes D1 quota exhaustion (7406) from duplicate name (7502) and activates R2 fallback when bucket create returns 10042', () => {
+    expect(() =>
+      autoCreateMissingCloudflareResources({
+        env: 'production',
+        missingD1Name: 'clareos-db',
+        missingKvTitle: null,
+        allowProductionD1Create: true,
+        runCli: () => ({
+          status: 1,
+          stdout: '',
+          stderr: 'You have reached the maximum number of D1 databases for your account. [code: 7406]',
+        }),
+      })
+    ).toThrow(/D1 database limit reached.*7406/i);
+
+    const dupResult = autoCreateMissingCloudflareResources({
+      env: 'production',
+      missingD1Name: 'clareos-db',
+      missingKvTitle: null,
+      allowProductionD1Create: true,
+      runCli: () => ({
+        status: 1,
+        stdout: '',
+        stderr: 'A database with that name already exists [code: 7502]',
+      }),
+    });
+    expect(dupResult).toEqual({ r2DisabledFallback: false });
+
+    const r2Disabled = autoCreateMissingCloudflareResources({
+      env: 'production',
+      missingD1Name: null,
+      missingKvTitle: null,
+      missingR2Buckets: ['clareos-source-bucket'],
+      allowR2FallbackOnDisabled: true,
+      runCli: () => ({
+        status: 1,
+        stdout: '',
+        stderr: 'Please enable R2 through the Cloudflare Dashboard [code: 10042]',
+      }),
+    });
+    expect(r2Disabled).toEqual({ r2DisabledFallback: true });
+  });
+
+  it('passes verified accountId and WORKERS_CI_URL fallback into secret provisioning and verifies worker-scoped secret ops', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clareos-deploy-ciurl-'));
+    cleanups.push(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+    createTempRepoFixture(tempDir);
+
+    const acctId = '0123456789abcdef0123456789abcdef';
+    const d1Uuid = '11111111-2222-4333-8444-555555555555';
+    const kvId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    let capturedAccountId: string | null | undefined;
+    let capturedWorkerUrl: string | null | undefined;
+
+    await runDeploy(
+      { argv: [], rootDir: tempDir },
+      {
+        envVars: {
+          WORKERS_CI: '1',
+          WORKERS_CI_BRANCH: 'main',
+          WORKERS_CI_URL: 'https://clareos.ci-fallback.workers.dev/ignored-path',
+        },
+        runCli: (_cmd, args) => {
+          const joined = args.join(' ');
+          if (joined.includes('whoami')) {
+            return {
+              status: 0,
+              stdout: JSON.stringify({
+                loggedIn: true,
+                authType: 'Account API Token',
+                accounts: [{ id: acctId, name: 'ClareOS CI' }],
+              }),
+              stderr: '',
+            };
+          }
+          if (joined.includes('secret list')) {
+            return { status: 0, stdout: JSON.stringify([{ name: 'ENCRYPTION_KEY' }, { name: 'APP_URL' }]), stderr: '' };
+          }
+          if (joined.includes('d1 list')) return { status: 0, stdout: JSON.stringify([{ uuid: d1Uuid, name: 'clareos-db' }]), stderr: '' };
+          if (joined.includes('kv namespace list')) return { status: 0, stdout: JSON.stringify([{ id: kvId, title: 'clareos-app-kv' }]), stderr: '' };
+          if (joined.includes('r2 bucket list')) return { status: 0, stdout: JSON.stringify([{ name: 'clareos-source-bucket' }]), stderr: '' };
+          if (joined.includes('sqlite_master')) {
+            return {
+              status: 0,
+              stdout: JSON.stringify([{ success: true, results: REQUIRED_CORE_APPLICATION_TABLES.map((name) => ({ name })) }]),
+              stderr: '',
+            };
+          }
+          if (joined.includes('FROM d1_migrations')) {
+            return {
+              status: 0,
+              stdout: JSON.stringify([{ success: true, results: REQUIRED_MIGRATIONS.map((name) => ({ name })) }]),
+              stderr: '',
+            };
+          }
+          if (joined.includes('wrangler deploy') && !joined.includes('--dry-run')) {
+            return { status: 0, stdout: 'Uploaded clareos', stderr: '' };
+          }
+          return { status: 0, stdout: 'ok', stderr: '' };
+        },
+        provisionSecretsFn: async ({ accountId, deployedWorkerUrl }) => {
+          capturedAccountId = accountId;
+          capturedWorkerUrl = deployedWorkerUrl;
+          return deployedWorkerUrl;
+        },
+        verifyHealthFn: async () => {},
+      }
+    );
+
+    expect(capturedAccountId).toBe(acctId);
+    expect(capturedWorkerUrl).toBe('https://clareos.ci-fallback.workers.dev');
+
+    const putCalls: Array<{ args: string[]; stdin: string }> = [];
+    const provisionedSecrets = ['SESSION_SECRET'];
+    const verifiedAppUrl = await provisionAndVerifyRequiredSecrets({
+      opts: resolveUnifiedDeployOptions(['--env=staging']),
+      resolvedConfig: {
+        env: 'staging',
+        workerName: 'clareos-staging',
+        accountId: null,
+        hasD1: true,
+        hasKv: true,
+        r2Enabled: false,
+        queuesEnabled: false,
+        databaseName: 'clareos-db-staging',
+        databaseId: d1Uuid,
+        kvNamespaceId: kvId,
+        bucketNames: [],
+        vars: {},
+      },
+      resolvedConfigPath: null,
+      d1Databases: [{ uuid: d1Uuid, name: 'clareos-db-staging' }],
+      kvNamespaces: [{ id: kvId, title: 'clareos-app-kv-staging' }],
+      deployedWorkerUrl: 'https://clareos-staging.example.workers.dev',
+      workerExistedBefore: false,
+      accountId: acctId,
+      envVars: {},
+      runCli: (_cmd, args) => {
+        if (args.includes('secret') && args.includes('list')) {
+          expect(args).toContain('--name');
+          expect(args).toContain('clareos-staging');
+          return {
+            status: 0,
+            stdout: JSON.stringify(provisionedSecrets.map((name) => ({ name }))),
+            stderr: '',
+          };
+        }
+        return { status: 0, stdout: 'ok', stderr: '' };
+      },
+      runSecretPutCli: (args, stdin) => {
+        putCalls.push({ args, stdin });
+        const keyName = args[2];
+        if (keyName) provisionedSecrets.push(keyName);
+        return { status: 0, stdout: 'ok', stderr: '' };
+      },
+    });
+
+    expect(verifiedAppUrl).toBe('https://clareos-staging.example.workers.dev');
+    expect(putCalls.map((c) => c.args[2])).toEqual(['ENCRYPTION_KEY', 'APP_URL']);
+    expect(putCalls[0].args).toContain('--name');
+    expect(putCalls[0].args).toContain('clareos-staging');
+  });
+
+  it('inspects ancestor process commands safely and exposes a one-click Deploy to Cloudflare button in README.md', () => {
+    const ancestors = collectAncestorProcessCommands(process.pid, 2);
+    expect(ancestors.length).toBeGreaterThan(0);
+
+    const readme = fs.readFileSync(path.join(process.cwd(), 'README.md'), 'utf8');
+    expect(readme).toContain('https://deploy.workers.cloudflare.com/?url=https://github.com/ClareOS/ClareOS');
+  });
+
+  it('deploys cleanly when fresh remote D1 contains _cf_KV and tolerates remote D1 SQLITE_AUTH on PRAGMA foreign_key_check while still failing on other query errors', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clareos-deploy-cfkv-'));
+    cleanups.push(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+    createTempRepoFixture(tempDir);
+
+    const acctId = 'd19c22c445b730388a4015637e19108e';
+    const d1Uuid = 'b59639fe-4f9a-4fb1-afa8-2b466bc873dc';
+    const kvId = '4c679fa42b1d4bd3903ab7ad04d492e1';
+    let applied = false;
+    let tableQuerySql = '';
+
+    const result = await runDeploy(
+      { argv: [], rootDir: tempDir },
+      {
+        envVars: { WORKERS_CI: '1', WORKERS_CI_BRANCH: 'main' },
+        runCli: (_cmd, args) => {
+          const joined = args.join(' ');
+          if (joined.includes('whoami')) {
+            return {
+              status: 0,
+              stdout: JSON.stringify({
+                loggedIn: true,
+                authType: 'User API Token',
+                email: 'deployer@example.com',
+                accounts: [{ id: acctId, name: 'Deploy Account' }],
+              }),
+              stderr: '',
+            };
+          }
+          if (joined.includes('secret list')) {
+            return { status: 0, stdout: JSON.stringify([{ name: 'ENCRYPTION_KEY' }, { name: 'APP_URL' }]), stderr: '' };
+          }
+          if (joined.includes('d1 list')) {
+            return { status: 0, stdout: JSON.stringify([{ uuid: d1Uuid, name: 'clareos-db' }]), stderr: '' };
+          }
+          if (joined.includes('kv namespace list')) {
+            return { status: 0, stdout: JSON.stringify([{ id: kvId, title: 'clareos-app-kv' }]), stderr: '' };
+          }
+          if (joined.includes('r2 bucket list')) {
+            return { status: 0, stdout: JSON.stringify([{ name: 'clareos-source-bucket' }]), stderr: '' };
+          }
+          if (joined.includes('d1 migrations apply')) {
+            applied = true;
+            return { status: 0, stdout: `Applied ${REQUIRED_MIGRATIONS.length} migrations`, stderr: '' };
+          }
+          if (joined.includes('sqlite_master') && joined.includes("type = 'table'")) {
+            tableQuerySql = joined;
+            const tables = applied ? ['_cf_KV', ...REQUIRED_CORE_APPLICATION_TABLES] : ['_cf_KV'];
+            return {
+              status: 0,
+              stdout: JSON.stringify([{ success: true, results: tables.map((name) => ({ name })) }]),
+              stderr: '',
+            };
+          }
+          if (joined.includes('FROM d1_migrations')) {
+            return {
+              status: 0,
+              stdout: JSON.stringify([{ success: true, results: REQUIRED_MIGRATIONS.map((name) => ({ name })) }]),
+              stderr: '',
+            };
+          }
+          if (joined.includes('sqlite_schema') && joined.includes("type = 'index'")) {
+            expect(joined).toContain("name NOT LIKE '_cf_%'");
+            return {
+              status: 0,
+              stdout: JSON.stringify([{ success: true, results: REQUIRED_CRITICAL_INDEXES.map((name) => ({ name })) }]),
+              stderr: '',
+            };
+          }
+          const tableInfoMatch = joined.match(/PRAGMA table_info\(([a-z_]+)\)/i);
+          if (tableInfoMatch) {
+            return {
+              status: 0,
+              stdout: JSON.stringify([
+                {
+                  success: true,
+                  results: ['id', 'email', 'password_hash', 'slug', 'owner_user_id', 'organization_id', 'user_id', 'role', 'token_hash', 'expires_at', 'cf_account_id', 'name', 'status', 'lifecycle_status'].map((name) => ({ name })),
+                },
+              ]),
+              stderr: '',
+            };
+          }
+          if (joined.includes('PRAGMA foreign_key_check')) {
+            return {
+              status: 1,
+              stdout: '',
+              stderr: '✘ [ERROR] not authorized: SQLITE_AUTH [code: 7500]',
+            };
+          }
+          if (joined.includes('wrangler deploy') && !joined.includes('--dry-run')) {
+            return { status: 0, stdout: 'Published clareos\nhttps://clareos.example-acct.workers.dev', stderr: '' };
+          }
+          return { status: 0, stdout: 'ok', stderr: '' };
+        },
+        provisionSecretsFn: async ({ deployedWorkerUrl }) => deployedWorkerUrl,
+        verifyHealthFn: async () => {},
+      }
+    );
+
+    expect(applied).toBe(true);
+    expect(tableQuerySql).toContain("name NOT LIKE '_cf_%'");
+    expect(result?.stages).toEqual({
+      authAndDiscovery: 'passed',
+      migrations: 'passed',
+      stage5SchemaVerification: 'passed',
+      workerDeploy: 'passed',
+      secretProvisioning: 'passed',
+      healthCheck: 'passed',
+    });
+
+    await expect(
+      runDeploy(
+        { argv: [], rootDir: tempDir },
+        {
+          envVars: { WORKERS_CI: '1', WORKERS_CI_BRANCH: 'main' },
+          runCli: (_cmd, args) => {
+            const joined = args.join(' ');
+            if (joined.includes('whoami')) {
+              return {
+                status: 0,
+                stdout: JSON.stringify({
+                  loggedIn: true,
+                  authType: 'User API Token',
+                  accounts: [{ id: acctId, name: 'Deploy Account' }],
+                }),
+                stderr: '',
+              };
+            }
+            if (joined.includes('secret list')) {
+              return { status: 0, stdout: JSON.stringify([{ name: 'ENCRYPTION_KEY' }, { name: 'APP_URL' }]), stderr: '' };
+            }
+            if (joined.includes('d1 list')) return { status: 0, stdout: JSON.stringify([{ uuid: d1Uuid, name: 'clareos-db' }]), stderr: '' };
+            if (joined.includes('kv namespace list')) return { status: 0, stdout: JSON.stringify([{ id: kvId, title: 'clareos-app-kv' }]), stderr: '' };
+            if (joined.includes('r2 bucket list')) return { status: 0, stdout: JSON.stringify([{ name: 'clareos-source-bucket' }]), stderr: '' };
+            if (joined.includes('sqlite_master') && joined.includes("type = 'table'")) {
+              return {
+                status: 0,
+                stdout: JSON.stringify([{ success: true, results: ['_cf_KV', ...REQUIRED_CORE_APPLICATION_TABLES].map((name) => ({ name })) }]),
+                stderr: '',
+              };
+            }
+            if (joined.includes('FROM d1_migrations')) {
+              return {
+                status: 0,
+                stdout: JSON.stringify([{ success: true, results: REQUIRED_MIGRATIONS.map((name) => ({ name })) }]),
+                stderr: '',
+              };
+            }
+            if (joined.includes('sqlite_schema') && joined.includes("type = 'index'")) {
+              return {
+                status: 0,
+                stdout: JSON.stringify([{ success: true, results: REQUIRED_CRITICAL_INDEXES.map((name) => ({ name })) }]),
+                stderr: '',
+              };
+            }
+            if (/PRAGMA table_info\(([a-z_]+)\)/i.test(joined)) {
+              return {
+                status: 0,
+                stdout: JSON.stringify([
+                  {
+                    success: true,
+                    results: ['id', 'email', 'password_hash', 'slug', 'owner_user_id', 'organization_id', 'user_id', 'role', 'token_hash', 'expires_at', 'cf_account_id', 'name', 'status', 'lifecycle_status'].map((name) => ({ name })),
+                  },
+                ]),
+                stderr: '',
+              };
+            }
+            if (joined.includes('PRAGMA foreign_key_check')) {
+              return { status: 1, stdout: '', stderr: '503 Service Unavailable calling Cloudflare D1 API' };
+            }
+            return { status: 0, stdout: 'ok', stderr: '' };
+          },
+          verifyHealthFn: async () => {},
+        }
+      )
+    ).rejects.toThrow(/PRAGMA foreign_key_check/);
   });
 });
