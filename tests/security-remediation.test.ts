@@ -769,9 +769,10 @@ describe('Security Remediation Pass Regression Suite', () => {
         }),
         ctx.env
       );
+      expect(setupRes.status).toBe(200);
       const { secret } = (await setupRes.json()) as { secret: string };
       const { generateTotpCode } = await import('../src/worker/crypto');
-      await ctx.app.fetch(
+      const enableRes = await ctx.app.fetch(
         new Request('https://test.worker-manager.local/api/auth/mfa/enable', {
           method: 'POST',
           headers: {
@@ -783,6 +784,7 @@ describe('Security Remediation Pass Regression Suite', () => {
         }),
         ctx.env
       );
+      expect(enableRes.status).toBe(200);
 
       const mfaBypassOptsRes = await ctx.app.fetch(
         new Request('https://test.worker-manager.local/api/auth/passkeys/login-options', {
@@ -793,11 +795,40 @@ describe('Security Remediation Pass Regression Suite', () => {
         ctx.env
       );
       const mfaBypassOpts = (await mfaBypassOptsRes.json()) as { challenge: string };
-      const uvTrueAssertion = await createWebAuthnAssertion({
+      const uvFalseAssertion = await createWebAuthnAssertion({
         privateKey: esKey.privateKey,
         alg: 'ES256',
         challenge: mfaBypassOpts.challenge,
         signCount: 3,
+        flags: 0x01, // UP=1, UV=0
+      });
+      const uvFalseRes = await ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/auth/passkeys/login-verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ credentialId: esCredId, ...uvFalseAssertion }),
+        }),
+        ctx.env
+      );
+      expect(uvFalseRes.status).toBe(200);
+      const uvFalseJson = (await uvFalseRes.json()) as { mfaRequired?: boolean };
+      expect(uvFalseJson.mfaRequired).toBe(true);
+
+      const mfaBypassOptsRes2 = await ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/auth/passkeys/login-options', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: 'passkey-a@example.com' }),
+        }),
+        ctx.env
+      );
+      expect(mfaBypassOptsRes2.status).toBe(200);
+      const mfaBypassOpts2 = (await mfaBypassOptsRes2.json()) as { challenge: string };
+      const uvTrueAssertion = await createWebAuthnAssertion({
+        privateKey: esKey.privateKey,
+        alg: 'ES256',
+        challenge: mfaBypassOpts2.challenge,
+        signCount: 4,
         flags: 0x05, // UP=1, UV=1
       });
       const uvTrueRes = await ctx.app.fetch(
