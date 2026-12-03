@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -35,11 +35,16 @@ function resolveBin(name: string): string {
   return name;
 }
 
-function runSync(cmd: string, args: string[], options?: { input?: string; quiet?: boolean }) {
+function runSync(
+  cmd: string,
+  args: string[],
+  options?: { input?: string; quiet?: boolean; env?: Record<string, string | undefined> }
+) {
   return spawnSync(cmd, args, {
     cwd: process.cwd(),
     encoding: 'utf8',
     input: options?.input,
+    env: options?.env ? { ...process.env, ...options.env } : process.env,
     stdio: options?.quiet ? ['pipe', 'pipe', 'pipe'] : ['pipe', 'inherit', 'inherit'],
   });
 }
@@ -240,11 +245,11 @@ export function runPreflightChecks(options: {
 
       if (distReady && wranglerExists && checkOnly) {
         const dryOut = path.join(os.tmpdir(), `clareos-preflight-dry-run-${process.pid}`);
-        const envArgs = ['--env', targetEnv === 'production' ? '' : targetEnv];
+        const envArgs = targetEnv === 'production' ? [] : ['--env', targetEnv];
         const dryRes = runSync(
           wranglerBin,
           ['deploy', '--dry-run', '--outdir', dryOut, ...envArgs],
-          { quiet: true }
+          { quiet: true, env: { CLAREOS_WRANGLER_DRY_RUN: '1' } }
         );
         fs.rmSync(dryOut, { recursive: true, force: true });
         results.push({
@@ -379,18 +384,9 @@ async function main() {
       return;
     }
 
-    // Legacy path guard (unreachable due to unified delegation above)
-    try {
-      deployStdout = execFileSync(wranglerBin, ['deploy'], {
-        cwd: root,
-        encoding: 'utf8',
-        stdio: ['inherit', 'pipe', 'inherit'],
-      });
-      if (deployStdout) process.stdout.write(deployStdout);
-    } catch (err) {
-      console.error('wrangler deploy failed:', err instanceof Error ? err.message : String(err));
-      process.exit(1);
-    }
+    throw new Error(
+      'Refusing direct Wrangler deployment without Stage 1-7 migration and schema verification gates.'
+    );
   }
 
   // Backward-compatible --post-deploy mode: never overwrite existing secrets

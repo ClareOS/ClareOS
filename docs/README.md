@@ -102,5 +102,6 @@ Welcome to the official documentation for **ClareOS** — a multi-tenant control
 - [D1 Migration Dependency Map](./audits/D1_MIGRATION_DEPENDENCY_MAP.md)
 - [D1 Migration Remediation Report](./audits/D1_MIGRATION_REMEDIATION_REPORT.md)
 - [D1 Production Readiness Report](./audits/D1_PRODUCTION_READINESS.md)
+- [D1 Deployment Pipeline & Schema Initialization Repair (Phase 10)](./audits/D1_DEPLOYMENT_PIPELINE_REPAIR.md)
 
 > **Note on Legacy Root Docs:** Earlier standalone Markdown files at the repository root (`API.md`, `DATABASE.md`, `SECURITY.md`, etc.) document the initial release (`0001`–`0003` migrations). This `docs/` guide covers the complete current codebase including migrations `0001`–`0017` (RBAC overrides, WebAuthn passkeys, canary rollouts, Git auto-deploy triggers, observability live tail, alerting webhooks, hardened proxy gateway policies, and Cloudflare OAuth 2.0 + PKCE account integrations).

@@ -289,5 +289,23 @@ describe('D1 Schema Readiness, Migration Tracking & Registration Flow', () => {
         role: 'super_admin',
       },
     });
+
+    // 6. Verify Argon2id password hash + session persistence in D1 without any optional external API integrations
+    expect(env.RESEND_API_KEY).toBeUndefined();
+    expect(env.EMAIL_WEBHOOK_URL).toBeUndefined();
+    expect(env.GEMINI_API_KEY).toBeUndefined();
+    expect(env.CLOUDFLARE_OAUTH_CLIENT_ID).toBeUndefined();
+    expect(env.CLAREOS_BROKER_BASE_URL).toBeUndefined();
+
+    const storedUser = db.raw
+      .prepare(`SELECT id, email, password_hash FROM users WHERE email = 'verified-founder@example.com'`)
+      .get() as { id: string; email: string; password_hash: string } | undefined;
+    expect(storedUser?.password_hash.startsWith('$argon2id$v=19$')).toBe(true);
+
+    const sessionRow = db.raw
+      .prepare(`SELECT id, user_id, organization_id FROM sessions WHERE user_id = ?`)
+      .get(storedUser!.id) as { id: string; user_id: string; organization_id: string } | undefined;
+    expect(sessionRow?.user_id).toBe(storedUser!.id);
+    expect(sessionRow?.organization_id).toBeTruthy();
   });
 });

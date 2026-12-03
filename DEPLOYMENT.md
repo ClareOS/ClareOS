@@ -6,17 +6,17 @@
 
 ## Option A: One-Click Cloudflare Deploy (`npm run deploy`) (Recommended)
 
-`wrangler.toml` omits static resource IDs (`account_id`, `database_id`, and KV `id`) and uses environment-scoped resource names (`clareos-db`, `clareos-db-staging`, `clareos-db-preview`) so Cloudflare automatically creates, reuses, provisions, and isolates bindings per target environment:
-- **D1 Database** (`DB`) — `npm run deploy` runs preflight checks, resolves/creates the target D1 database, and applies all SQL migrations (`0001_initial.sql` through `0037_phaseE_integrity_closeout.sql`) remotely before deploying the Worker (`DISABLE_RUNTIME_MIGRATIONS = "true"` in `wrangler.toml` prevents concurrent runtime DDL mutations).
-- **R2 Bucket** (`SOURCE_BUCKET`) — automatically provisioned and bound for Worker source bundles and revision snapshots.
-- **KV Namespace** (`APP_KV`) — automatically provisioned and bound for temporary OAuth/proxy state caching and rate limiting.
+`wrangler.toml` omits static resource IDs (`account_id`, `database_id`, and KV `id`) and uses environment-scoped resource names (`clareos-db`, `clareos-db-staging`, `clareos-db-preview`) so the guarded deployment controller resolves and isolates bindings per target environment:
+- **D1 Database** (`DB`) — `npm run deploy -- --approve-migrations` runs source/migration checks, builds the bundle, verifies target Cloudflare account & D1 identity/UUID (refusing to auto-create or replace `production` D1 databases), checks pending migrations, applies `migrations/0001_initial.sql` through `0037_phaseE_integrity_closeout.sql`, verifies complete post-migration schema & `d1_migrations` history, and deploys the Worker **only after schema verification passes** (`DISABLE_RUNTIME_MIGRATIONS = "true"` in `wrangler.toml` prevents concurrent runtime DDL mutations).
+- **R2 Bucket** (`SOURCE_BUCKET`) — automatically provisioned (when `--auto-create` is passed) and bound for Worker source bundles and revision snapshots.
+- **KV Namespace** (`APP_KV`) — bound for temporary OAuth/proxy state caching and rate limiting.
 - **SPA + API Routing** — `[assets]` serves the React dashboard with `run_worker_first = ["/api/*", "/_proxy-gateway/*", "/.well-known/*"]` so API routes, proxy health checks, and domain verification endpoints always execute in the Worker before SPA fallback, and `src/worker/cloudflare-entry.ts` enforces nonce-based CSP/HSTS/clickjacking headers across static and API responses.
 - **Workers Free & Paid Compatible** — `[[queues]]` are disabled by default in `wrangler.toml`; when `DEPLOY_QUEUE` is unbound, ClareOS executes deployments cleanly via `ctx.waitUntil` / inline tasks.
-- **Environment Isolation** — deploy independently to production (`npm run deploy`), staging (`npm run deploy -- --env=staging`), or preview (`npm run deploy -- --env=preview`).
+- **Environment Isolation** — deploy independently to production (`npm run deploy -- --approve-migrations`), staging (`npm run deploy -- --env=staging --approve-migrations`), or preview (`npm run deploy -- --env=preview --approve-migrations`).
 
-### 1. One-Click CLI Deploy (Checks & Provisions All Requirements)
+### 1. One-Click CLI Deploy (Checks, Migrates, Verifies Schema & Health)
 
-ClareOS pins **`wrangler`** directly in `package.json` (`devDependencies`) and includes `scripts/one-click-deploy.ts` (plus `scripts/cloudflare-deploy.ts`) to audit installation independence, build `./dist`, apply remote D1 migrations, deploy the Worker, provision **only missing** `ENCRYPTION_KEY`, `SESSION_SECRET`, and `APP_URL` secrets (never overwriting existing secrets), and verify `GET /api/health`:
+ClareOS pins **`wrangler`** directly in `package.json` (`devDependencies`) and includes `scripts/one-click-deploy.ts` (plus `scripts/cloudflare-deploy.ts`) to enforce the 7-stage deploy sequence, provision **only missing** `ENCRYPTION_KEY`, `SESSION_SECRET`, and `APP_URL` secrets (never overwriting existing secrets), and verify `GET /api/health` (`status: "healthy"`, `database: "ready"`, `missingCount: 0`):
 
 ```bash
 # 1. Install dependencies (including pinned wrangler)
@@ -28,17 +28,36 @@ npx --no-install wrangler login
 # 3. Optional: verify preflight checks, migrations, and wrangler dry-run without deploying
 npm run deploy:check
 
-# 4. Run preflight + build + D1/KV/R2 resolution + remote D1 migrations + deploy + secret init + health probe
-npm run deploy
+# 4. Run 7-stage guarded deploy (source/migration validation -> env & D1 identity -> pending check -> apply migrations -> post-migration schema verification -> Worker deploy -> live /api/health check)
+npm run deploy -- --approve-migrations
 ```
 
 ### Deployment concurrency and lock recovery
 
-The deployment controller acquires an exclusive local lock before making Cloudflare API calls. It prevents overlapping deployments launched from the same working directory on the same host, and it verifies lock ownership before release. This local lock does **not** coordinate separate CI runners or different machines; configure GitHub Actions concurrency or an equivalent shared deployment gate if multiple runners can deploy the same environment.
+The deployment controller acquires an exclusive local lock before making Cloudflare API calls. It prevents overlapping deployments launched from the same working directory on the same host, and it verifies lock ownership before release. Cross-runner production serialization is enforced by `.github/workflows/deploy.yml` via `concurrency: { group: clareos-deploy-production, cancel-in-progress: false }`.
 
-If a process is forcibly terminated, the lock may remain. Do not delete it merely because it is old. First confirm that no deployment process is active, inspect the PID and creation time in the lock file under the operating system temporary directory, and then remove only that confirmed stale lock. Corrupt locks intentionally fail closed and require operator inspection.
+If a process is forcibly terminated, the local lock may remain. Do not delete it merely because it is old. First confirm that no deployment process is active, inspect the PID and creation time in the lock file under the operating system temporary directory, and then remove only that confirmed stale lock. Corrupt locks intentionally fail closed and require operator inspection.
 
-### 2. Deploy via Cloudflare Dashboard Button
+### 2. Automated Production Workflow (`.github/workflows/deploy.yml`)
+
+Pushes to `main` automatically start `.github/workflows/deploy.yml` (manual `workflow_dispatch` is also retained for `main` only and requires `approve_migrations=true`). Staging and preview targets are excluded from `.github/workflows/deploy.yml`:
+
+- **Two-Stage Gate (`preflight` -> `deploy_production`)**: `preflight` validates `refs/heads/main`, `wrangler.toml` production bindings (`clareos` / `clareos-db`), TypeScript, all 37 D1 migrations, unit tests, and the Vite bundle without any deployment secrets.
+- **Server-Side Migration Approval Enforcement**: `deploy_production` targets the GitHub **`production` Protected Environment**. A `push` to `main` pauses at the GitHub Environment gate until a Required Reviewer approves it on GitHub's server; inside the job, the workflow additionally queries `GET /repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/approvals` and verifies an `approved` record for `production` before exporting `CLAREOS_SERVER_APPROVAL_VERIFIED=true`.
+- **Workflow & Branch Restriction**: Both `deploy.yml` and `validateProductionWorkflowAuthorization()` in `scripts/cloudflare-deploy.ts` reject GitHub Actions production deployments from any branch other than `refs/heads/main`, any workflow other than `.github/workflows/deploy.yml@refs/heads/main`, or any run without `CLAREOS_SERVER_APPROVAL_VERIFIED=true`. Production secrets (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `ENCRYPTION_KEY`, `SESSION_SECRET`) must live strictly in the GitHub `production` Protected Environment restricted to `main`.
+
+### 3. Cloudflare Dashboard Git Builds & Direct `wrangler deploy` Bypass Prevention
+
+Direct `wrangler deploy` invocations and Cloudflare Dashboard **Workers Builds** (Git Builds) do not execute `migrations/` or verify post-migration D1 schema parity:
+
+1. **Technical Fail-Closed Build Guard (`scripts/wrangler-build-guard.ts`)**: `wrangler.toml` configures `[build] command = "npm run build:wrangler"`. Before bundling or uploading, `wrangler-build-guard.ts`:
+   - **Blocks Cloudflare Dashboard Git Builds (`WORKERS_CI=1`, `CF_WORKERS_CI=1`, `CF_PAGES=1`)** unconditionally.
+   - **Blocks raw `wrangler deploy` / `bunx --no-install wrangler deploy`** unless invoked by `scripts/cloudflare-deploy.ts` with a fresh ephemeral Stage 5 proof file and token (`CLAREOS_STAGE5_PROOF_FILE` + `CLAREOS_STAGE5_PROOF_TOKEN` proving >= 37 migrations applied in D1) or an active `wrangler deploy --dry-run` invocation (`CLAREOS_WRANGLER_DRY_RUN=1`).
+2. **Operational Dashboard Configuration (Disable Independent Builds)**:
+   - In **Cloudflare Dashboard -> Workers & Pages -> `clareos` -> Settings -> Builds & Deployments**, ensure **Git Integration / Workers Builds** is **Disconnected / Disabled** so pushes to `main` never trigger unapproved independent Cloudflare Dashboard builds alongside GitHub Actions.
+   - Keep `DISABLE_RUNTIME_MIGRATIONS = "true"` in `wrangler.toml` and store production `CLOUDFLARE_API_TOKEN` exclusively inside the GitHub **`production` Protected Environment** (deployment branch policy: `main` only, Required Reviewers enabled).
+
+### 4. Deploy via Cloudflare Dashboard Button (Template Forks)
 
 Fork this repository and point the **Deploy to Cloudflare** button at your own Git repository URL:
 
@@ -46,7 +65,7 @@ Fork this repository and point the **Deploy to Cloudflare** button at your own G
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/<your-org>/<your-fork>)
 ```
 
-Because `wrangler.toml` sets `DISABLE_RUNTIME_MIGRATIONS = "true"`, keep runtime migrations disabled in every production environment. After a Dashboard template deployment, run the guarded migration-only workflow (`npm run deploy:migrate`) against the intended D1 database, then complete the canonical deployment verification. Do not temporarily enable first-request runtime DDL on a live Worker. Configure `ENCRYPTION_KEY`, `SESSION_SECRET`, and `APP_URL` before accepting production traffic.
+Because `wrangler.toml` enables `npm run build:wrangler` and `DISABLE_RUNTIME_MIGRATIONS = "true"`, automated Workers Builds are blocked from silently shipping an unmigrated Worker. Configure GitHub Protected Environment (`production`) with Required Reviewers + secrets and deploy via `.github/workflows/deploy.yml` (or run `npm run deploy -- --approve-migrations` locally). Never temporarily enable first-request runtime DDL on a live Worker, and configure `ENCRYPTION_KEY`, `SESSION_SECRET`, and `APP_URL` before accepting production traffic.
 
 ---
 
@@ -140,14 +159,15 @@ For strict production rollouts where schema changes are managed in CI/CD (or alo
 
 ```bash
 # Apply SQL migrations (0001_initial.sql through 0037_phaseE_integrity_closeout.sql)
-npm run deploy:migrate
+npm run deploy:migrate -- --approve-migrations
 # This invokes the guarded deployment controller in migration-only mode;
-# it validates the selected environment and D1 target and does not deploy the Worker.
+# it verifies environment/D1 identity, checks pending migrations, applies migrations,
+# verifies complete post-migration schema & d1_migrations parity, and does not deploy the Worker.
 # Verify local migration manifest & SQL safety:
 npm run migrations:check
 ```
 
-When `DISABLE_RUNTIME_MIGRATIONS="true"` is configured in `[vars]`, `ensureD1SchemaBootstrapped()` skips runtime DDL mutations and `cloudflare-entry.ts` / `GET /api/health` fail closed with HTTP `503` (`D1_MIGRATIONS_PENDING`) until pending migrations from `migrations/` have been applied. Keep this setting enabled in production; never use runtime bootstrap as a production recovery shortcut.
+When `DISABLE_RUNTIME_MIGRATIONS="true"` is configured in `[vars]`, `ensureD1SchemaBootstrapped()` skips runtime DDL mutations and `cloudflare-entry.ts` / `GET /api/health` fail closed with HTTP `503` (`DATABASE_SCHEMA_NOT_READY` / `D1_MIGRATIONS_PENDING`) until pending migrations from `migrations/` have been applied. Keep this setting enabled in production; never use runtime bootstrap as a production recovery shortcut.
 
 ### 4a. AI Quotas & Operational Retention Variables
 

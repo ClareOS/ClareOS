@@ -4,6 +4,8 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   buildDeployPlan,
+  computePendingMigrations,
+  executeDeployPlan,
   extractDeployedWorkerUrl,
   getKvTitleCandidates,
   injectResolvedResourceIdsIntoToml,
@@ -14,14 +16,21 @@ import {
   parseWranglerD1TableNames,
   parseWranglerEnvironments,
   planOneClickSecrets,
+  REQUIRED_CORE_APPLICATION_TABLES,
   resolveMissingResourceIdsFromRemote,
+  validateDatabaseBindingTarget,
   validateEnvironmentIsolation,
   validateExplicitResourceIds,
+  validateLiveHealthPayload,
+  validatePostMigrationSchemaState,
+  validateProductionWorkflowAuthorization,
   validateRemoteResourcesAndSecrets,
   validateWranglerD1MigrationHistory,
   validateD1MigrationTableState,
+  verifyLiveHealthEndpoint,
   type WranglerEnvironmentConfig,
 } from '../scripts/cloudflare-deploy';
+import { evaluateWranglerBuildGate } from '../scripts/wrangler-build-guard';
 import { inspectMigrationSqlSafety } from '../scripts/migrate-d1';
 import { scanWorkingTree } from '../scripts/scan-git-history';
 import { LocalD1Database } from '../src/runtime/d1-sqlite';
@@ -400,16 +409,18 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
     expect(prodPlan.map((s) => s.id)).toEqual([
       'verify-lint',
       'verify-migrations',
-      'wrangler-whoami',
       'build-bundle',
+      'wrangler-whoami',
       'inspect-secrets',
       'wrangler-dry-run',
-      'verify-d1-migration-history',
+      'check-pending-migrations',
       'apply-d1-migrations',
+      'verify-d1-schema-post-migration',
       'deploy-worker',
     ]);
     const deployStep = prodPlan.find((s) => s.id === 'deploy-worker')!;
     expect(deployStep.command).toEqual(['bunx', '--no-install', 'wrangler', 'deploy']);
+    expect(prodPlan.find((s) => s.id === 'apply-d1-migrations')?.command).toContain('-y');
 
     const stagingOpts = parseDeployArgs(['--mode=upgrade', '--env=staging', '--skip-build', '--approve-migrations']);
     expect(stagingOpts.databaseName).toBe('clareos-db-staging');
@@ -716,15 +727,20 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
 
     const plan = buildDeployPlan(staging);
     const ids = plan.map((step) => step.id);
-    expect(ids.indexOf('build-bundle')).toBeLessThan(ids.indexOf('inspect-secrets'));
+    expect(ids.indexOf('build-bundle')).toBeLessThan(ids.indexOf('wrangler-whoami'));
+    expect(ids.indexOf('wrangler-whoami')).toBeLessThan(ids.indexOf('inspect-secrets'));
     expect(ids.indexOf('inspect-secrets')).toBeLessThan(ids.indexOf('wrangler-dry-run'));
-    expect(ids.indexOf('inspect-secrets')).toBeLessThan(ids.indexOf('apply-d1-migrations'));
-    expect(ids).toContain('deploy-worker');
+    expect(ids.indexOf('wrangler-dry-run')).toBeLessThan(ids.indexOf('check-pending-migrations'));
+    expect(ids.indexOf('check-pending-migrations')).toBeLessThan(ids.indexOf('apply-d1-migrations'));
+    expect(ids.indexOf('apply-d1-migrations')).toBeLessThan(ids.indexOf('verify-d1-schema-post-migration'));
+    expect(ids.indexOf('verify-d1-schema-post-migration')).toBeLessThan(ids.indexOf('deploy-worker'));
 
     const migrate = buildDeployPlan(parseDeployArgs(['--mode', 'migrate', '--env', 'staging', '--no-auto-create', '--approve-migrations']));
     const migrateIds = migrate.map((step) => step.id);
     expect(migrateIds).toContain('inspect-secrets');
+    expect(migrateIds).toContain('check-pending-migrations');
     expect(migrateIds).toContain('apply-d1-migrations');
+    expect(migrateIds).toContain('verify-d1-schema-post-migration');
     expect(migrateIds).not.toContain('deploy-worker');
     expect(migrateIds).not.toContain('build-bundle');
   });
@@ -764,4 +780,471 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
     expect(collision.errors.some((error) => error.includes('[staging] and [preview]'))).toBe(true);
   });
 
+  it('prevents cross-environment D1 database mismatches and validates pending/post-migration schema gates', () => {
+    const envs = parseWranglerEnvironments(path.resolve(process.cwd(), 'wrangler.toml'));
+
+    expect(
+      validateDatabaseBindingTarget(
+        parseDeployArgs(['--env=staging', '--db-name=clareos-db']),
+        envs.staging,
+        envs
+      ).valid
+    ).toBe(false);
+
+    expect(
+      validateDatabaseBindingTarget(
+        parseDeployArgs(['--env=production', '--db-name=clareos-db-staging']),
+        envs.production,
+        envs
+      ).valid
+    ).toBe(false);
+
+    expect(
+      validateDatabaseBindingTarget(
+        parseDeployArgs(['--env=production']),
+        envs.production,
+        envs
+      ).valid
+    ).toBe(true);
+
+    expect(computePendingMigrations(REQUIRED_MIGRATIONS.slice(0, 30)).pending).toEqual(
+      REQUIRED_MIGRATIONS.slice(30)
+    );
+    expect(computePendingMigrations(REQUIRED_MIGRATIONS).upToDate).toBe(true);
+
+    // Empty database -> blocks Worker deploy
+    expect(() => validatePostMigrationSchemaState({ tables: [] })).toThrow(/d1_migrations table is missing/i);
+
+    // Leftover temporary table -> blocks Worker deploy
+    expect(() =>
+      validatePostMigrationSchemaState({
+        tables: [...REQUIRED_CORE_APPLICATION_TABLES, '_mig0034_template_versions_backup'],
+        migrationHistoryOutput: JSON.stringify([
+          { success: true, results: REQUIRED_MIGRATIONS.map((name) => ({ name })) },
+        ]),
+      })
+    ).toThrow(/leftover migration temp tables/i);
+
+    // Partial migrations -> blocks Worker deploy
+    expect(() =>
+      validatePostMigrationSchemaState({
+        tables: [...REQUIRED_CORE_APPLICATION_TABLES],
+        migrationHistoryOutput: JSON.stringify([
+          { success: true, results: REQUIRED_MIGRATIONS.slice(0, 35).map((name) => ({ name })) },
+        ]),
+      })
+    ).toThrow(/2 pending migration/i);
+
+    // Full schema & 37/37 migrations -> unlocks Worker deploy
+    expect(
+      validatePostMigrationSchemaState({
+        tables: [...REQUIRED_CORE_APPLICATION_TABLES],
+        migrationHistoryOutput: JSON.stringify([
+          { success: true, results: REQUIRED_MIGRATIONS.map((name) => ({ name })) },
+        ]),
+      })
+    ).toEqual({
+      appliedCount: REQUIRED_MIGRATIONS.length,
+      tableCount: REQUIRED_CORE_APPLICATION_TABLES.length,
+    });
+
+    expect(
+      validateLiveHealthPayload({
+        ok: true,
+        status: 'healthy',
+        database: 'ready',
+        migrations: { required: REQUIRED_MIGRATIONS.length, applied: REQUIRED_MIGRATIONS.length },
+      }).valid
+    ).toBe(true);
+    expect(
+      validateLiveHealthPayload({
+        ok: true,
+        status: 'degraded',
+        database: 'migrations_pending',
+        migrations: { required: REQUIRED_MIGRATIONS.length, applied: 10, missingCount: 27 },
+      }).valid
+    ).toBe(false);
+    expect(
+      validateLiveHealthPayload({
+        ok: true,
+        status: 'healthy',
+        database: 'ready',
+        migrations: { required: REQUIRED_MIGRATIONS.length, applied: REQUIRED_MIGRATIONS.length - 1 },
+      }).valid
+    ).toBe(false);
+  });
+
+  it('blocks production Worker deployment whenever migrations fail, are skipped on an empty DB, or leave partial state', async () => {
+    const envs = parseWranglerEnvironments(path.resolve(process.cwd(), 'wrangler.toml'));
+    const prodConfig: WranglerEnvironmentConfig = {
+      ...envs.production,
+      databaseId: '11111111-2222-4333-8444-555555555555',
+      kvNamespaceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    };
+    const fakeEnvContext = () => ({
+      resolvedConfigPath: null,
+      resolvedConfig: prodConfig,
+      d1Databases: [{ uuid: prodConfig.databaseId!, name: 'clareos-db' }],
+      kvNamespaces: [{ id: prodConfig.kvNamespaceId!, title: 'clareos-app-kv' }],
+      workerExistedBefore: true,
+    });
+
+    // Case 1: --skip-migrate against empty D1 still runs verify-d1-schema-post-migration and blocks deploy-worker
+    const skipOpts = parseDeployArgs(['--mode=upgrade', '--env=production', '--skip-build', '--skip-migrate']);
+    const skipPlan = buildDeployPlan(skipOpts).filter((s) =>
+      ['inspect-secrets', 'verify-d1-schema-post-migration', 'deploy-worker'].includes(s.id)
+    );
+    const skipInvoked: string[] = [];
+    await expect(
+      executeDeployPlan({
+        opts: skipOpts,
+        plan: skipPlan,
+        targetEnvConfig: prodConfig,
+        resolveEnvironmentFn: fakeEnvContext,
+        runCli: (_cmd, args) => {
+          skipInvoked.push(args.join(' '));
+          return { status: 0, stdout: JSON.stringify([{ success: true, results: [] }]), stderr: '' };
+        },
+      })
+    ).rejects.toThrow(/d1_migrations table is missing/i);
+    expect(skipInvoked.some((cmd) => cmd.includes('wrangler deploy'))).toBe(false);
+
+    // Case 2: Failed migration aborts pipeline, redacts leaked tokens, and never invokes deploy-worker
+    const failOpts = parseDeployArgs(['--mode=upgrade', '--env=production', '--skip-build', '--approve-migrations']);
+    const failPlan = buildDeployPlan(failOpts).filter((s) =>
+      ['inspect-secrets', 'check-pending-migrations', 'apply-d1-migrations', 'verify-d1-schema-post-migration', 'deploy-worker'].includes(s.id)
+    );
+    const failInvoked: string[] = [];
+    let failErrMsg = '';
+    try {
+      await executeDeployPlan({
+        opts: failOpts,
+        plan: failPlan,
+        targetEnvConfig: prodConfig,
+        resolveEnvironmentFn: fakeEnvContext,
+        runCli: (_cmd, args) => {
+          const joined = args.join(' ');
+          failInvoked.push(joined);
+          if (joined.includes('migrations apply')) {
+            return { status: 1, stdout: '', stderr: 'SQLITE_ERROR Bearer cfut_sensitive_token_1234567890' };
+          }
+          return { status: 0, stdout: JSON.stringify([{ success: true, results: [] }]), stderr: '' };
+        },
+      });
+    } catch (err) {
+      failErrMsg = err instanceof Error ? err.message : String(err);
+    }
+    expect(failErrMsg).toMatch(/apply-d1-migrations/);
+    expect(failErrMsg).not.toContain('cfut_sensitive_token_1234567890');
+    expect(failInvoked.some((cmd) => cmd.includes('wrangler deploy'))).toBe(false);
+
+    // Case 3: Successful 37/37 migration + schema verification unlocks deploy-worker and probes /api/health
+    const okInvoked: string[] = [];
+    let probedHealthUrl = '';
+    const res = await executeDeployPlan({
+      opts: { ...failOpts, appUrl: 'https://clareos.example.com' },
+      plan: failPlan,
+      targetEnvConfig: prodConfig,
+      resolveEnvironmentFn: fakeEnvContext,
+      runCli: (_cmd, args) => {
+        const joined = args.join(' ');
+        okInvoked.push(joined);
+        if (joined.includes('sqlite_master')) {
+          return {
+            status: 0,
+            stdout: JSON.stringify([
+              { success: true, results: REQUIRED_CORE_APPLICATION_TABLES.map((name) => ({ name })) },
+            ]),
+            stderr: '',
+          };
+        }
+        if (joined.includes('FROM d1_migrations')) {
+          return {
+            status: 0,
+            stdout: JSON.stringify([
+              { success: true, results: REQUIRED_MIGRATIONS.map((name) => ({ name })) },
+            ]),
+            stderr: '',
+          };
+        }
+        if (joined.includes('wrangler deploy')) {
+          return { status: 0, stdout: 'Published clareos\nhttps://clareos.example.workers.dev', stderr: '' };
+        }
+        return { status: 0, stdout: 'Applied all migrations', stderr: '' };
+      },
+      verifyHealthFn: async (url) => {
+        probedHealthUrl = url;
+      },
+    });
+    expect(res.deployedWorkerUrl).toBe('https://clareos.example.workers.dev');
+    expect(probedHealthUrl).toBe('https://clareos.example.com');
+    expect(okInvoked.some((cmd) => cmd.includes('wrangler deploy'))).toBe(true);
+    const applyIdx = okInvoked.findIndex((cmd) => cmd.includes('migrations apply'));
+    const verifyIdx = okInvoked.findIndex((cmd, idx) => cmd.includes('FROM d1_migrations') && idx > applyIdx);
+    const deployIdx = okInvoked.findIndex((cmd) => cmd.includes('wrangler deploy'));
+    expect(applyIdx).toBeGreaterThan(-1);
+    expect(verifyIdx).toBeGreaterThan(applyIdx);
+    expect(deployIdx).toBeGreaterThan(verifyIdx);
+  });
+
+  it('blocks direct wrangler deploy and Cloudflare Dashboard Git Builds unless Stage 5 schema proof or wrangler --dry-run is present', () => {
+    expect(() =>
+      evaluateWranglerBuildGate({
+        env: { WORKERS_CI: '1' },
+      })
+    ).toThrow(/Cloudflare Dashboard Git Build/i);
+
+    expect(() =>
+      evaluateWranglerBuildGate({
+        env: { CF_WORKERS_CI: '1', CLAREOS_WRANGLER_DRY_RUN: '1' },
+        ancestorCommands: ['bunx wrangler deploy --dry-run'],
+      })
+    ).toThrow(/Cloudflare Dashboard Git Build/i);
+
+    expect(() =>
+      evaluateWranglerBuildGate({
+        env: { CF_PAGES: '1' },
+      })
+    ).toThrow(/Cloudflare Dashboard Git Build/i);
+
+    expect(() =>
+      evaluateWranglerBuildGate({
+        env: {},
+      })
+    ).toThrow(/Blocked direct `wrangler deploy`/);
+
+    expect(() =>
+      evaluateWranglerBuildGate({
+        env: { CLAREOS_WRANGLER_DRY_RUN: '1' },
+        ancestorCommands: ['npm run build:wrangler', 'node server.ts'],
+      })
+    ).toThrow(/only valid when invoked by `wrangler deploy --dry-run`/);
+
+    expect(
+      evaluateWranglerBuildGate({
+        env: { CLAREOS_WRANGLER_DRY_RUN: '1' },
+        ancestorCommands: ['sh -c npm run build:wrangler', '/repo/node_modules/.bin/wrangler deploy --dry-run'],
+      })
+    ).toMatchObject({ allowed: true, mode: 'dry-run' });
+
+    const tmpProofDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clareos-proof-test-'));
+    cleanups.push(() => fs.rmSync(tmpProofDir, { recursive: true, force: true }));
+    const proofPath = path.join(tmpProofDir, 'stage5.json');
+    const now = 1_750_000_000_000;
+    const token = 'proof-token-123';
+
+    fs.writeFileSync(
+      proofPath,
+      JSON.stringify({
+        token,
+        appliedMigrations: REQUIRED_MIGRATIONS.length,
+        tableCount: 92,
+        env: 'production',
+        databaseName: 'clareos-db',
+        verifiedAtMs: now - 10_000,
+      })
+    );
+
+    expect(
+      evaluateWranglerBuildGate({
+        env: { CLAREOS_STAGE5_PROOF_FILE: proofPath, CLAREOS_STAGE5_PROOF_TOKEN: token },
+        nowMs: now,
+      })
+    ).toMatchObject({ allowed: true, mode: 'stage5-verified' });
+
+    expect(() =>
+      evaluateWranglerBuildGate({
+        env: { CLAREOS_STAGE5_PROOF_FILE: proofPath, CLAREOS_STAGE5_PROOF_TOKEN: 'wrong-token' },
+        nowMs: now,
+      })
+    ).toThrow(/token mismatch/i);
+
+    expect(() =>
+      evaluateWranglerBuildGate({
+        env: { CLAREOS_STAGE5_PROOF_FILE: proofPath, CLAREOS_STAGE5_PROOF_TOKEN: token },
+        nowMs: now + 15 * 60 * 1000,
+      })
+    ).toThrow(/expired/i);
+
+    fs.writeFileSync(
+      proofPath,
+      JSON.stringify({
+        token,
+        appliedMigrations: REQUIRED_MIGRATIONS.length - 1,
+        verifiedAtMs: now,
+      })
+    );
+    expect(() =>
+      evaluateWranglerBuildGate({
+        env: { CLAREOS_STAGE5_PROOF_FILE: proofPath, CLAREOS_STAGE5_PROOF_TOKEN: token },
+        nowMs: now,
+      })
+    ).toThrow(/36\/37/);
+  });
+
+  it('enforces server-side workflow, branch, and environment approval authorization for CI production deploys', () => {
+    const prodOpts = parseDeployArgs(['--mode=upgrade', '--env=production', '--approve-migrations']);
+
+    expect(
+      validateProductionWorkflowAuthorization(prodOpts, {
+        GITHUB_ACTIONS: 'true',
+        GITHUB_REF: 'refs/heads/feature/bypass',
+        GITHUB_WORKFLOW_REF: 'ClareOS/ClareOS/.github/workflows/deploy.yml@refs/heads/main',
+        CLAREOS_SERVER_APPROVAL_VERIFIED: 'true',
+      }).valid
+    ).toBe(false);
+
+    expect(
+      validateProductionWorkflowAuthorization(prodOpts, {
+        GITHUB_ACTIONS: 'true',
+        GITHUB_REF: 'refs/heads/main',
+        GITHUB_WORKFLOW_REF: 'ClareOS/ClareOS/.github/workflows/ci.yml@refs/heads/main',
+        CLAREOS_SERVER_APPROVAL_VERIFIED: 'true',
+      }).valid
+    ).toBe(false);
+
+    expect(
+      validateProductionWorkflowAuthorization(prodOpts, {
+        GITHUB_ACTIONS: 'true',
+        GITHUB_REF: 'refs/heads/main',
+        GITHUB_WORKFLOW_REF: 'ClareOS/ClareOS/.github/workflows/deploy.yml@refs/heads/main',
+        CLAREOS_SERVER_APPROVAL_VERIFIED: 'false',
+      }).valid
+    ).toBe(false);
+
+    expect(
+      validateProductionWorkflowAuthorization(prodOpts, {
+        GITHUB_ACTIONS: 'true',
+        GITHUB_REF: 'refs/heads/main',
+        GITHUB_WORKFLOW_REF: 'ClareOS/ClareOS/.github/workflows/deploy.yml@refs/heads/main',
+        CLAREOS_SERVER_APPROVAL_VERIFIED: 'true',
+      })
+    ).toEqual({ valid: true, errors: [] });
+
+    expect(
+      validateProductionWorkflowAuthorization(parseDeployArgs(['--env=production', '--dry-run']), {
+        GITHUB_ACTIONS: 'true',
+        GITHUB_REF: 'refs/pull/42/merge',
+      }).valid
+    ).toBe(true);
+  });
+
+  it('marks deployment unsuccessful when health check fails and validates deploy.yml & wrangler.toml governance invariants', async () => {
+    const root = process.cwd();
+    const envs = parseWranglerEnvironments(path.join(root, 'wrangler.toml'));
+    const prodConfig: WranglerEnvironmentConfig = {
+      ...envs.production,
+      databaseId: '11111111-2222-4333-8444-555555555555',
+      kvNamespaceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    };
+    const fakeEnvContext = () => ({
+      resolvedConfigPath: null,
+      resolvedConfig: prodConfig,
+      d1Databases: [{ uuid: prodConfig.databaseId!, name: 'clareos-db' }],
+      kvNamespaces: [{ id: prodConfig.kvNamespaceId!, title: 'clareos-app-kv' }],
+      workerExistedBefore: true,
+    });
+
+    const upgradeOpts = parseDeployArgs([
+      '--mode=upgrade',
+      '--env=production',
+      '--skip-build',
+      '--approve-migrations',
+      '--app-url=https://clareos.example.com',
+    ]);
+    const fullPlan = buildDeployPlan(upgradeOpts).filter((s) =>
+      ['inspect-secrets', 'verify-d1-schema-post-migration', 'deploy-worker'].includes(s.id)
+    );
+
+    await expect(
+      executeDeployPlan({
+        opts: upgradeOpts,
+        plan: fullPlan,
+        targetEnvConfig: prodConfig,
+        resolveEnvironmentFn: fakeEnvContext,
+        runCli: (_cmd, args) => {
+          const joined = args.join(' ');
+          if (joined.includes('sqlite_master')) {
+            return {
+              status: 0,
+              stdout: JSON.stringify([
+                { success: true, results: REQUIRED_CORE_APPLICATION_TABLES.map((name) => ({ name })) },
+              ]),
+              stderr: '',
+            };
+          }
+          if (joined.includes('FROM d1_migrations')) {
+            return {
+              status: 0,
+              stdout: JSON.stringify([
+                { success: true, results: REQUIRED_MIGRATIONS.map((name) => ({ name })) },
+              ]),
+              stderr: '',
+            };
+          }
+          return { status: 0, stdout: 'Published clareos\nhttps://clareos.example.workers.dev', stderr: '' };
+        },
+        verifyHealthFn: async () => {
+          throw new Error('[health-check] HTTP 503 migrations_pending');
+        },
+      })
+    ).rejects.toThrow(/HTTP 503 migrations_pending/);
+
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({ ok: false, status: 'degraded', database: 'migrations_pending' }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json' },
+        })) as typeof fetch;
+
+      await expect(verifyLiveHealthEndpoint('https://clareos.example.com', [0])).rejects.toThrow(/HTTP 503/);
+
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            ok: true,
+            status: 'degraded',
+            database: 'migrations_pending',
+            migrations: { required: REQUIRED_MIGRATIONS.length, applied: 10, missingCount: 27 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )) as typeof fetch;
+
+      await expect(verifyLiveHealthEndpoint('https://clareos.example.com', [0])).rejects.toThrow(
+        /health verification failed/i
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    const deployWorkflow = fs.readFileSync(path.join(root, '.github/workflows/deploy.yml'), 'utf8');
+    expect(deployWorkflow).toMatch(/push:\s*\n\s*branches:\s*\[main\]/);
+    expect(deployWorkflow).toContain('workflow_dispatch:');
+    expect(deployWorkflow).toContain('group: clareos-deploy-production');
+    expect(deployWorkflow).toContain('cancel-in-progress: false');
+    expect(deployWorkflow).toContain('environment: production');
+    expect(deployWorkflow).toContain('/actions/runs/${{ github.run_id }}/approvals');
+    expect(deployWorkflow).toContain('CLAREOS_SERVER_APPROVAL_VERIFIED=true');
+    expect(deployWorkflow).toContain('--env=production');
+    expect(deployWorkflow).toContain('--db-name=clareos-db');
+    expect(deployWorkflow).toContain('--approve-migrations');
+    expect(deployWorkflow).toContain('--no-auto-create');
+    expect(deployWorkflow).not.toMatch(/--env[=\s]+(staging|preview)|environment:\s*(staging|preview)|clareos(-db)?-(staging|preview)|\boptions:\s*[\r\n]+\s*-\s*(staging|preview)/i);
+
+    // Also verify executeDeployPlan refuses to invoke deploy-worker if Stage 5 verification was bypassed in plan
+    await expect(
+      executeDeployPlan({
+        opts: upgradeOpts,
+        plan: buildDeployPlan(upgradeOpts).filter((s) => ['inspect-secrets', 'deploy-worker'].includes(s.id)),
+        targetEnvConfig: prodConfig,
+        resolveEnvironmentFn: fakeEnvContext,
+        runCli: () => ({ status: 0, stdout: 'should not run', stderr: '' }),
+      })
+    ).rejects.toThrow(/Stage 5 post-migration D1 schema verification has not succeeded/i);
+
+    const wranglerToml = fs.readFileSync(path.join(root, 'wrangler.toml'), 'utf8');
+    expect(wranglerToml).toMatch(/\[build\]\s*\ncommand\s*=\s*"npm run build:wrangler"/);
+  });
 });
+

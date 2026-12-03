@@ -4,7 +4,7 @@ compatibility_date = "2026-01-01"
 compatibility_flags = ["nodejs_compat"]
 
 [build]
-command = "npm run build"
+command = "npm run build:wrangler"
 
 [assets]
 directory = "./dist"
@@ -12,7 +12,7 @@ binding = "ASSETS"
 not_found_handling = "single-page-application"
 run_worker_first = ["/api/*", "/_proxy-gateway/*", "/.well-known/*"]
 
-# D1 Relational Database (auto-provisioned & auto-assigned on `wrangler deploy` / Deploy to Cloudflare)
+# D1 Relational Database (`wrangler deploy` alone does NOT apply `migrations/`; use `npm run deploy -- --approve-migrations` or `.github/workflows/deploy.yml` so D1 migrations & schema verification complete before Worker deploy)
 [[d1_databases]]
 binding = "DB"
 database_name = "clareos-db"
