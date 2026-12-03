@@ -1412,18 +1412,69 @@ export function validateWranglerD1MigrationHistory(output: string): string[] {
 }
 
 export function parseWranglerWhoAmIAccountIds(output: string): string[] {
-  const ids = [...output.matchAll(/Account ID\s*:\s*([0-9a-f]{32})/gi)].map((match) => match[1].toLowerCase());
-  return [...new Set(ids)];
+  const clean = output.replace(/\u001b\[[0-9;]*m/g, '');
+  const ids = new Set<string>();
+
+  const trimmed = clean.trim();
+  const jsonStart = trimmed.indexOf('{');
+  if (jsonStart >= 0) {
+    try {
+      const parsed = JSON.parse(trimmed.slice(jsonStart)) as {
+        accounts?: Array<{ id?: unknown }>;
+      };
+      if (Array.isArray(parsed.accounts)) {
+        for (const account of parsed.accounts) {
+          if (typeof account?.id === 'string' && ACCOUNT_ID_REGEX.test(account.id.trim())) {
+            ids.add(account.id.trim().toLowerCase());
+          }
+        }
+      }
+    } catch {
+      // Fall back to text/table extraction below
+    }
+  }
+
+  for (const match of clean.matchAll(/[│|][^│|\n]*[│|]\s*([0-9a-f]{32})\s*[│|]/gi)) {
+    ids.add(match[1].toLowerCase());
+  }
+
+  for (const match of clean.matchAll(/dash\.cloudflare\.com\/([0-9a-f]{32})\/api-tokens/gi)) {
+    ids.add(match[1].toLowerCase());
+  }
+
+  for (const match of clean.matchAll(/Account ID\s*:\s*([0-9a-f]{32})/gi)) {
+    ids.add(match[1].toLowerCase());
+  }
+
+  return [...ids];
 }
 
-function verifyAuthenticatedCloudflareAccount(expectedAccountId?: string | null): string {
-  const resolved = resolveCliInvocation('bunx', ['--no-install', 'wrangler', 'whoami']);
-  const result = spawnSync(resolved.cmd, resolved.args, { encoding: 'utf8', shell: false });
-  const output = `${result.stdout || ''}\n${result.stderr || ''}`;
-  if (result.status !== 0) {
-    throw new Error(`Unable to verify authenticated Cloudflare account: ${output.trim() || 'wrangler whoami failed'}`);
+export function verifyAuthenticatedCloudflareAccount(
+  expectedAccountId?: string | null,
+  runCli: CliRunnerFn = defaultRunCli
+): string {
+  let result = runCli('bunx', ['--no-install', 'wrangler', 'whoami', '--json']);
+  let output = `${result.stdout || ''}\n${result.stderr || ''}`;
+
+  if (result.status !== 0 && /unknown argument|unknown option/i.test(output)) {
+    result = runCli('bunx', ['--no-install', 'wrangler', 'whoami']);
+    output = `${result.stdout || ''}\n${result.stderr || ''}`;
   }
-  const ids = parseWranglerWhoAmIAccountIds(output);
+
+  if (result.status !== 0) {
+    throw new Error(
+      `Unable to verify authenticated Cloudflare account: ${redactSecrets(output.trim()) || 'wrangler whoami failed'}`
+    );
+  }
+
+  let ids = parseWranglerWhoAmIAccountIds(output);
+  if (ids.length === 0 && !/"accounts"\s*:/i.test(output)) {
+    const fallback = runCli('bunx', ['--no-install', 'wrangler', 'whoami']);
+    if (fallback.status === 0) {
+      ids = parseWranglerWhoAmIAccountIds(`${fallback.stdout || ''}\n${fallback.stderr || ''}`);
+    }
+  }
+
   if (ids.length === 0) {
     throw new Error('Wrangler whoami did not expose a verifiable Account ID. Refusing to inspect or mutate Cloudflare resources.');
   }
@@ -2045,7 +2096,10 @@ function resolveAndVerifyLiveEnvironment(
   const deferSecretProvisioning = opts.autoSecrets || opts.mode === 'install';
 
   if (!secretsList.ok) {
-    if (isWorkerScriptNotFoundError(secretsList.stderr) && (deferSecretProvisioning || opts.autoCreate || opts.mode === 'migrate' || opts.mode === 'prepare')) {
+    if (
+      isWorkerScriptNotFoundError(secretsList.stderr) &&
+      (deferSecretProvisioning || opts.autoCreate || opts.mode === 'upgrade' || opts.mode === 'migrate' || opts.mode === 'prepare')
+    ) {
       workerExistedBefore = false;
       console.log(
         `[secret-check] Worker "${resolved.config.workerName || 'clareos'}" is not yet deployed on Cloudflare; required secrets will be automatically provisioned right after initial Worker creation.`

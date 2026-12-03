@@ -1,6 +1,6 @@
 # Environment Variables
 
-This guide covers how ClareOS reads environment variables across `.env` (Node.js `server.ts`), `wrangler.toml` `[vars]`, and Cloudflare Worker Secrets (`npx wrangler secret put`), including important parity notes discovered in the codebase.
+This guide covers how ClareOS reads environment variables across `.env` (Node.js `server.ts`), `wrangler.toml` `[vars]`, and Cloudflare Worker Secrets (`bunx --no-install wrangler secret put`), including important parity notes discovered in the codebase.
 
 ---
 
@@ -11,11 +11,11 @@ This guide covers how ClareOS reads environment variables across `.env` (Node.js
 | `ENVIRONMENT` | `"development"` | `"production"` | Set `"production"` on public/prod hosts; enables fail-closed key & production policy checks |
 | `APP_URL` | `""` (`http://localhost:3000` auto-local) | *(Auto-detected on `*.workers.dev` or set via secret)* | Auto-detected from canonical `https://*.workers.dev` URL; required via secret/var for custom domains |
 | `PORT` | *(Unset; Node default `3000`)* | N/A (Workers runtime) | Express listen port in `server.ts` |
-| `ENCRYPTION_KEY` | `""` | *(Auto-provisioned once by `npm run deploy` if missing)* | **Mandatory in production** (`>=16` chars, 32-byte hex/base64; persisted once in `.data/` locally) |
+| `ENCRYPTION_KEY` | `""` | *(Auto-provisioned once by `bun run deploy` if missing)* | **Mandatory in production** (`>=16` chars, 32-byte hex/base64; persisted once in `.data/` locally) |
 | `ENCRYPTION_KEY_PREVIOUS` | `""` | *(Optional secret)* | Comma-separated previous keys accepted during zero-downtime key rotation |
 | `ENCRYPTION_KEY_VERSION` | `"v1"` | `"v1"` | Tag recorded alongside newly encrypted rows |
 | `ALLOW_AUTO_ENCRYPTION_KEY` | `"false"` | *(Unset)* | Keep `"false"` in production; only allows DB-coordinated auto-key when `"true"` and `DB` is bound |
-| `SESSION_SECRET` | `""` | *(Auto-provisioned once by `npm run deploy` if missing)* | Recommended 32-byte HMAC secret (persisted once in `.data/` locally when unset) |
+| `SESSION_SECRET` | `""` | *(Auto-provisioned once by `bun run deploy` if missing)* | Recommended 32-byte HMAC secret (persisted once in `.data/` locally when unset) |
 | `CSP_FRAME_ANCESTORS` | `""` | *(Unset)* | Leave empty for strict `'none'` (API) / `'self'` (HTML), or supply safe origin list |
 | `PLATFORM_CURATOR_USER_IDS` | `""` | *(Optional secret/var)* | Comma-separated verified `users.id` UUIDs granted platform catalog curator access (overridden by DB `revoked` entries) |
 

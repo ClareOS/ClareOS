@@ -10,8 +10,8 @@ Diagnose environment variable errors, boot failures, iframe embedding blocks, mi
 - **Cause**: `isProductionRuntime` (`src/worker/security.ts`) detected production mode (`ENVIRONMENT="production"`, `NODE_ENV="production"`, or a non-local `https://` `APP_URL`) while `ENCRYPTION_KEY` is empty/unset.
 - **Resolution**:
   1. Generate a 32-byte key: `openssl rand -base64 32`
-  2. On **Node.js**: set `ENCRYPTION_KEY="..."` in `.env` and restart `npm run dev`.
-  3. On **Cloudflare Workers**: run `npx wrangler secret put ENCRYPTION_KEY`.
+  2. On **Node.js**: set `ENCRYPTION_KEY="..."` in `.env` and restart `bun run dev`.
+  3. On **Cloudflare Workers**: run `bunx --no-install wrangler secret put ENCRYPTION_KEY`.
   *(If you are strictly developing locally on HTTP, verify `ENVIRONMENT="development"` and `APP_URL="http://localhost:3000"` in `.env`.)*
 
 ---
@@ -56,13 +56,13 @@ Diagnose environment variable errors, boot failures, iframe embedding blocks, mi
 - **Note on Repository Defaults**: Both variables are supported in `src/worker/security.ts` and `src/worker/services/auth-cleanup.ts`, respectively, **but** are omitted from `.env.example` and `wrangler.toml` `[vars]` (and omitted from the explicit `env` forwarder object in `server.ts`, where Node falls back via `process.env`).
 - **Resolution**:
   - **Local Node (`server.ts`)**: Export them in `.env` / shell environment (`process.env`).
-  - **Cloudflare Workers (`wrangler.toml`)**: Add them explicitly under `[vars]` before `npx wrangler deploy`.
+  - **Cloudflare Workers (`wrangler.toml`)**: Add them explicitly under `[vars]` before `bun run deploy -- --approve-migrations` (or `bun run deploy:workers-ci` via Workers Builds).
 
 ---
 
 ## Vite Build Fails with Forbidden Filename Error
 
-- **Symptom**: `npm run build` aborts citing sensitive/forbidden file patterns in `vite.config.ts`.
+- **Symptom**: `bun run build` aborts citing sensitive/forbidden file patterns in `vite.config.ts`.
 - **Cause**: `vite.config.ts` scans project files and blocks committing/bundling artifacts matching patterns such as `prompt`, `walkthrough`, `implementation_plan`, `chat_history`, `credentials.json`, `.pem`, `.key`, `.db`, `.sqlite`, `.env*` (other than `.env.example`), or subdirectory `wrangler.*`.
 - **Resolution**: Remove or move accidental scratch/key/database files out of tracked source directories (keep `.data/` gitignored and never add files named `credentials.json` or `*prompt*`).
 

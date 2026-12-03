@@ -106,6 +106,15 @@ Before applying remote migrations, the deployment plan checks the selected D1 da
 - Review the generated deployment plan and target environment before authorizing a live migration.
 - These guardrails do not independently authorize resource provisioning or remote migrations. Worker deployment remains a separate deployment-plan action.
 
+### Cloudflare Workers Builds Configuration
+
+When deploying ClareOS itself through **Cloudflare Workers Builds** (native Git integration):
+
+- **Build command:** `bun install --frozen-lockfile && bun run build:ci` (fully account-independent; requires zero Cloudflare credentials)
+- **Deploy command:** `bun run deploy:workers-ci` (`tsx scripts/cloudflare-deploy.ts --mode=upgrade --env=production --db-name=clareos-db --skip-build --approve-migrations --no-auto-create`)
+
+`wrangler.toml` keeps `[build] command = "npm run build:wrangler"`, which invokes `scripts/wrangler-build-guard.ts` to block bare `wrangler deploy` invocations (`WORKERS_CI=1` / `CF_WORKERS_CI=1`) that bypass D1 migrations and Stage 5 schema verification while permitting `build:ci` dry-run validation and Stage 5 verified deployments.
+
 ## Related Documentation
 
 - [Tutorial: Deploy a Worker](../tutorials/deploy-worker.md)

@@ -51,15 +51,22 @@ No separate database command is needed for local development. When `bun run dev`
 1. Creates `.data/worker-manager.db` (`LocalD1Database`), `.data/local-kv.db` (`LocalKVNamespace`), `.data/local-queue.db` (`LocalQueue`), and `.data/r2/` (`LocalR2Bucket`).
 2. Executes all SQL migrations in `migrations/` (`0001_initial.sql` through `0037_phaseE_integrity_closeout.sql`) in order.
 
-### Remote Cloudflare D1 (When Preparing for Cloudflare Workers)
+### Remote Cloudflare D1 & Cloudflare Workers Builds
 
-When targeting a real Cloudflare D1 binding (`DB`), migrations can be applied manually with:
+When deploying **ClareOS** to Cloudflare Workers via **Cloudflare Workers Builds** (native Git integration), configure the dashboard settings as:
+
+- **Build command:** `bun install --frozen-lockfile && bun run build:ci`
+- **Deploy command:** `bun run deploy:workers-ci`
+
+Do **not** configure bare `wrangler deploy` as the Workers Builds Deploy command (`scripts/wrangler-build-guard.ts` blocks unverified `wrangler deploy` because it bypasses D1 migrations and Stage 5 schema verification). See [DEPLOYMENT.md](../../DEPLOYMENT.md) for the full production checklist.
+
+When targeting a real Cloudflare D1 binding (`DB`) manually from a local CLI session, migrations can be applied with:
 
 ```bash
 bun run deploy:migrate -- --approve-migrations
 ```
 
-*(Runs the guarded migration pipeline against remote D1.)* On Cloudflare Worker runtime requests, `ensureD1SchemaBootstrapped` also verifies and bootstraps schema tables on first request.
+*(Runs the guarded migration pipeline against remote D1.)* On Cloudflare Worker runtime requests, `ensureD1SchemaBootstrapped` also verifies schema readiness without running runtime DDL mutations (`DISABLE_RUNTIME_MIGRATIONS="true"`).
 
 ---
 

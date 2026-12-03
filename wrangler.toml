@@ -12,7 +12,7 @@ binding = "ASSETS"
 not_found_handling = "single-page-application"
 run_worker_first = ["/api/*", "/_proxy-gateway/*", "/.well-known/*"]
 
-# D1 Relational Database (`wrangler deploy` alone does NOT apply `migrations/`; use `npm run deploy -- --approve-migrations` or `.github/workflows/deploy.yml` so D1 migrations & schema verification complete before Worker deploy)
+# D1 Relational Database (`wrangler deploy` alone does NOT apply `migrations/`; use `bun run deploy:workers-ci` in Cloudflare Workers Builds or `bun run deploy -- --approve-migrations` locally so D1 migrations & schema verification complete before Worker deploy)
 [[d1_databases]]
 binding = "DB"
 database_name = "clareos-db"
@@ -114,7 +114,7 @@ CLAREOS_ALLOW_ENV_INSTALLATION_FALLBACK = "false"
 CLOUDFLARE_OAUTH_SCOPES = "openid profile email offline_access account:read workers-platform.read"
 
 # Required & Recommended Production Secrets (`wrangler secret put <KEY>`):
-# - ENCRYPTION_KEY (REQUIRED in production; 256-bit 64-char hex or 32-byte base64 AES-GCM master key; auto-provisioned by `npm run deploy`)
+# - ENCRYPTION_KEY (REQUIRED in production; 256-bit 64-char hex or 32-byte base64 AES-GCM master key; auto-provisioned by `bun run deploy`)
 # - ENCRYPTION_KEY_PREVIOUS (optional comma-separated previous key(s) during zero-downtime key rotation)
 # - SESSION_SECRET (recommended HMAC-SHA256 secret)
 # - RESEND_API_KEY & EMAIL_FROM (or EMAIL_WEBHOOK_URL / EMAIL_WEBHOOK_SECRET) for password reset & verification emails

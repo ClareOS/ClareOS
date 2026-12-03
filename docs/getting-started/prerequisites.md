@@ -8,11 +8,11 @@ Before installing or operating **ClareOS**, review what is required for local de
 
 | Requirement | Mandatory / Optional | Verified Version / Details | Purpose |
 | --- | --- | --- | --- |
-| **Node.js & npm** | Mandatory (local dev & Node server) | `tsx` + Node runtime (`@types/node ^22.14.0`) | Runs `server.ts` Express + Vite dev middleware and Vitest suite (`npm run dev`, `npm run test`) |
+| **Node.js** | Mandatory (local dev, `tsx` scripts & Node server) | `tsx` + Node runtime (`@types/node ^22.14.0`) | Runs `server.ts` Express + Vite dev middleware and deployment tooling |
 | **OpenSSL** (or similar generator) | Recommended | Any modern `openssl` | Generates 32-byte random secrets (`openssl rand -base64 32`) for `ENCRYPTION_KEY` and `SESSION_SECRET` |
 | **Git** | Recommended | Standard Git CLI | Clones the repository and tracks changes |
-| **Cloudflare Wrangler CLI** | Required only for Cloudflare deploy | `wrangler` (`4.169.0` in `devDependencies`) | Applies remote D1 migrations, uploads secrets, and deploys the Worker bundle |
-| **Bun** | Optional (required only for `npm run deploy` script as written) | `bun.lock` present; `"deploy": "bun run build && wrangler deploy"` | Used if executing `package.json`'s `"deploy"` script verbatim (`npm run build && npx wrangler deploy` works without Bun) |
+| **Cloudflare Wrangler CLI** | Required only for Cloudflare deploy / bundle dry-run | `wrangler` (`4.169.0` in `devDependencies`) | Applies remote D1 migrations, uploads secrets, and deploys the Worker bundle via guarded scripts |
+| **Bun** | Mandatory (package manager, CI & Workers Builds) | `bun@1.4.4` with `bun.lock` (`packageManager: "bun@1.4.4"`) | Installs frozen dependencies (`bun install --frozen-lockfile`), builds (`bun run build:ci`), and deploys via `bun run deploy:workers-ci` |
 
 ---
 

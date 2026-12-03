@@ -4,13 +4,25 @@ Resolve issues when validating projects, uploading ZIP source archives, running 
 
 ---
 
+## Cloudflare Workers Builds Guard Error (`Blocked unverified Cloudflare Workers Builds deployment`)
+
+- **Symptom**: Cloudflare Workers Builds fails during `[build]` (`npm run build:wrangler`) with `Blocked unverified Cloudflare Workers Builds deployment: running bare wrangler deploy bypasses D1 migrations and Stage 5 schema verification`.
+- **Cause**: The Cloudflare Dashboard **Deploy command** is still set to bare `wrangler deploy` (`npx wrangler deploy` / `bunx wrangler deploy`), which skips D1 migrations and Stage 5 schema verification.
+- **Resolution**:
+  - Open **Cloudflare Dashboard -> Workers & Pages -> `clareos` -> Settings -> Builds & Deployments**.
+  - Set **Build command** to `bun install --frozen-lockfile && bun run build:ci`.
+  - Set **Deploy command** to `bun run deploy:workers-ci`.
+  - Keep `wrangler.toml` `[build] command = "npm run build:wrangler"` intact; `deploy:workers-ci` runs D1 migrations, verifies Stage 5 schema parity, and issues the ephemeral proof required for Worker upload.
+
+---
+
 ## Queues Plan Error
 
-- **Symptom**: `wrangler deploy` fails with an error mentioning **Cloudflare Queues requires a Workers Paid plan**, or `DEPLOY_QUEUE` bindings fail to provision.
+- **Symptom**: `bun run deploy:workers-ci` (or `wrangler deploy`) fails with an error mentioning **Cloudflare Queues requires a Workers Paid plan**, or `DEPLOY_QUEUE` bindings fail to provision.
 - **Cause**: `[[queues.producers]]` / `[[queues.consumers]]` were uncommented in `wrangler.toml` on a Cloudflare Workers Free account.
 - **Resolution**:
   - On **Workers Free** plans, keep the `[[queues.*]]` blocks commented out in `wrangler.toml`. ClareOS automatically falls back to direct asynchronous execution via `ctx.waitUntil` (`deployment-engine.ts`) without requiring `DEPLOY_QUEUE`.
-  - On **Workers Paid** plans, create the queue first (`npx wrangler queues create clareos-deploy-queue`) before uncommenting the `[[queues.*]]` blocks.
+  - On **Workers Paid** plans, create the queue first (`bunx --no-install wrangler queues create clareos-deploy-queue`) before uncommenting the `[[queues.*]]` blocks.
 
 ---
 

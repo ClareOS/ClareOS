@@ -27,6 +27,7 @@ import {
   validateRemoteResourcesAndSecrets,
   validateWranglerD1MigrationHistory,
   validateD1MigrationTableState,
+  verifyAuthenticatedCloudflareAccount,
   verifyLiveHealthEndpoint,
   type WranglerEnvironmentConfig,
 } from '../scripts/cloudflare-deploy';
@@ -1270,5 +1271,161 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
     const wranglerToml = fs.readFileSync(path.join(root, 'wrangler.toml'), 'utf8');
     expect(wranglerToml).toMatch(/\[build\]\s*\ncommand\s*=\s*"npm run build:wrangler"/);
   });
+
+  it('parses Wrangler 4.x whoami JSON, ANSI table rows, and token URLs for native Workers Builds authentication', () => {
+    const acctA = '0123456789abcdef0123456789abcdef';
+    const acctB = 'fedcba9876543210fedcba9876543210';
+
+    expect(
+      parseWranglerWhoAmIAccountIds(
+        JSON.stringify({
+          loggedIn: true,
+          authType: 'Account API Token',
+          accounts: [{ id: acctA, name: 'ClareOS Prod' }],
+        })
+      )
+    ).toEqual([acctA]);
+
+    const ansiTableOutput = [
+      'Getting User settings...',
+      `👋 You are logged in with an Account API Token, associated with the account \u001b[34mClareOS Prod\u001b[39m.`,
+      '┌──────────────┬──────────────────────────────────┐',
+      '│ \u001b[1mAccount Name\u001b[22m │ \u001b[1mAccount ID\u001b[22m                       │',
+      '├──────────────┼──────────────────────────────────┤',
+      `│ ClareOS Prod │ \u001b[34m${acctA}\u001b[39m │`,
+      '└──────────────┴──────────────────────────────────┘',
+      `🔓 To see token permissions visit https://dash.cloudflare.com/${acctA}/api-tokens`,
+    ].join('\n');
+    expect(parseWranglerWhoAmIAccountIds(ansiTableOutput)).toEqual([acctA]);
+
+    expect(
+      verifyAuthenticatedCloudflareAccount(undefined, (_cmd, args) => {
+        expect(args).toContain('--json');
+        return {
+          status: 0,
+          stdout: JSON.stringify({
+            loggedIn: true,
+            authType: 'Account API Token',
+            accounts: [{ id: acctA, name: 'ClareOS Prod' }],
+          }),
+          stderr: '',
+        };
+      })
+    ).toBe(acctA);
+
+    // Falls back cleanly when older Wrangler rejects --json
+    expect(
+      verifyAuthenticatedCloudflareAccount(undefined, (_cmd, args) => {
+        if (args.includes('--json')) {
+          return { status: 1, stdout: '', stderr: 'Unknown argument: json' };
+        }
+        return { status: 0, stdout: ansiTableOutput, stderr: '' };
+      })
+    ).toBe(acctA);
+
+    // Rejects ambiguous multi-account sessions unless explicit account ID is given
+    expect(() =>
+      verifyAuthenticatedCloudflareAccount(undefined, () => ({
+        status: 0,
+        stdout: JSON.stringify({
+          loggedIn: true,
+          accounts: [
+            { id: acctA, name: 'Account A' },
+            { id: acctB, name: 'Account B' },
+          ],
+        }),
+        stderr: '',
+      }))
+    ).toThrow(/Multiple Cloudflare accounts/i);
+  });
+
+  it('prevents bare wrangler deploy in Cloudflare Workers Builds configuration and validates deploy:workers-ci invariants', async () => {
+    const root = process.cwd();
+    const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')) as {
+      scripts: Record<string, string>;
+    };
+
+    const workersCiScript = pkg.scripts['deploy:workers-ci'];
+    expect(workersCiScript).toBeDefined();
+    expect(workersCiScript).not.toMatch(/^(npx\s+|bunx\s+)?wrangler\s+deploy\b/i);
+    expect(workersCiScript).toContain('scripts/cloudflare-deploy.ts');
+
+    const workersCiTokens = workersCiScript.split(/\s+/).slice(2);
+    const workersCiOpts = parseDeployArgs(workersCiTokens);
+    expect(workersCiOpts).toMatchObject({
+      mode: 'upgrade',
+      env: 'production',
+      databaseName: 'clareos-db',
+      skipBuild: true,
+      skipMigrate: false,
+      approveMigrations: true,
+      autoCreate: false,
+      autoSecrets: false,
+    });
+
+    const envs = parseWranglerEnvironments(path.join(root, 'wrangler.toml'));
+    expect(validateDatabaseBindingTarget(workersCiOpts, envs.production, envs)).toEqual({
+      valid: true,
+      errors: [],
+    });
+    expect(
+      validateDatabaseBindingTarget(
+        { ...workersCiOpts, databaseName: 'clareos-db-staging' },
+        envs.production,
+        envs
+      ).valid
+    ).toBe(false);
+
+    const workersCiPlan = buildDeployPlan(workersCiOpts);
+    const planStepIds = workersCiPlan.map((s) => s.id);
+    expect(planStepIds).toEqual([
+      'verify-lint',
+      'verify-migrations',
+      'wrangler-whoami',
+      'inspect-secrets',
+      'wrangler-dry-run',
+      'check-pending-migrations',
+      'apply-d1-migrations',
+      'verify-d1-schema-post-migration',
+      'deploy-worker',
+    ]);
+
+    // Build-stage scripts and custom [build] guard must never invoke live `wrangler deploy`
+    for (const buildScriptKey of ['build', 'build:ci', 'build:worker', 'build:wrangler', 'validate:wrangler']) {
+      expect(pkg.scripts[buildScriptKey]).toBeDefined();
+      expect(pkg.scripts[buildScriptKey]).not.toMatch(/\bwrangler\s+deploy\b/i);
+    }
+    const buildGuardSrc = fs.readFileSync(path.join(root, 'scripts/wrangler-build-guard.ts'), 'utf8');
+    expect(buildGuardSrc).not.toMatch(/spawnSync\([^)]*['"]wrangler['"]/);
+    expect(buildGuardSrc).toContain('bun run deploy:workers-ci');
+
+    // Bare `wrangler deploy` under Workers Builds env vars must be blocked
+    expect(() =>
+      evaluateWranglerBuildGate({ env: { WORKERS_CI: '1', WORKERS_CI_BRANCH: 'main' } })
+    ).toThrow(/bun run deploy:workers-ci/);
+    expect(() =>
+      evaluateWranglerBuildGate({ env: { CF_WORKERS_CI: '1', WORKERS_CI_BRANCH: 'main' } })
+    ).toThrow(/bun run deploy:workers-ci/);
+
+    // Verify Workers Builds docs & workflows specify exact Build/Deploy commands and never configure bare `wrangler deploy`
+    const deploymentMd = fs.readFileSync(path.join(root, 'DEPLOYMENT.md'), 'utf8');
+    const readmeMd = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
+    const installMd = fs.readFileSync(path.join(root, 'docs/getting-started/installation.md'), 'utf8');
+    const userDeployMd = fs.readFileSync(path.join(root, 'docs/user-guide/deployments.md'), 'utf8');
+    const wranglerToml = fs.readFileSync(path.join(root, 'wrangler.toml'), 'utf8');
+
+    for (const doc of [deploymentMd, readmeMd, installMd, userDeployMd]) {
+      expect(doc).toContain('bun install --frozen-lockfile && bun run build:ci');
+      expect(doc).toContain('bun run deploy:workers-ci');
+    }
+    expect(wranglerToml).toContain('bun run deploy:workers-ci');
+    expect(wranglerToml).not.toMatch(/command\s*=\s*"[^"]*wrangler\s+deploy/i);
+
+    for (const wfFile of ['ci.yml', 'ci-build.yml', 'tests-and-migrations.yml', 'deploy.yml', 'codeql.yml']) {
+      const wfText = fs.readFileSync(path.join(root, '.github/workflows', wfFile), 'utf8');
+      expect(wfText).not.toMatch(/\b(npx|bunx)\s+wrangler\s+deploy\b(?!.*--dry-run)/i);
+    }
+  });
 });
+
 
