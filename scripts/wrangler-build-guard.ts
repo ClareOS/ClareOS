@@ -15,7 +15,7 @@ export interface WranglerBuildGateResult {
   reason: string;
 }
 
-export function collectAncestorProcessCommands(startPid: number = process.ppid, maxDepth = 6): string[] {
+export function collectAncestorProcessCommands(startPid: number = process.ppid, maxDepth = 12): string[] {
   const commands: string[] = [];
   let currentPid = startPid;
   for (let i = 0; i < maxDepth && Number.isInteger(currentPid) && currentPid > 1; i++) {
@@ -83,6 +83,12 @@ export function evaluateWranglerBuildGate(input: WranglerBuildGateInput): Wrangl
     if (typeof parsed.verifiedAtMs !== 'number' || nowMs - parsed.verifiedAtMs > 10 * 60 * 1000 || parsed.verifiedAtMs > nowMs + 60_000) {
       throw new Error('Blocked Wrangler deployment: Stage 5 schema-verification proof has expired.');
     }
+    const expectedEnv = env.CLAREOS_DEPLOY_ENV?.trim();
+    if (expectedEnv && parsed.env !== expectedEnv) {
+      throw new Error(
+        `Blocked Wrangler deployment: Stage 5 proof environment "${String(parsed.env)}" does not match target environment "${expectedEnv}".`
+      );
+    }
     return {
       allowed: true,
       mode: 'stage5-verified',
@@ -116,13 +122,68 @@ export function evaluateWranglerBuildGate(input: WranglerBuildGateInput): Wrangl
   );
 }
 
+export function hasVerifiedPrebuiltArtifacts(
+  rootDir: string,
+  mode: 'stage5-verified' | 'dry-run'
+): boolean {
+  const frontendIndex = path.join(rootDir, 'dist', 'index.html');
+  const assetsDir = path.join(rootDir, 'dist', 'assets');
+  if (!fs.existsSync(frontendIndex) || fs.statSync(frontendIndex).size <= 0) {
+    return false;
+  }
+  if (!fs.existsSync(assetsDir) || !fs.statSync(assetsDir).isDirectory()) {
+    return false;
+  }
+  const hasJsAsset = fs.readdirSync(assetsDir).some((name) => name.endsWith('.js'));
+  if (!hasJsAsset) {
+    return false;
+  }
+
+  if (mode === 'stage5-verified') {
+    const workerBundle = path.join(rootDir, 'build', 'worker', 'cloudflare-entry.js');
+    if (!fs.existsSync(workerBundle) || fs.statSync(workerBundle).size <= 0) {
+      return false;
+    }
+    const manifestPath = path.join(rootDir, 'build', 'artifact-manifest.json');
+    if (fs.existsSync(manifestPath)) {
+      try {
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+          frontendIndexExists?: unknown;
+          wranglerValidated?: unknown;
+          localD1Validated?: unknown;
+        };
+        if (
+          manifest.frontendIndexExists !== true ||
+          manifest.wranglerValidated !== true ||
+          manifest.localD1Validated !== true
+        ) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
 function main(): void {
+  const rootDir = process.cwd();
   const gate = evaluateWranglerBuildGate({ env: process.env });
   console.log(`[wrangler-build-guard] ${gate.reason}`);
-  const viteBin = path.resolve(process.cwd(), 'node_modules', '.bin', 'vite');
+
+  if (hasVerifiedPrebuiltArtifacts(rootDir, gate.mode)) {
+    console.log(
+      `[wrangler-build-guard] Verified prebuilt production artifacts (dist/index.html${gate.mode === 'stage5-verified' ? ' + build/worker/cloudflare-entry.js' : ''}); skipping redundant rebuild.`
+    );
+    return;
+  }
+
+  const viteBin = path.resolve(rootDir, 'node_modules', '.bin', 'vite');
   const cmd = fs.existsSync(viteBin) ? viteBin : 'vite';
   const res = spawnSync(cmd, ['build'], {
-    cwd: process.cwd(),
+    cwd: rootDir,
     stdio: 'inherit',
     shell: false,
   });

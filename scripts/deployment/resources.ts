@@ -647,6 +647,10 @@ export function putWorkerSecret(params: {
         const proc = spawnSync(resolved.cmd, resolved.args, {
           input: params.value,
           encoding: 'utf8',
+          env: {
+            ...process.env,
+            CLOUDFLARE_ENV: params.env === 'production' ? '' : params.env,
+          },
           shell: false,
         });
         return {

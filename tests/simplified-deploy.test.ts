@@ -4,6 +4,10 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { resolveUnifiedDeployOptions, runDeploy } from '../scripts/deploy';
 import { REQUIRED_CORE_APPLICATION_TABLES } from '../scripts/deployment/migrations';
+import {
+  evaluateWranglerBuildGate,
+  hasVerifiedPrebuiltArtifacts,
+} from '../scripts/wrangler-build-guard';
 import { REQUIRED_MIGRATIONS } from '../src/worker/d1-bootstrap';
 
 function createTempRepoFixture(rootDir: string, options?: { withBuildArtifacts?: boolean }): void {
@@ -274,5 +278,171 @@ describe('Simplified Two-Command Deployment (npm run build & npm run deploy)', (
         }
       )
     ).rejects.toThrow(/already exists.*Refusing to create a replacement production database/i);
+  });
+
+  it('skips redundant vite rebuild in wrangler-build-guard when production artifacts are verified and enforces Stage 5 environment alignment', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clareos-guard-artifacts-'));
+    cleanups.push(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+    expect(hasVerifiedPrebuiltArtifacts(tempDir, 'dry-run')).toBe(false);
+    expect(hasVerifiedPrebuiltArtifacts(tempDir, 'stage5-verified')).toBe(false);
+
+    fs.mkdirSync(path.join(tempDir, 'dist', 'assets'), { recursive: true });
+    fs.writeFileSync(path.join(tempDir, 'dist', 'index.html'), '<!doctype html><html></html>\n');
+    fs.writeFileSync(path.join(tempDir, 'dist', 'assets', 'index.js'), 'console.log("ok");\n');
+
+    expect(hasVerifiedPrebuiltArtifacts(tempDir, 'dry-run')).toBe(true);
+    expect(hasVerifiedPrebuiltArtifacts(tempDir, 'stage5-verified')).toBe(false);
+
+    fs.mkdirSync(path.join(tempDir, 'build', 'worker'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tempDir, 'build', 'worker', 'cloudflare-entry.js'),
+      'export default { fetch() { return new Response("ok"); } };\n'
+    );
+    fs.writeFileSync(
+      path.join(tempDir, 'build', 'artifact-manifest.json'),
+      JSON.stringify({
+        frontendIndexExists: true,
+        wranglerValidated: true,
+        localD1Validated: true,
+      })
+    );
+    expect(hasVerifiedPrebuiltArtifacts(tempDir, 'stage5-verified')).toBe(true);
+
+    fs.writeFileSync(
+      path.join(tempDir, 'build', 'artifact-manifest.json'),
+      JSON.stringify({
+        frontendIndexExists: true,
+        wranglerValidated: false,
+        localD1Validated: true,
+      })
+    );
+    expect(hasVerifiedPrebuiltArtifacts(tempDir, 'stage5-verified')).toBe(false);
+
+    const proofPath = path.join(tempDir, 'stage5-proof.json');
+    const now = 1_750_000_000_000;
+    const token = 'proof-env-token';
+    fs.writeFileSync(
+      proofPath,
+      JSON.stringify({
+        token,
+        appliedMigrations: REQUIRED_MIGRATIONS.length,
+        tableCount: 92,
+        env: 'staging',
+        databaseName: 'clareos-db-staging',
+        verifiedAtMs: now - 1_000,
+      })
+    );
+
+    expect(() =>
+      evaluateWranglerBuildGate({
+        env: {
+          WORKERS_CI: '1',
+          CLAREOS_DEPLOY_ENV: 'production',
+          CLAREOS_STAGE5_PROOF_FILE: proofPath,
+          CLAREOS_STAGE5_PROOF_TOKEN: token,
+        },
+        nowMs: now,
+      })
+    ).toThrow(/does not match target environment "production"/i);
+
+    fs.writeFileSync(
+      proofPath,
+      JSON.stringify({
+        token,
+        appliedMigrations: REQUIRED_MIGRATIONS.length,
+        tableCount: 92,
+        env: 'production',
+        databaseName: 'clareos-db',
+        verifiedAtMs: now - 1_000,
+      })
+    );
+
+    expect(
+      evaluateWranglerBuildGate({
+        env: {
+          WORKERS_CI: '1',
+          CLAREOS_DEPLOY_ENV: 'production',
+          CLAREOS_STAGE5_PROOF_FILE: proofPath,
+          CLAREOS_STAGE5_PROOF_TOKEN: token,
+        },
+        nowMs: now,
+      })
+    ).toMatchObject({ allowed: true, mode: 'stage5-verified' });
+  });
+
+  it('marks healthCheck failed when post-deploy live health verification errors', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clareos-deploy-healthfail-'));
+    cleanups.push(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+    createTempRepoFixture(tempDir);
+
+    const acctId = '0123456789abcdef0123456789abcdef';
+    const d1Uuid = '11111111-2222-4333-8444-555555555555';
+    const kvId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+
+    let caughtError: (Error & { deployStages?: Record<string, string> }) | null = null;
+    try {
+      await runDeploy(
+        { argv: [], rootDir: tempDir },
+        {
+          envVars: { WORKERS_CI: '1', WORKERS_CI_BRANCH: 'main' },
+          runCli: (_cmd, args) => {
+            const joined = args.join(' ');
+            if (joined.includes('whoami')) {
+              return {
+                status: 0,
+                stdout: JSON.stringify({
+                  loggedIn: true,
+                  authType: 'Account API Token',
+                  accounts: [{ id: acctId, name: 'ClareOS Prod' }],
+                }),
+                stderr: '',
+              };
+            }
+            if (joined.includes('secret list')) {
+              return { status: 0, stdout: JSON.stringify([{ name: 'ENCRYPTION_KEY' }, { name: 'APP_URL' }]), stderr: '' };
+            }
+            if (joined.includes('d1 list')) return { status: 0, stdout: JSON.stringify([{ uuid: d1Uuid, name: 'clareos-db' }]), stderr: '' };
+            if (joined.includes('kv namespace list')) return { status: 0, stdout: JSON.stringify([{ id: kvId, title: 'clareos-app-kv' }]), stderr: '' };
+            if (joined.includes('r2 bucket list')) return { status: 0, stdout: JSON.stringify([{ name: 'clareos-source-bucket' }]), stderr: '' };
+            if (joined.includes('sqlite_master')) {
+              return {
+                status: 0,
+                stdout: JSON.stringify([{ success: true, results: REQUIRED_CORE_APPLICATION_TABLES.map((name) => ({ name })) }]),
+                stderr: '',
+              };
+            }
+            if (joined.includes('FROM d1_migrations')) {
+              return {
+                status: 0,
+                stdout: JSON.stringify([{ success: true, results: REQUIRED_MIGRATIONS.map((name) => ({ name })) }]),
+                stderr: '',
+              };
+            }
+            if (joined.includes('wrangler deploy') && !joined.includes('--dry-run')) {
+              return { status: 0, stdout: 'Published clareos\nhttps://clareos.example-acct.workers.dev', stderr: '' };
+            }
+            return { status: 0, stdout: 'ok', stderr: '' };
+          },
+          provisionSecretsFn: async ({ deployedWorkerUrl }) => deployedWorkerUrl,
+          verifyHealthFn: async () => {
+            throw new Error('[health-check] HTTP 503 migrations_pending');
+          },
+        }
+      );
+    } catch (err) {
+      caughtError = err as Error & { deployStages?: Record<string, string> };
+    }
+
+    expect(caughtError).not.toBeNull();
+    expect(caughtError?.message).toMatch(/HTTP 503 migrations_pending/);
+    expect(caughtError?.deployStages).toMatchObject({
+      authAndDiscovery: 'passed',
+      migrations: 'passed',
+      stage5SchemaVerification: 'passed',
+      workerDeploy: 'passed',
+      secretProvisioning: 'passed',
+      healthCheck: 'failed',
+    });
   });
 });

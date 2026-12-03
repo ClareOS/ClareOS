@@ -395,9 +395,12 @@ export async function executeDeployPlan(params: {
         continue;
       }
 
-      let stepEnv: Record<string, string | undefined> | undefined;
+      const stepEnv: Record<string, string | undefined> = {
+        CLOUDFLARE_ENV: opts.env === 'production' ? '' : opts.env,
+        CLAREOS_DEPLOY_ENV: opts.env,
+      };
       if (step.id === 'wrangler-dry-run' || (opts.dryRun && step.id === 'deploy-worker')) {
-        stepEnv = { CLAREOS_WRANGLER_DRY_RUN: '1' };
+        stepEnv.CLAREOS_WRANGLER_DRY_RUN = '1';
       } else if (step.id === 'deploy-worker' && !opts.dryRun) {
         if (!stage5Proof || stage5Proof.appliedCount < REQUIRED_MIGRATIONS.length) {
           stages.workerDeploy = 'failed';
@@ -412,10 +415,8 @@ export async function executeDeployPlan(params: {
           databaseName: liveContext?.resolvedConfig.databaseName ?? targetEnvConfig.databaseName,
         });
         stage5ProofPath = proof.path;
-        stepEnv = {
-          CLAREOS_STAGE5_PROOF_FILE: proof.path,
-          CLAREOS_STAGE5_PROOF_TOKEN: proof.token,
-        };
+        stepEnv.CLAREOS_STAGE5_PROOF_FILE = proof.path;
+        stepEnv.CLAREOS_STAGE5_PROOF_TOKEN = proof.token;
       }
 
       try {
@@ -672,6 +673,9 @@ export async function runDeploy(
       throw new Error(`Cloudflare resource binding validation failed:\n  - ${idValidation.errors.join('\n  - ')}`);
     }
 
+    console.log(
+      `[clareos deploy] Target environment: ${opts.env} (worker=${targetEnvConfig.workerName || 'clareos'}, database=${opts.databaseName})`
+    );
     const plan = buildDeployPlan(opts);
     const result = await executeDeployPlan({
       opts,

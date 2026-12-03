@@ -204,7 +204,7 @@ export function compileWorkerBundle(rootDir: string = process.cwd()): {
   ]);
   runCredentialFreeCommand(inv.cmd, inv.args, {
     cwd: rootDir,
-    extraEnv: { CLAREOS_WRANGLER_DRY_RUN: '1' },
+    extraEnv: { CLAREOS_WRANGLER_DRY_RUN: '1', CLOUDFLARE_ENV: '' },
   });
 
   // Strip sourcemaps from generated build artifacts to prevent accidental leakage
