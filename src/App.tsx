@@ -108,6 +108,7 @@ function AppShell() {
   const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() => resolveTheme(getSavedThemePreference()));
 
   const [user, setUser] = useState<AuthUser | null>(null);
+  const [pendingMfaRequired, setPendingMfaRequired] = useState(false);
   const [organizations, setOrganizations] = useState<OrganizationMembership[]>([]);
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
@@ -428,9 +429,15 @@ function AppShell() {
     }>('/api/auth/me')
       .then((res) => {
         if (res.mfaRequired) {
+          setAuthTokens(res.csrfToken);
+          setPendingMfaRequired(true);
           setUser(null);
+          setPublicLocation((prev) =>
+            prev.route === 'landing' ? { route: 'login', docPath: 'README.md', docAnchor: null } : prev
+          );
           return;
         }
+        setPendingMfaRequired(false);
         setAuthTokens(res.csrfToken);
         setUser(res.user);
         if (res.revokedClientContextNotice) {
@@ -450,7 +457,10 @@ function AppShell() {
             const urlParams = new URLSearchParams(window.location.search);
             const tabParam = urlParams.get('tab');
             const cfOAuthStatus = urlParams.get('cf_oauth');
-            if (tabParam === 'settings' || cfOAuthStatus) {
+            const matchedNavTab = tabParam && ALL_NAV_ITEMS.some((item) => item.id === tabParam);
+            if (matchedNavTab) {
+              setActiveTab(tabParam as NavTab);
+            } else if (tabParam === 'settings' || cfOAuthStatus) {
               setActiveTab('settings');
             }
             if (cfOAuthStatus === 'connected') {
@@ -461,6 +471,14 @@ function AppShell() {
               window.history.replaceState({}, '', '/');
             } else if (cfOAuthStatus === 'error') {
               toast.error(urlParams.get('cf_oauth_message') || 'Cloudflare OAuth authorization failed.');
+              window.history.replaceState({}, '', '/');
+            } else if (
+              initialParsed.route === 'login' ||
+              initialParsed.route === 'register' ||
+              initialParsed.route === 'forgot-password' ||
+              initialParsed.route === 'reset-password' ||
+              initialParsed.route === 'verify-email'
+            ) {
               window.history.replaceState({}, '', '/');
             }
           }
@@ -570,6 +588,7 @@ function AppShell() {
   }, []);
 
   const handleAuthenticated = async (authedUser: AuthUser) => {
+    setPendingMfaRequired(false);
     setUser(authedUser);
     if (typeof window !== 'undefined') {
       const currentParsed = parsePublicLocation(
@@ -645,6 +664,7 @@ function AppShell() {
       await apiFetch('/api/auth/logout', { method: 'POST' });
     } finally {
       clearAuthTokens();
+      setPendingMfaRequired(false);
       setUser(null);
       setOrganizations([]);
       setSwitchableClients([]);
@@ -1067,7 +1087,7 @@ function AppShell() {
   }
 
   if (!user) {
-    if (publicLocation.route === 'landing') {
+    if (publicLocation.route === 'landing' && !pendingMfaRequired) {
       return (
         <Suspense fallback={<div className="min-h-screen flex items-center justify-center text-xs text-zinc-500">Loading ClareOS...</div>}>
           <LandingView
@@ -1093,6 +1113,7 @@ function AppShell() {
       <Suspense fallback={<div className="min-h-screen flex items-center justify-center text-xs text-zinc-500">Loading authentication...</div>}>
         <AuthView
           initialMode={authModeMap[publicLocation.route] ?? 'login'}
+          initialMfaRequired={pendingMfaRequired}
           onNavigatePublic={navigatePublic}
           onAuthenticated={handleAuthenticated}
           themePreference={themePreference}

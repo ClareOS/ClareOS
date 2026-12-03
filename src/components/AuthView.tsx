@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   BookOpen,
@@ -33,6 +33,7 @@ interface AuthViewProps {
   themePreference: ThemePreference;
   onChangeTheme: (next: ThemePreference) => void;
   initialMode?: 'login' | 'register' | 'forgot' | 'reset' | 'verify_email';
+  initialMfaRequired?: boolean;
   onNavigatePublic?: (route: PublicRouteName, docPath?: string, docAnchor?: string | null) => void;
   emailVerificationStatus?: { status: 'verifying' | 'success' | 'error'; message: string } | null;
   onDismissEmailVerification?: () => void;
@@ -58,11 +59,12 @@ export function AuthView({
   themePreference,
   onChangeTheme,
   initialMode = 'login',
+  initialMfaRequired = false,
   onNavigatePublic,
   emailVerificationStatus,
   onDismissEmailVerification,
 }: AuthViewProps) {
-  const [mode, setMode] = useState<AuthMode>(initialMode);
+  const [mode, setMode] = useState<AuthMode>(initialMfaRequired ? 'mfa_verify' : initialMode);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -76,29 +78,80 @@ export function AuthView({
     Array<{ provider: 'google' | 'github' | 'microsoft'; configured: boolean; redirectUri: string | null }>
   >([]);
   const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(
+    initialMfaRequired ? 'Two-factor verification required to unlock your session.' : null
+  );
   const [loading, setLoading] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const expectedSsoOriginRef = useRef<string | null>(null);
 
   useEffect(() => {
+    if (initialMfaRequired) {
+      setMode('mfa_verify');
+      setNotice('Two-factor verification required to unlock your session.');
+      return;
+    }
     setMode((prev) => {
       if (prev === 'org_select' || prev === 'mfa_verify') return prev;
       return initialMode;
     });
-  }, [initialMode]);
+  }, [initialMode, initialMfaRequired]);
 
   useEffect(() => {
+    let shouldFetchPendingOrg = false;
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
+      let urlChanged = false;
+
       const tokenFromUrl = params.get('resetToken');
       if (tokenFromUrl && tokenFromUrl.trim()) {
         setResetToken(tokenFromUrl.trim());
         setMode('reset');
         params.delete('resetToken');
+        urlChanged = true;
+      }
+
+      const ssoError = params.get('sso_error');
+      if (ssoError && ssoError.trim()) {
+        setError(ssoError.trim());
+        params.delete('sso_error');
+        urlChanged = true;
+      }
+
+      if (params.get('sso_org_select') === '1') {
+        shouldFetchPendingOrg = true;
+        params.delete('sso_org_select');
+        urlChanged = true;
+      }
+
+      if (urlChanged) {
         const nextSearch = params.toString();
-        window.history.replaceState({}, '', `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}`);
+        window.history.replaceState(
+          {},
+          '',
+          `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`
+        );
       }
     }
+
+    if (shouldFetchPendingOrg) {
+      apiFetch<{
+        pending: boolean;
+        orgSelectionToken?: string;
+        organizations?: OrganizationMembership[];
+      }>('/api/auth/oauth/pending-org-select')
+        .then((res) => {
+          if (res.pending && res.orgSelectionToken && res.organizations?.length) {
+            setOrgSelectionToken(res.orgSelectionToken);
+            setPendingOrgs(res.organizations);
+            setMode('org_select');
+          }
+        })
+        .catch(() => {
+          setError('Organization selection session expired. Please sign in again.');
+        });
+    }
+
     apiFetch<{
       providers: Array<{ provider: 'google' | 'github' | 'microsoft'; configured: boolean; redirectUri: string | null }>;
     }>('/api/auth/oauth/providers')
@@ -108,7 +161,10 @@ export function AuthView({
 
   useEffect(() => {
     const onMessage = (ev: MessageEvent) => {
-      if (ev.origin !== window.location.origin) return;
+      const allowedOrigin =
+        ev.origin === window.location.origin ||
+        (expectedSsoOriginRef.current !== null && ev.origin === expectedSsoOriginRef.current);
+      if (!allowedOrigin) return;
       const data = ev.data as {
         type?: string;
         user?: AuthUser;
@@ -306,13 +362,49 @@ export function AuthView({
 
   const handleSsoStart = async (provider: 'google' | 'github' | 'microsoft') => {
     setError(null);
+    setNotice(null);
     try {
-      const res = await apiFetch<{ url: string }>(`/api/auth/oauth/${provider}/start`, {
+      let returnTo = '/';
+      let appOrigin: string | undefined;
+      if (typeof window !== 'undefined') {
+        appOrigin = window.location.origin;
+        const currentPath = (window.location.pathname || '/').replace(/\/+$/, '') || '/';
+        const isAuthRoute =
+          currentPath === '/login' ||
+          currentPath === '/signin' ||
+          currentPath === '/register' ||
+          currentPath === '/signup' ||
+          currentPath === '/get-started' ||
+          currentPath === '/forgot-password' ||
+          currentPath === '/reset-password' ||
+          currentPath === '/verify-email';
+        if (!isAuthRoute) {
+          returnTo = `${window.location.pathname || '/'}${window.location.search}${window.location.hash}`;
+        }
+      }
+
+      const res = await apiFetch<{
+        url: string;
+        redirectUri?: string;
+        callbackOrigin?: string;
+      }>(`/api/auth/oauth/${provider}/start`, {
         method: 'POST',
+        body: JSON.stringify({ returnTo, appOrigin }),
       });
+
+      if (res.callbackOrigin) {
+        expectedSsoOriginRef.current = res.callbackOrigin;
+      } else if (res.redirectUri) {
+        try {
+          expectedSsoOriginRef.current = new URL(res.redirectUri).origin;
+        } catch {
+          expectedSsoOriginRef.current = null;
+        }
+      }
+
       const popup = window.open(res.url, `clareos_sso_${provider}`, 'width=540,height=680');
-      if (!popup) {
-        setError('Pop-up blocked. Please allow pop-ups to complete single sign-on.');
+      if (!popup || popup.closed || typeof popup.closed === 'undefined') {
+        window.location.assign(res.url);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : `${provider} SSO is not configured`);

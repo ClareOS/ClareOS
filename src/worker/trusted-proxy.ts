@@ -574,6 +574,225 @@ export function tryResolveCanonicalAppBaseUrl(
   }
 }
 
+export function isLocalDevHostname(hostname: string): boolean {
+  const clean = hostname.trim().toLowerCase();
+  return (
+    clean === 'localhost' ||
+    clean === '127.0.0.1' ||
+    clean === '[::1]' ||
+    clean === '::1' ||
+    clean === '0.0.0.0' ||
+    clean.endsWith('.local')
+  );
+}
+
+export function parseStrictHttpOrigin(raw?: string | null): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\s\\\x00-\x1f\x7f]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
+    if (!isValidHostHeaderValue(parsed.host)) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+export function getConfiguredAppOrigin(
+  env?: Partial<WorkerEnv> | Record<string, string | undefined>
+): string | null {
+  const configured = getEnvVar(env, 'APP_URL')?.trim();
+  if (!configured || configured.includes('MY_APP_URL')) return null;
+  return parseStrictHttpOrigin(configured);
+}
+
+export function parseAllowedCorsOrigins(
+  env?: Partial<WorkerEnv> | Record<string, string | undefined>
+): Set<string> {
+  const raw = getEnvVar(env, 'ALLOWED_CORS_ORIGINS') || '';
+  const origins = new Set<string>();
+  for (const part of raw.split(',')) {
+    const origin = parseStrictHttpOrigin(part);
+    if (origin) {
+      origins.add(origin);
+    }
+  }
+  return origins;
+}
+
+export function isTrustedAppOrigin(
+  candidateOrigin: string | null | undefined,
+  c: { env: Partial<WorkerEnv>; req: { url: string; raw?: Request; header: (name: string) => string | undefined } }
+): boolean {
+  const origin = parseStrictHttpOrigin(candidateOrigin);
+  if (!origin) return false;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+
+  const prod = isProductionRuntime(c.env as WorkerEnv);
+  const configuredOrigin = getConfiguredAppOrigin(c.env);
+  if (configuredOrigin && origin === configuredOrigin) {
+    return true;
+  }
+
+  if (prod && parsed.protocol !== 'https:') {
+    return false;
+  }
+
+  if (parseAllowedCorsOrigins(c.env).has(origin)) {
+    return true;
+  }
+
+  const allowedHosts = getAllowedHosts(c.env);
+  if (allowedHosts.length > 0 && isHostAllowed(parsed.host, c.env)) {
+    return true;
+  }
+
+  const canonical = tryResolveCanonicalAppBaseUrl(c, { requireInProduction: true });
+  if (canonical.ok && origin === canonical.origin) {
+    return true;
+  }
+
+  if (!prod && isLocalDevHostname(parsed.hostname)) {
+    if (allowedHosts.length === 0 || isHostAllowed(parsed.host, c.env)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+const STRIPPED_RETURN_PARAMS = new Set([
+  'code',
+  'state',
+  'error',
+  'error_description',
+  'csrftoken',
+  'token',
+  'access_token',
+  'id_token',
+  'refresh_token',
+  'orgselectiontoken',
+  'sso_error',
+  'sso_org_select',
+  'mfa',
+]);
+
+export function sanitizeOAuthReturnTo(
+  rawReturnTo?: string | null,
+  trustedAppOrigin?: string | null
+): string {
+  if (!rawReturnTo || typeof rawReturnTo !== 'string') return '/';
+  const trimmed = rawReturnTo.trim();
+  if (!trimmed || /[\x00-\x1f\x7f\\]/.test(trimmed)) return '/';
+
+  let parsed: URL | null = null;
+  if (trimmed.startsWith('/')) {
+    if (trimmed.startsWith('//') || trimmed.startsWith('/\\')) return '/';
+    try {
+      const candidate = new URL(trimmed, 'https://clareos-return.local');
+      if (candidate.origin !== 'https://clareos-return.local') return '/';
+      parsed = candidate;
+    } catch {
+      return '/';
+    }
+  } else if (trustedAppOrigin) {
+    const trustedOriginNormalized = parseStrictHttpOrigin(trustedAppOrigin);
+    if (!trustedOriginNormalized) return '/';
+    try {
+      const candidate = new URL(trimmed);
+      if (candidate.origin !== trustedOriginNormalized || candidate.username || candidate.password) {
+        return '/';
+      }
+      parsed = candidate;
+    } catch {
+      return '/';
+    }
+  } else {
+    return '/';
+  }
+
+  if (!parsed) return '/';
+
+  if (parsed.pathname.startsWith('/api/') || parsed.pathname === '/api') {
+    return '/';
+  }
+
+  for (const key of Array.from(parsed.searchParams.keys())) {
+    if (STRIPPED_RETURN_PARAMS.has(key.toLowerCase())) {
+      parsed.searchParams.delete(key);
+    }
+  }
+
+  const search = parsed.searchParams.toString();
+  const hash = parsed.hash || '';
+  return `${parsed.pathname || '/'}${search ? `?${search}` : ''}${hash}`;
+}
+
+export interface StoredOAuthTransaction {
+  provider: 'google' | 'github' | 'microsoft';
+  appOrigin?: string | null;
+  returnTo?: string | null;
+  responseMode?: 'popup' | 'redirect';
+}
+
+export function resolveOAuthAppDestination(
+  c: { env: Partial<WorkerEnv>; req: { url: string; raw?: Request; header: (name: string) => string | undefined } },
+  storedTx?: StoredOAuthTransaction | null
+): {
+  appOrigin: string | null;
+  returnTo: string;
+  destinationUrl: string;
+  buildAppUrl: (pathAndQuery: string) => string;
+} {
+  let appOrigin: string | null = null;
+
+  // Priority 1: Validated application origin bound to the OAuth transaction
+  if (storedTx?.appOrigin && isTrustedAppOrigin(storedTx.appOrigin, c)) {
+    appOrigin = parseStrictHttpOrigin(storedTx.appOrigin);
+  }
+
+  // Priority 2: Configured canonical APP_URL
+  if (!appOrigin) {
+    appOrigin = getConfiguredAppOrigin(c.env);
+  }
+
+  // Priority 3: Validated request origin (ALLOWED_HOSTS / *.workers.dev / local dev / trusted Origin header)
+  if (!appOrigin) {
+    const canonical = tryResolveCanonicalAppBaseUrl(c, { requireInProduction: true });
+    if (canonical.ok) {
+      appOrigin = canonical.origin;
+    } else {
+      const reqOrigin = c.req.header('Origin');
+      if (reqOrigin && isTrustedAppOrigin(reqOrigin, c)) {
+        appOrigin = parseStrictHttpOrigin(reqOrigin);
+      }
+    }
+  }
+
+  // Priority 4: Safe deployment-agnostic relative fallback (never hardcodes app.clareos.in)
+  const returnTo = sanitizeOAuthReturnTo(storedTx?.returnTo, appOrigin);
+  const buildAppUrl = (pathAndQuery: string): string => {
+    const safePath = pathAndQuery.startsWith('/') && !pathAndQuery.startsWith('//') ? pathAndQuery : '/';
+    return appOrigin ? `${appOrigin}${safePath}` : safePath;
+  };
+
+  return {
+    appOrigin,
+    returnTo,
+    destinationUrl: buildAppUrl(returnTo),
+    buildAppUrl,
+  };
+}
+
 export function resolveServerBindHost(env: Record<string, string | undefined> = process.env): string {
   const explicit = env.HOST?.trim();
   if (explicit) return explicit;
@@ -582,3 +801,4 @@ export function resolveServerBindHost(env: Record<string, string | undefined> = 
   }
   return '127.0.0.1';
 }
+

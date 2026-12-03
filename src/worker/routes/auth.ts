@@ -23,21 +23,32 @@ import {
 import {
   authMiddleware,
   checkRateLimit,
+  clearOrgSelectCookie,
   clearSessionCookie,
   decryptSecretWithEnv,
   getClientIp,
   getEncryptionKey,
+  getOrgSelectCookie,
   parseCustomPermissions,
   recordAuditLog,
   requirePermission,
   requireVerifiedEmail,
   SESSION_ABSOLUTE_TTL_MS,
   SESSION_IDLE_TTL_MS,
+  setOrgSelectCookie,
   setSessionCookie,
 } from '../security';
 import { setNoncedHtmlSecurityHeaders } from '../security-headers';
 import { logWorkerEvent } from '../logger';
-import { resolveCanonicalAppBaseUrl, tryResolveCanonicalAppBaseUrl } from '../trusted-proxy';
+import {
+  isTrustedAppOrigin,
+  parseStrictHttpOrigin,
+  resolveCanonicalAppBaseUrl,
+  resolveOAuthAppDestination,
+  sanitizeOAuthReturnTo,
+  tryResolveCanonicalAppBaseUrl,
+  type StoredOAuthTransaction,
+} from '../trusted-proxy';
 import { isEmailDeliveryConfigured, sendTransactionalEmail } from '../services/email';
 import {
   clearDelegatedSessionsForAgencyUser,
@@ -840,6 +851,8 @@ authRoutes.post('/api/auth/select-organization', async (c) => {
   if (!user) {
     return c.json({ error: 'User account not found' }, 404);
   }
+
+  clearOrgSelectCookie(c);
 
   return completeSignIn(c, {
     user,
@@ -2615,6 +2628,44 @@ authRoutes.get('/api/auth/oauth/providers', (c) => {
   });
 });
 
+authRoutes.get('/api/auth/oauth/pending-org-select', async (c) => {
+  const rawToken = getOrgSelectCookie(c);
+  if (!rawToken || !c.env.APP_KV) {
+    return c.json({ pending: false });
+  }
+  const raw = await c.env.APP_KV.get(`org_select:${sha256Hex(rawToken)}`);
+  if (!raw) {
+    clearOrgSelectCookie(c);
+    return c.json({ pending: false });
+  }
+  let challenge: { userId?: string };
+  try {
+    challenge = JSON.parse(raw) as { userId?: string };
+  } catch {
+    clearOrgSelectCookie(c);
+    return c.json({ pending: false });
+  }
+  if (!challenge.userId) {
+    clearOrgSelectCookie(c);
+    return c.json({ pending: false });
+  }
+  const memberships = await getUserMemberships(c.env.DB, challenge.userId);
+  if (memberships.length <= 1) {
+    clearOrgSelectCookie(c);
+    return c.json({ pending: false });
+  }
+  return c.json({
+    pending: true,
+    orgSelectionToken: rawToken,
+    organizations: memberships.map((m) => ({
+      organizationId: m.organization_id,
+      organizationName: m.org_name,
+      organizationSlug: m.org_slug,
+      role: m.role,
+    })),
+  });
+});
+
 authRoutes.get('/api/auth/oauth/linked', authMiddleware(), async (c) => {
   const auth = c.get('auth');
   const rows = await c.env.DB.prepare(
@@ -2667,6 +2718,14 @@ authRoutes.delete('/api/auth/oauth/linked/:id', authMiddleware(), requireVerifie
   return c.json({ success: true });
 });
 
+const oauthStartSchema = z
+  .object({
+    returnTo: z.string().max(1024).optional(),
+    appOrigin: z.string().max(512).optional(),
+    responseMode: z.enum(['popup', 'redirect']).optional(),
+  })
+  .optional();
+
 authRoutes.post('/api/auth/oauth/:provider/start', async (c) => {
   const ip = getClientIp(c);
   const rl = await checkRateLimit(c.env, `oauth_start:${ip}`, 20, 300);
@@ -2697,7 +2756,7 @@ authRoutes.post('/api/auth/oauth/:provider/start', async (c) => {
     );
   }
 
-  if (!redirectUri) {
+  if (!redirectUri || !baseResolution.ok) {
     return c.json(
       {
         error: 'Canonical APP_URL or ALLOWED_HOSTS must be configured before starting OAuth single sign-on.',
@@ -2707,7 +2766,38 @@ authRoutes.post('/api/auth/oauth/:provider/start', async (c) => {
     );
   }
 
+  const rawBody = await c.req.json().catch(() => undefined);
+  const parsedBody = oauthStartSchema.safeParse(rawBody);
+  if (!parsedBody.success) {
+    return c.json({ error: 'Invalid OAuth initiation parameters' }, 400);
+  }
+
+  let validatedAppOrigin: string | null = null;
+  if (parsedBody.data?.appOrigin) {
+    if (!isTrustedAppOrigin(parsedBody.data.appOrigin, c)) {
+      return c.json({ error: 'Untrusted application origin for OAuth redirect' }, 400);
+    }
+    validatedAppOrigin = parseStrictHttpOrigin(parsedBody.data.appOrigin);
+  } else {
+    const originHeader = c.req.header('Origin');
+    if (originHeader && isTrustedAppOrigin(originHeader, c)) {
+      validatedAppOrigin = parseStrictHttpOrigin(originHeader);
+    } else {
+      const referer = c.req.header('Referer');
+      if (referer) {
+        const refOrigin = parseStrictHttpOrigin(referer);
+        if (refOrigin && isTrustedAppOrigin(refOrigin, c)) {
+          validatedAppOrigin = refOrigin;
+        }
+      }
+    }
+  }
+
+  const resolvedAppOrigin = validatedAppOrigin ?? baseResolution.origin;
+  const safeReturnTo = sanitizeOAuthReturnTo(parsedBody.data?.returnTo, resolvedAppOrigin);
+
   const state = generateSecureToken(24);
+  const stateHash = sha256Hex(state);
   const pkce = await generatePkcePair();
   const encVerifier = await encryptSecret(pkce.codeVerifier, getEncryptionKey(c.env), c.env.ENCRYPTION_KEY_VERSION || 'v1');
   const now = new Date();
@@ -2719,8 +2809,24 @@ authRoutes.post('/api/auth/oauth/:provider/start', async (c) => {
       redirect_uri, expires_at, created_at
     ) VALUES (?, ?, 'login', ?, ?, ?, ?, ?, ?)`
   )
-    .bind(generateUuid(), provider, sha256Hex(state), encVerifier.ciphertext, encVerifier.iv, redirectUri, expiresAt, now.toISOString())
+    .bind(generateUuid(), provider, stateHash, encVerifier.ciphertext, encVerifier.iv, redirectUri, expiresAt, now.toISOString())
     .run();
+
+  if (c.env.APP_KV) {
+    const txMetadata: StoredOAuthTransaction = {
+      provider,
+      appOrigin: resolvedAppOrigin,
+      returnTo: safeReturnTo,
+      responseMode: parsedBody.data?.responseMode,
+    };
+    await putKvWithValidatedTtl(
+      c.env.APP_KV,
+      `oauth_tx:${stateHash}`,
+      JSON.stringify(txMetadata),
+      600,
+      'auth sso oauth_tx metadata'
+    );
+  }
 
   const params = new URLSearchParams({
     client_id: creds.clientId,
@@ -2732,7 +2838,13 @@ authRoutes.post('/api/auth/oauth/:provider/start', async (c) => {
     code_challenge_method: 'S256',
   });
 
-  return c.json({ url: `${creds.authUrl}?${params.toString()}`, redirectUri });
+  return c.json({
+    url: `${creds.authUrl}?${params.toString()}`,
+    redirectUri,
+    appOrigin: resolvedAppOrigin,
+    callbackOrigin: baseResolution.origin,
+    returnTo: safeReturnTo,
+  });
 });
 
 authRoutes.get('/api/auth/oauth/:provider/callback', async (c) => {
@@ -2741,28 +2853,109 @@ authRoutes.get('/api/auth/oauth/:provider/callback', async (c) => {
   const state = c.req.query('state');
   const errorDesc = c.req.query('error_description') || c.req.query('error');
 
-  const renderSsoPopup = (payload: Record<string, unknown>, message: string, ok: boolean) => {
-    const safeMsg = message.replace(/[<>&"']/g, (ch) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&#39;' }[ch] || ch));
-    const jsonPayload = JSON.stringify(payload)
+  let consumedTx: StoredOAuthTransaction | null = null;
+  if (parsedProv.success && state && c.env.APP_KV) {
+    const txKey = `oauth_tx:${sha256Hex(state)}`;
+    const rawTx = await c.env.APP_KV.get(txKey).catch(() => null);
+    await c.env.APP_KV.delete(txKey).catch(() => undefined);
+    if (rawTx) {
+      try {
+        const parsedTx = JSON.parse(rawTx) as StoredOAuthTransaction;
+        if (parsedTx.provider === parsedProv.data) {
+          consumedTx = parsedTx;
+        }
+      } catch {
+        consumedTx = null;
+      }
+    }
+  }
+
+  const destination = resolveOAuthAppDestination(c, consumedTx);
+
+  const escapeHtmlAttr = (val: string) =>
+    val.replace(/[<>&"']/g, (ch) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&#39;' }[ch] || ch));
+  const safeJsonInline = (val: unknown) =>
+    JSON.stringify(val)
       .replace(/</g, '\\u003c')
       .replace(/>/g, '\\u003e')
       .replace(/&/g, '\\u0026');
+
+  const renderSsoPopup = (
+    payload: Record<string, unknown>,
+    message: string,
+    ok: boolean,
+    opts?: { redirectTo?: string }
+  ) => {
+    const safeMsg = escapeHtmlAttr(message);
+    const errorReturnUrl = destination.buildAppUrl(
+      `/login?sso_error=${encodeURIComponent(message.slice(0, 180))}`
+    );
+    const redirectTarget = opts?.redirectTo || (ok ? destination.destinationUrl : errorReturnUrl);
+    const safeHref = escapeHtmlAttr(redirectTarget);
+    const jsonPayload = safeJsonInline(payload);
+    const jsonTargetOrigin = safeJsonInline(destination.appOrigin);
+    const jsonRedirectTarget = safeJsonInline(redirectTarget);
     const nonce = generateSecureToken(16);
     setNoncedHtmlSecurityHeaders(c, nonce);
     return c.html(`<!doctype html>
 <html>
   <head>
+    <meta charset="utf-8" />
     <title>ClareOS Sign-In</title>
-    <style nonce="${nonce}">body{font-family:system-ui,sans-serif;padding:32px;background:#0f172a;color:#f8fafc;}h2{margin-top:0;}</style>
+    <style nonce="${nonce}">
+      body{font-family:system-ui,-apple-system,sans-serif;padding:32px;background:#0f172a;color:#f8fafc;line-height:1.5;}
+      .card{max-width:440px;margin:24px auto;padding:24px;border-radius:14px;border:1px solid #1e293b;background:#1e293b66;}
+      h2{margin:0 0 8px;font-size:18px;}
+      p{margin:0 0 18px;color:#cbd5e1;font-size:14px;}
+      .btn{display:inline-block;padding:10px 16px;border-radius:8px;background:#ea580c;color:#fff;text-decoration:none;font-size:13px;font-weight:600;}
+    </style>
   </head>
   <body>
-    <h2>${ok ? 'Sign-In Verified' : 'Sign-In Failed'}</h2>
-    <p>${safeMsg}</p>
+    <div class="card">
+      <h2>${ok ? 'Sign-In Verified' : 'Sign-In Failed'}</h2>
+      <p>${safeMsg}</p>
+      <a class="btn" href="${safeHref}">${ok ? 'Continue to ClareOS' : 'Return to ClareOS'}</a>
+    </div>
     <script nonce="${nonce}">
-      if (window.opener) {
-        window.opener.postMessage(${jsonPayload}, window.location.origin);
-        setTimeout(() => window.close(), 600);
-      }
+      (function () {
+        var payload = ${jsonPayload};
+        var targetOrigin = ${jsonTargetOrigin} || window.location.origin;
+        var destinationUrl = ${jsonRedirectTarget};
+        var navigated = false;
+        function navigateToApp() {
+          if (navigated) return;
+          navigated = true;
+          window.location.replace(destinationUrl);
+        }
+        var hasOpener = false;
+        try {
+          hasOpener = Boolean(window.opener && !window.opener.closed);
+        } catch (e) {
+          hasOpener = false;
+        }
+        if (hasOpener) {
+          try {
+            window.opener.postMessage(payload, targetOrigin);
+          } catch (e) {
+            navigateToApp();
+            return;
+          }
+          setTimeout(function () {
+            try { window.close(); } catch (e) {}
+          }, 450);
+          setTimeout(function () {
+            try {
+              if (!window.closed) {
+                navigateToApp();
+              }
+            } catch (e) {
+              navigateToApp();
+            }
+          }, 1400);
+        } else {
+          navigateToApp();
+        }
+      })();
     </script>
   </body>
 </html>`);
@@ -2774,6 +2967,14 @@ authRoutes.get('/api/auth/oauth/:provider/callback', async (c) => {
   const provider = parsedProv.data;
 
   if (errorDesc) {
+    if (state) {
+      await c.env.DB.prepare(
+        `UPDATE user_oauth_states SET consumed_at = ? WHERE state_hash = ? AND provider = ? AND consumed_at IS NULL`
+      )
+        .bind(new Date().toISOString(), sha256Hex(state), provider)
+        .run()
+        .catch(() => undefined);
+    }
     return renderSsoPopup({ type: 'SSO_AUTH_ERROR', error: errorDesc }, errorDesc, false);
   }
   if (!code || !state) {
@@ -2965,6 +3166,7 @@ authRoutes.get('/api/auth/oauth/:provider/callback', async (c) => {
         300,
         'auth sso org_select challenge'
       );
+      setOrgSelectCookie(c, challengeToken, 300);
       return renderSsoPopup(
         {
           type: 'SSO_ORG_SELECTION',
@@ -2977,7 +3179,8 @@ authRoutes.get('/api/auth/oauth/:provider/callback', async (c) => {
           })),
         },
         'Select your active organization in the ClareOS window.',
-        true
+        true,
+        { redirectTo: destination.buildAppUrl('/login?sso_org_select=1') }
       );
     }
 

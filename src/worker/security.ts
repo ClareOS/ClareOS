@@ -498,6 +498,51 @@ export function clearSessionCookie(c: Context): void {
   }
 }
 
+export const ORG_SELECT_COOKIE_NAME = 'wm_org_select';
+
+export function setOrgSelectCookie(c: Context, rawToken: string, maxAgeSeconds = 300): void {
+  const https = isHttpsContext(c as unknown as Context<{ Bindings: WorkerEnv }>);
+  if (https) {
+    setCookie(c, ORG_SELECT_COOKIE_NAME, rawToken, {
+      httpOnly: true,
+      secure: true,
+      sameSite: 'None',
+      partitioned: true,
+      path: '/',
+      maxAge: maxAgeSeconds,
+    });
+  } else {
+    setCookie(c, ORG_SELECT_COOKIE_NAME, rawToken, {
+      httpOnly: true,
+      secure: false,
+      sameSite: 'Lax',
+      path: '/',
+      maxAge: maxAgeSeconds,
+    });
+  }
+}
+
+export function getOrgSelectCookie(c: Context): string | undefined {
+  return getCookie(c, ORG_SELECT_COOKIE_NAME);
+}
+
+export function clearOrgSelectCookie(c: Context): void {
+  const https = isHttpsContext(c as unknown as Context<{ Bindings: WorkerEnv }>);
+  if (https) {
+    deleteCookie(c, ORG_SELECT_COOKIE_NAME, {
+      path: '/',
+      secure: true,
+      sameSite: 'None',
+      partitioned: true,
+    });
+  } else {
+    deleteCookie(c, ORG_SELECT_COOKIE_NAME, {
+      path: '/',
+      sameSite: 'Lax',
+    });
+  }
+}
+
 export type RateLimitStore =
   | KVNamespaceLike
   | { DB?: D1DatabaseLike; APP_KV?: KVNamespaceLike; PROXY_KV?: KVNamespaceLike }

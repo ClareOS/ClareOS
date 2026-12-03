@@ -131,7 +131,7 @@ export function buildSecurityHeadersMap(options: SecurityHeaderOptions): Record<
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'strict-origin-when-cross-origin',
     'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=()',
-    'Cross-Origin-Opener-Policy': options.isApiOrDynamic ? 'same-origin-allow-popups' : 'same-origin',
+    'Cross-Origin-Opener-Policy': 'same-origin-allow-popups',
     'X-Permitted-Cross-Domain-Policies': 'none',
   };
 

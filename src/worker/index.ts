@@ -48,24 +48,8 @@ import { runScheduledCatalogEvaluation } from './services/catalog-evaluation-ser
 import { cleanupExpiredAuthRecords, cleanupExpiredOperationalRecords } from './services/auth-cleanup';
 import { ensureAutoEncryptionKey, getClientIp, isProductionRuntime, recordAuditLog } from './security';
 import { applySecurityHeadersToHonoContext } from './security-headers';
-import { getAllowedHosts, isHostAllowed, resolveRequestTransport } from './trusted-proxy';
+import { getAllowedHosts, isHostAllowed, parseAllowedCorsOrigins, resolveRequestTransport } from './trusted-proxy';
 import type { AppVariables, DeployQueueMessage, WorkerEnv } from './types';
-
-function parseAllowedCorsOrigins(env: Partial<WorkerEnv> | undefined): Set<string> {
-  const procVal = typeof process !== 'undefined' ? process.env?.ALLOWED_CORS_ORIGINS : undefined;
-  const raw = env?.ALLOWED_CORS_ORIGINS || procVal || '';
-  const origins = new Set<string>();
-  for (const part of raw.split(',')) {
-    const trimmed = part.trim();
-    if (!trimmed) continue;
-    try {
-      origins.add(new URL(trimmed).origin);
-    } catch {
-      // Ignore malformed origin entries
-    }
-  }
-  return origins;
-}
 
 export function createWorkerApp() {
   const app = new Hono<{ Bindings: WorkerEnv; Variables: AppVariables }>();
