@@ -17,6 +17,7 @@ import {
   validateExplicitResourceIds,
   type DeployEnvironment,
 } from './cloudflare-deploy';
+import { createCredentialFreeEnv } from './build-artifacts';
 
 export interface CheckResult {
   name: string;
@@ -39,13 +40,19 @@ function resolveBin(name: string): string {
 function runSync(
   cmd: string,
   args: string[],
-  options?: { input?: string; quiet?: boolean; env?: Record<string, string | undefined> }
+  options?: {
+    input?: string;
+    quiet?: boolean;
+    env?: Record<string, string | undefined>;
+    credentialFree?: boolean;
+  }
 ) {
+  const baseEnv = options?.credentialFree ? createCredentialFreeEnv(process.env) : process.env;
   return spawnSync(cmd, args, {
     cwd: process.cwd(),
     encoding: 'utf8',
     input: options?.input,
-    env: options?.env ? { ...process.env, ...options.env } : process.env,
+    env: options?.env ? { ...baseEnv, ...options.env } : baseEnv,
     stdio: options?.quiet ? ['pipe', 'pipe', 'pipe'] : ['pipe', 'inherit', 'inherit'],
   });
 }
@@ -151,8 +158,16 @@ export function runPreflightChecks(options: {
   preflightOnly: boolean;
   skipChecks: boolean;
   targetEnv: DeployEnvironment;
+  includeRemoteChecks?: boolean;
 }): CheckResult[] {
-  const { root, checkOnly, preflightOnly, skipChecks, targetEnv } = options;
+  const {
+    root,
+    checkOnly,
+    preflightOnly,
+    skipChecks,
+    targetEnv,
+    includeRemoteChecks = !checkOnly,
+  } = options;
   const results: CheckResult[] = [];
   const wranglerBin = resolveBin('wrangler');
 
@@ -252,7 +267,7 @@ export function runPreflightChecks(options: {
         const dryRes = runSync(
           wranglerBin,
           ['deploy', '--dry-run', '--outdir', dryOut, ...envArgs],
-          { quiet: true, env: { CLAREOS_WRANGLER_DRY_RUN: '1' } }
+          { quiet: true, credentialFree: true, env: { CLAREOS_WRANGLER_DRY_RUN: '1' } }
         );
         fs.rmSync(dryOut, { recursive: true, force: true });
         results.push({
@@ -260,7 +275,7 @@ export function runPreflightChecks(options: {
           status: dryRes.status === 0 ? 'pass' : 'fail',
           detail:
             dryRes.status === 0
-              ? `wrangler deploy --dry-run (${targetEnv}) compiled Worker cleanly`
+              ? `wrangler deploy --dry-run (${targetEnv}) compiled Worker cleanly without Cloudflare credentials`
               : (dryRes.stderr || dryRes.stdout || 'wrangler dry-run failed').trim(),
         });
       }
@@ -275,38 +290,46 @@ export function runPreflightChecks(options: {
     });
   }
 
-  // 7. Cloudflare Authentication
-  console.log('[3/4] Checking Cloudflare authentication (wrangler whoami)...');
-  const whoami = runSync(wranglerBin, ['whoami'], { quiet: true });
-  const whoamiOut = `${whoami.stdout || ''}\n${whoami.stderr || ''}`;
-  const cfAuthenticated =
-    Boolean(process.env.CLOUDFLARE_API_TOKEN?.trim()) ||
-    (whoami.status === 0 &&
-      !/not authenticated/i.test(whoamiOut) &&
-      (/logged in/i.test(whoamiOut) || /Account ID/i.test(whoamiOut)));
-  results.push({
-    name: 'Cloudflare Auth',
-    status: cfAuthenticated ? 'pass' : checkOnly ? 'warn' : 'fail',
-    detail: cfAuthenticated
-      ? 'Authenticated with Cloudflare account'
-      : 'Not authenticated. Run `bunx --no-install wrangler login` or set CLOUDFLARE_API_TOKEN.',
-  });
+  // 7 & 8. Cloudflare Authentication & Remote Secrets (Stage B/C only unless --with-remote is passed)
+  if (includeRemoteChecks) {
+    console.log('[3/4] Checking Cloudflare authentication (wrangler whoami)...');
+    const whoami = runSync(wranglerBin, ['whoami'], { quiet: true });
+    const whoamiOut = `${whoami.stdout || ''}\n${whoami.stderr || ''}`;
+    const cfAuthenticated =
+      Boolean(process.env.CLOUDFLARE_API_TOKEN?.trim()) ||
+      (whoami.status === 0 &&
+        !/not authenticated/i.test(whoamiOut) &&
+        (/logged in/i.test(whoamiOut) || /Account ID/i.test(whoamiOut)));
+    results.push({
+      name: 'Cloudflare Auth',
+      status: cfAuthenticated ? 'pass' : checkOnly ? 'warn' : 'fail',
+      detail: cfAuthenticated
+        ? 'Authenticated with Cloudflare account'
+        : 'Not authenticated. Run `bunx --no-install wrangler login` or set CLOUDFLARE_API_TOKEN.',
+    });
 
-  // 8. Required production secrets preview
-  const existingSecrets = cfAuthenticated ? getRemoteSecretNames(wranglerBin, targetEnv) : null;
-  const missingSecrets: string[] = [];
-  if (!existingSecrets || !existingSecrets.has('ENCRYPTION_KEY')) missingSecrets.push('ENCRYPTION_KEY');
-  if (!existingSecrets || !existingSecrets.has('SESSION_SECRET')) missingSecrets.push('SESSION_SECRET');
-  if (!existingSecrets || !existingSecrets.has('APP_URL')) missingSecrets.push('APP_URL');
+    const existingSecrets = cfAuthenticated ? getRemoteSecretNames(wranglerBin, targetEnv) : null;
+    const missingSecrets: string[] = [];
+    if (!existingSecrets || !existingSecrets.has('ENCRYPTION_KEY')) missingSecrets.push('ENCRYPTION_KEY');
+    if (!existingSecrets || !existingSecrets.has('SESSION_SECRET')) missingSecrets.push('SESSION_SECRET');
+    if (!existingSecrets || !existingSecrets.has('APP_URL')) missingSecrets.push('APP_URL');
 
-  results.push({
-    name: 'Production Secrets',
-    status: missingSecrets.length === 0 ? 'pass' : 'warn',
-    detail:
-      missingSecrets.length === 0
-        ? `ENCRYPTION_KEY, SESSION_SECRET, and APP_URL already configured on Cloudflare (${targetEnv})`
-        : `Will auto-provision missing secret(s) only when absent during deploy: ${missingSecrets.join(', ')}`,
-  });
+    results.push({
+      name: 'Production Secrets',
+      status: missingSecrets.length === 0 ? 'pass' : 'warn',
+      detail:
+        missingSecrets.length === 0
+          ? `ENCRYPTION_KEY, SESSION_SECRET, and APP_URL already configured on Cloudflare (${targetEnv})`
+          : `Will auto-provision missing secret(s) only when absent during deploy: ${missingSecrets.join(', ')}`,
+    });
+  } else {
+    results.push({
+      name: 'Stage A Account Independence',
+      status: 'pass',
+      detail:
+        'Remote Cloudflare auth & secret inspection skipped in Stage A check (pass --with-remote or run bun run deploy:prepare for Stage B).',
+    });
+  }
 
   // 9. Optional integrations status (never blocks deployment or core auth)
   const optionalEnabled: string[] = [];
@@ -333,6 +356,7 @@ async function main() {
   const preflightOnly = args.has('--preflight');
   const postDeployOnly = args.has('--post-deploy');
   const skipChecks = args.has('--skip-checks');
+  const includeRemoteChecks = args.has('--with-remote') || !checkOnly;
 
   const opts = parseDeployArgs(rawArgs);
   const root = process.cwd();
@@ -367,6 +391,7 @@ async function main() {
       preflightOnly,
       skipChecks,
       targetEnv: opts.env,
+      includeRemoteChecks,
     });
 
     console.log('\n=== ClareOS One-Click Deploy Preflight Report ===');

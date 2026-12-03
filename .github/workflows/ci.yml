@@ -54,10 +54,15 @@ jobs:
           name: coverage-report-typescript
           path: coverage/cobertura-coverage.xml
 
-      - name: Build production bundle
-        run: bun run build
+      - name: Validate wrangler.toml structure and local D1 schema
+        run: bun run validate:wrangler
 
-      - name: Verify one-click deploy readiness & Worker dry-run
+      - name: Build production frontend & Worker bundle artifacts
+        run: |
+          bun run build
+          bun run build:worker
+
+      - name: Verify account-independent deploy readiness & Worker dry-run
         run: bun run deploy:check
 
   security:

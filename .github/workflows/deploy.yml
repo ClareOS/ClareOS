@@ -1,25 +1,13 @@
-name: ClareOS Production Deploy
+name: ClareOS Release Validation (Cloudflare Workers Builds Ready)
+
+# Production deployment is handled natively by Cloudflare Workers Builds (Git integration).
+# This workflow performs account-independent pre-release validation on main without
+# Cloudflare API tokens, account IDs, or GitHub Environment deployment blockers.
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      approve_migrations:
-        description: Authorize applying pending production D1 migrations before Worker deploy
-        type: boolean
-        required: true
-        default: false
-      expected_database_id:
-        description: Optional production D1 database UUID pin to enforce target database identity
-        type: string
-        required: false
-        default: ''
-      app_url:
-        description: Optional canonical HTTPS production origin URL for APP_URL and /api/health
-        type: string
-        required: false
-        default: ''
 
 permissions:
   contents: read
@@ -30,20 +18,16 @@ concurrency:
 
 jobs:
   preflight:
-    name: Stage 1 — Validate Source, Migrations, Tests & Production Target
+    name: Stage A — Validate Production Config, Migrations, Tests & Build Artifacts
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main'
     permissions:
       contents: read
     steps:
-      - name: Enforce main branch & dispatch migration authorization
+      - name: Enforce main branch release validation
         run: |
           if [ "${{ github.ref }}" != "refs/heads/main" ]; then
-            echo "Deployment blocked: production deployments are restricted to refs/heads/main." >&2
-            exit 1
-          fi
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.approve_migrations }}" != "true" ]; then
-            echo "Deployment blocked: manual workflow_dispatch must explicitly set approve_migrations=true." >&2
+            echo "Release validation blocked: restricted to refs/heads/main." >&2
             exit 1
           fi
 
@@ -63,7 +47,7 @@ jobs:
       - name: Install dependencies (frozen lockfile)
         run: bun install --frozen-lockfile
 
-      - name: Validate production wrangler.toml isolation & block staging/preview targets
+      - name: Validate production wrangler.toml isolation & database binding target
         run: |
           bun -e "
             import { inspectWranglerConfig, parseDeployArgs, validateDatabaseBindingTarget, validateEnvironmentIsolation } from './scripts/cloudflare-deploy';
@@ -83,113 +67,10 @@ jobs:
             if (!targetCheck.valid) throw new Error(targetCheck.errors.join('; '));
           "
 
-      - name: Validate source code, D1 migrations, unit tests & production bundle
+      - name: Run account-independent Stage A validation, tests & build artifacts
         run: |
-          bun run lint
+          bun run validate:wrangler
           bun run migrations:check
           bun run test
-          bun run build
-
-  deploy_production:
-    name: Stage 2–7 — Server Approval Gate, D1 Migrate, Verify Schema, Deploy & Health Check
-    needs: preflight
-    runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main'
-    environment: production
-    permissions:
-      contents: read
-      actions: read
-      deployments: read
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Enforce server-side GitHub Environment approval & workflow authorization
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ "${{ github.ref }}" != "refs/heads/main" ]; then
-            echo "Deployment blocked: unauthorized ref '${{ github.ref }}'." >&2
-            exit 1
-          fi
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.approve_migrations }}" != "true" ]; then
-            echo "Deployment blocked: manual workflow_dispatch requires approve_migrations=true." >&2
-            exit 1
-          fi
-          APPROVALS_FILE="$(mktemp)"
-          trap 'rm -f "$APPROVALS_FILE"' EXIT
-          HTTP_CODE="$(curl -sS -o "$APPROVALS_FILE" -w '%{http_code}' \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
-            -H "Accept: application/vnd.github+json" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/approvals")"
-          if [ "$HTTP_CODE" != "200" ]; then
-            echo "Deployment blocked: unable to verify server-side GitHub Environment approval (HTTP ${HTTP_CODE})." >&2
-            exit 1
-          fi
-          node -e "
-            const fs = require('fs');
-            const approvals = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
-            if (!Array.isArray(approvals)) {
-              console.error('Deployment blocked: invalid approvals payload from GitHub API.');
-              process.exit(1);
-            }
-            const approvedForProd = approvals.some((entry) =>
-              entry &&
-              entry.state === 'approved' &&
-              Array.isArray(entry.environments) &&
-              entry.environments.some((envObj) => envObj && envObj.name === 'production')
-            );
-            if (!approvedForProd) {
-              console.error('Deployment blocked: no server-side Required Reviewer approval recorded for the GitHub \"production\" environment on this run. Configure Required Reviewers on the \"production\" environment before retrying.');
-              process.exit(1);
-            }
-            console.log('Verified server-side GitHub Environment \"production\" reviewer approval.');
-          " "$APPROVALS_FILE"
-          echo "CLAREOS_SERVER_APPROVAL_VERIFIED=true" >> "$GITHUB_ENV"
-
-      - name: Set up Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-
-      - name: Set up Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: '1.4.4'
-
-      - name: Install dependencies (frozen lockfile)
-        run: bun install --frozen-lockfile
-
-      - name: Verify production Cloudflare credentials, migrate D1, verify schema, deploy Worker & probe /api/health
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          ENCRYPTION_KEY: ${{ secrets.ENCRYPTION_KEY }}
-          SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
-          EXPECTED_DATABASE_ID: ${{ inputs.expected_database_id }}
-          INPUT_APP_URL: ${{ inputs.app_url }}
-        run: |
-          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
-            echo "Deployment blocked: CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID secrets must be configured on the protected 'production' GitHub Environment." >&2
-            exit 1
-          fi
-          if [ "${CLAREOS_SERVER_APPROVAL_VERIFIED:-}" != "true" ]; then
-            echo "Deployment blocked: server-side approval verification flag not set." >&2
-            exit 1
-          fi
-          ARGS=(
-            "--mode=upgrade"
-            "--env=production"
-            "--db-name=clareos-db"
-            "--skip-build"
-            "--approve-migrations"
-            "--no-auto-create"
-          )
-          if [ -n "$EXPECTED_DATABASE_ID" ]; then
-            ARGS+=("--db-id=${EXPECTED_DATABASE_ID}")
-          fi
-          if [ -n "$INPUT_APP_URL" ]; then
-            ARGS+=("--app-url=${INPUT_APP_URL}")
-          fi
-          bun run deploy -- "${ARGS[@]}"
+          bun run build:ci
+          bun run deploy:check

@@ -94,13 +94,18 @@ ClareOS is pre-configured for installation-independent Cloudflare deployment wit
 
 *(Fork this repository and point a Cloudflare Deploy button at your fork's repository URL to deploy from the Cloudflare Dashboard, or use the CLI workflow below.)*
 
-Run the **one-click CLI deploy** from your terminal, which audits installation independence, builds `./dist`, verifies all 37 D1 migrations and Wrangler auth, auto-provisions D1/R2/KV bindings, applies remote D1 migrations, provisions `ENCRYPTION_KEY`, `SESSION_SECRET`, and `APP_URL` **only when missing** (never overwriting existing keys), and probes `GET /api/health`:
+Run Stage A verification and builds on any machine **without Cloudflare credentials** (`bun run build:ci`, `bun run deploy:check`). For production, connect **Cloudflare Workers Builds** (native Git integration) with Build command `bun install --frozen-lockfile && bun run build:ci` and Deploy command `bun run deploy:workers-ci` (zero GitHub Cloudflare secrets required), or run the **one-click CLI deploy** from your terminal:
 
 ```bash
+# Stage A: account-independent build & validation (no Cloudflare secrets required)
 bun install --frozen-lockfile
-bunx --no-install wrangler login   # once per machine
-bun run deploy:check               # optional: verify all requirements + dry-run first
-bun run deploy                     # preflight, build, migrate, deploy, and init missing secrets
+bun run build:ci
+bun run deploy:check
+
+# Stage B & C: Cloudflare Workers Builds native deploy command (or local CLI deploy)
+bun run deploy:workers-ci          # used by Cloudflare Workers Builds on main
+bunx --no-install wrangler login   # once per machine for manual local CLI deploys
+bun run deploy -- --approve-migrations
 ```
 
 On Cloudflare Workers, `/api/*`, `/_proxy-gateway/*`, and `/.well-known/*` always execute before SPA static assets (`run_worker_first`), `APP_URL` is auto-detected for `*.workers.dev` deployments when unset, and optional integrations (AI, email delivery, external OAuth, broker) degrade cleanly without blocking user registration or sign-in. See [DEPLOYMENT.md](./DEPLOYMENT.md) and [docs/getting-started/installation.md](./docs/getting-started/installation.md) for full Cloudflare and self-hosted setup details.

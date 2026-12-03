@@ -6,7 +6,7 @@ import path from 'node:path';
 import { redactSecrets, validateEncryptionKeyMaterial } from '../src/worker/crypto';
 import { REQUIRED_MIGRATIONS } from '../src/worker/d1-bootstrap';
 
-export type DeployMode = 'install' | 'upgrade' | 'repair' | 'migrate' | 'reset';
+export type DeployMode = 'install' | 'upgrade' | 'repair' | 'migrate' | 'prepare' | 'reset';
 export type DeployProfile = 'quick' | 'advanced';
 export type DeployEnvironment = 'production' | 'staging' | 'preview';
 
@@ -79,7 +79,7 @@ export interface RemoteResourceValidationInput {
   secretNames?: string[];
 }
 
-const VALID_MODES = new Set<DeployMode>(['install', 'upgrade', 'repair', 'migrate', 'reset']);
+const VALID_MODES = new Set<DeployMode>(['install', 'upgrade', 'repair', 'migrate', 'prepare', 'reset']);
 const VALID_PROFILES = new Set<DeployProfile>(['quick', 'advanced']);
 const VALID_ENVS = new Set<DeployEnvironment>(['production', 'staging', 'preview']);
 
@@ -684,7 +684,7 @@ export function parseDeployArgs(argv: string[]): DeployCliOptions {
         break;
       }
       case '--mode':
-        if (!VALID_MODES.has(value as DeployMode)) throw new Error(`Invalid --mode "${value}". Expected: install, upgrade, repair, migrate, reset.`);
+        if (!VALID_MODES.has(value as DeployMode)) throw new Error(`Invalid --mode "${value}". Expected: install, upgrade, repair, migrate, prepare, reset.`);
         mode = value as DeployMode; break;
       case '--profile':
         if (!VALID_PROFILES.has(value as DeployProfile)) throw new Error(`Invalid --profile "${value}". Expected quick or advanced.`);
@@ -966,22 +966,26 @@ export function validateProductionWorkflowAuthorization(
     return { valid: true, errors };
   }
 
+  if (envVars.WORKERS_CI === '1' || envVars.CF_WORKERS_CI === '1') {
+    const ciBranch = envVars.WORKERS_CI_BRANCH?.trim() || '';
+    if (ciBranch && ciBranch !== 'main' && ciBranch !== 'refs/heads/main') {
+      errors.push(
+        `[production] Refusing Cloudflare Workers Builds production deployment from non-main branch "${ciBranch}". Production deploys are restricted to main.`
+      );
+    }
+  }
+
   if (envVars.GITHUB_ACTIONS === 'true') {
     const ref = envVars.GITHUB_REF?.trim() || '';
-    const workflowRef = envVars.GITHUB_WORKFLOW_REF?.trim() || '';
+    const eventName = envVars.GITHUB_EVENT_NAME?.trim() || '';
+    if (eventName === 'pull_request' || eventName === 'pull_request_target') {
+      errors.push(
+        `[production] Refusing GitHub Actions production operation on "${eventName}" event. Pull requests must never mutate production.`
+      );
+    }
     if (ref !== 'refs/heads/main') {
       errors.push(
         `[production] Refusing GitHub Actions production deployment from non-main ref "${ref || 'unknown'}". Production deploys are restricted to refs/heads/main.`
-      );
-    }
-    if (!workflowRef.includes('/.github/workflows/deploy.yml@refs/heads/main')) {
-      errors.push(
-        `[production] Refusing production deployment from unauthorized workflow "${workflowRef || 'unknown'}". Only .github/workflows/deploy.yml@refs/heads/main is authorized.`
-      );
-    }
-    if (envVars.CLAREOS_SERVER_APPROVAL_VERIFIED !== 'true') {
-      errors.push(
-        '[production] Refusing production deployment without verified server-side GitHub Environment approval (CLAREOS_SERVER_APPROVAL_VERIFIED != true).'
       );
     }
   }
@@ -1103,13 +1107,13 @@ export function buildDeployPlan(opts: DeployCliOptions): DeployPlanStep[] {
       id: 'verify-lint',
       label: 'Run TypeScript strict typecheck (`bun run lint`)',
       command: ['bun', 'run', 'lint'],
-      requiredInModes: ['install', 'upgrade', 'repair'],
+      requiredInModes: ['install', 'upgrade', 'repair', 'prepare'],
     },
     {
       id: 'verify-migrations',
       label: `Verify ${REQUIRED_MIGRATIONS.length} local D1 SQL migrations match bootstrap & SQL safety rules`,
       command: ['bun', 'run', 'migrations:check'],
-      requiredInModes: ['install', 'upgrade', 'repair', 'migrate'],
+      requiredInModes: ['install', 'upgrade', 'repair', 'migrate', 'prepare'],
     },
   ];
 
@@ -1118,7 +1122,7 @@ export function buildDeployPlan(opts: DeployCliOptions): DeployPlanStep[] {
       id: 'build-bundle',
       label: 'Build production frontend bundle with fail-closed artifact checks',
       command: ['bun', 'run', 'build'],
-      requiredInModes: ['install', 'upgrade', 'repair'],
+      requiredInModes: ['install', 'upgrade', 'repair', 'prepare'],
     });
   }
 
@@ -1127,14 +1131,14 @@ export function buildDeployPlan(opts: DeployCliOptions): DeployPlanStep[] {
     id: 'wrangler-whoami',
     label: 'Verify authenticated Cloudflare Wrangler session and account ownership',
     command: ['bunx', '--no-install', 'wrangler', 'whoami'],
-    requiredInModes: ['install', 'upgrade', 'repair', 'migrate'],
+    requiredInModes: ['install', 'upgrade', 'repair', 'migrate', 'prepare'],
   });
 
   steps.push({
     id: 'inspect-secrets',
     label: `Verify target environment (${opts.env}), D1 database identity (${opts.databaseName}), bindings, and secrets`,
     command: ['bunx', '--no-install', 'wrangler', 'secret', 'list', '--format', 'json', ...envArgs],
-    requiredInModes: ['install', 'upgrade', 'repair', 'migrate'],
+    requiredInModes: ['install', 'upgrade', 'repair', 'migrate', 'prepare'],
   });
 
   if (!opts.dryRun) {
@@ -1151,7 +1155,7 @@ export function buildDeployPlan(opts: DeployCliOptions): DeployPlanStep[] {
         '--outdir',
         '/tmp/clareos-wrangler-dry-run',
       ],
-      requiredInModes: ['install', 'upgrade', 'repair'],
+      requiredInModes: ['install', 'upgrade', 'repair', 'prepare'],
     });
   }
 
@@ -1173,7 +1177,7 @@ export function buildDeployPlan(opts: DeployCliOptions): DeployPlanStep[] {
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name;",
         ...envArgs,
       ],
-      requiredInModes: ['install', 'upgrade', 'repair', 'migrate'],
+      requiredInModes: ['install', 'upgrade', 'repair', 'migrate', 'prepare'],
     });
     steps.push({
       id: 'apply-d1-migrations',
@@ -1934,7 +1938,7 @@ function resolveAndVerifyLiveEnvironment(
   let r2Inventory:
     | { capabilityEnabled: boolean; buckets: CloudflareR2Record[]; error?: string }
     | undefined;
-  if (opts.mode !== 'migrate' && baseEnvConfig.r2Enabled && baseEnvConfig.bucketNames.length > 0) {
+  if (opts.mode !== 'migrate' && opts.mode !== 'prepare' && baseEnvConfig.r2Enabled && baseEnvConfig.bucketNames.length > 0) {
     r2Inventory = fetchRemoteR2Inventory(baseEnvConfig.bucketNames);
     if (!r2Inventory.capabilityEnabled) {
       throw new Error(
@@ -1960,7 +1964,7 @@ function resolveAndVerifyLiveEnvironment(
     ? baseEnvConfig.bucketNames.filter((name) => !r2Inventory!.buckets.some((b) => b.name === name))
     : [];
 
-  if (opts.autoCreate && opts.mode !== 'migrate' && (resolved.missingD1Name || resolved.missingKvTitle || missingR2Buckets.length > 0)) {
+  if (opts.autoCreate && opts.mode !== 'migrate' && opts.mode !== 'prepare' && (resolved.missingD1Name || resolved.missingKvTitle || missingR2Buckets.length > 0)) {
     const blockingErrors = resolved.errors.filter(
       (msg) => !msg.startsWith(`[${opts.env}] No existing D1 database`) && !msg.startsWith(`[${opts.env}] No existing KV namespace`)
     );
@@ -2041,7 +2045,7 @@ function resolveAndVerifyLiveEnvironment(
   const deferSecretProvisioning = opts.autoSecrets || opts.mode === 'install';
 
   if (!secretsList.ok) {
-    if (isWorkerScriptNotFoundError(secretsList.stderr) && (deferSecretProvisioning || opts.autoCreate || opts.mode === 'migrate')) {
+    if (isWorkerScriptNotFoundError(secretsList.stderr) && (deferSecretProvisioning || opts.autoCreate || opts.mode === 'migrate' || opts.mode === 'prepare')) {
       workerExistedBefore = false;
       console.log(
         `[secret-check] Worker "${resolved.config.workerName || 'clareos'}" is not yet deployed on Cloudflare; required secrets will be automatically provisioned right after initial Worker creation.`
@@ -2054,7 +2058,7 @@ function resolveAndVerifyLiveEnvironment(
       );
     }
   } else {
-    secretNames = deferSecretProvisioning || opts.mode === 'migrate' ? undefined : secretsList.names;
+    secretNames = deferSecretProvisioning || opts.mode === 'migrate' || opts.mode === 'prepare' ? undefined : secretsList.names;
   }
 
   const validation = validateRemoteResourcesAndSecrets({
@@ -2138,7 +2142,7 @@ Usage:
   bun run deploy:sync-ids
 
 Options:
-  --mode=<mode>         Lifecycle mode: install (default), upgrade, repair, migrate, reset
+  --mode=<mode>         Lifecycle mode: install (default), upgrade, repair, migrate, prepare, reset
   --profile=<profile>   Setup profile: quick (Workers Free compatible, default) or advanced (R2/Queues)
   --env=<env>           Target environment: production (default), staging, preview
   --db-name=<name>      Cloudflare D1 database name (must match wrangler.toml binding for --env)
@@ -2477,7 +2481,12 @@ export async function executeDeployPlan(params: {
           workerExistedBefore: liveContext.workerExistedBefore,
         });
       }
-      verifiedUrl = verifiedUrl || opts.appUrl || process.env.APP_URL?.trim() || deployedWorkerUrl;
+      verifiedUrl =
+        verifiedUrl ||
+        opts.appUrl ||
+        process.env.APP_URL?.trim() ||
+        process.env.WORKERS_CI_URL?.trim() ||
+        deployedWorkerUrl;
       if (!verifiedUrl) {
         throw new Error('[health-check] Cannot determine a verified deployment URL. Supply --app-url=https://... or APP_URL; refusing to report deployment success without a live health probe.');
       }
@@ -2541,7 +2550,7 @@ async function main(): Promise<void> {
     printHelp();
     return;
   }
-  if (!opts.dryRun && !opts.skipMigrate && !opts.approveMigrations) {
+  if (!opts.dryRun && !opts.skipMigrate && !opts.approveMigrations && opts.mode !== 'prepare') {
     throw new Error('Remote D1 migrations require explicit --approve-migrations approval, or use --skip-migrate.');
   }
   const workflowAuth = validateProductionWorkflowAuthorization(opts, process.env);

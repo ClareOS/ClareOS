@@ -1,0 +1,55 @@
+name: ClareOS CI Build (Account-Independent)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Stage A — Account-Independent Build & Artifact Generation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.4'
+
+      - name: Install dependencies (frozen lockfile)
+        run: bun install --frozen-lockfile
+
+      - name: TypeScript strict typecheck
+        run: bun run lint
+
+      - name: Validate wrangler.toml structure and local D1 schema
+        run: bun run validate:wrangler
+
+      - name: Build frontend and Worker bundle artifacts (no Cloudflare credentials)
+        run: bun run build:ci
+
+      - name: Verify account-independent deploy readiness
+        run: bun run deploy:check
+
+      - name: Upload production-ready build artifacts
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/upload-artifact@v4
+        with:
+          name: clareos-build-artifacts
+          path: |
+            dist/
+            build/worker/cloudflare-entry.js
+            build/artifact-manifest.json
+          if-no-files-found: error
+          retention-days: 14

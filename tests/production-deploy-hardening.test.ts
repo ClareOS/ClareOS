@@ -50,8 +50,6 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
   const authorizedProdCiEnv = {
     GITHUB_ACTIONS: 'true',
     GITHUB_REF: 'refs/heads/main',
-    GITHUB_WORKFLOW_REF: 'ClareOS/ClareOS/.github/workflows/deploy.yml@refs/heads/main',
-    CLAREOS_SERVER_APPROVAL_VERIFIED: 'true',
   };
 
   afterEach(() => {
@@ -997,25 +995,25 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
     expect(deployIdx).toBeGreaterThan(verifyIdx);
   });
 
-  it('blocks direct wrangler deploy and Cloudflare Dashboard Git Builds unless Stage 5 schema proof or wrangler --dry-run is present', () => {
+  it('allows Stage 5 verified Workers Builds and dry-run builds while blocking unverified direct wrangler deploy and Cloudflare Pages', () => {
     expect(() =>
       evaluateWranglerBuildGate({
         env: { WORKERS_CI: '1' },
       })
-    ).toThrow(/Cloudflare Dashboard Git Build/i);
+    ).toThrow(/Blocked unverified Cloudflare Workers Builds/i);
 
-    expect(() =>
+    expect(
       evaluateWranglerBuildGate({
         env: { CF_WORKERS_CI: '1', CLAREOS_WRANGLER_DRY_RUN: '1' },
         ancestorCommands: ['bunx wrangler deploy --dry-run'],
       })
-    ).toThrow(/Cloudflare Dashboard Git Build/i);
+    ).toMatchObject({ allowed: true, mode: 'dry-run' });
 
     expect(() =>
       evaluateWranglerBuildGate({
         env: { CF_PAGES: '1' },
       })
-    ).toThrow(/Cloudflare Dashboard Git Build/i);
+    ).toThrow(/Cloudflare Pages/i);
 
     expect(() =>
       evaluateWranglerBuildGate({
@@ -1057,7 +1055,11 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
 
     expect(
       evaluateWranglerBuildGate({
-        env: { CLAREOS_STAGE5_PROOF_FILE: proofPath, CLAREOS_STAGE5_PROOF_TOKEN: token },
+        env: {
+          WORKERS_CI: '1',
+          CLAREOS_STAGE5_PROOF_FILE: proofPath,
+          CLAREOS_STAGE5_PROOF_TOKEN: token,
+        },
         nowMs: now,
       })
     ).toMatchObject({ allowed: true, mode: 'stage5-verified' });
@@ -1092,15 +1094,21 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
     ).toThrow(/36\/37/);
   });
 
-  it('enforces server-side workflow, branch, and environment approval authorization for CI production deploys', () => {
+  it('enforces main-branch isolation for Workers Builds and GitHub Actions without legacy custom approval flags', () => {
     const prodOpts = parseDeployArgs(['--mode=upgrade', '--env=production', '--approve-migrations']);
 
     expect(
       validateProductionWorkflowAuthorization(prodOpts, {
         GITHUB_ACTIONS: 'true',
         GITHUB_REF: 'refs/heads/feature/bypass',
-        GITHUB_WORKFLOW_REF: 'ClareOS/ClareOS/.github/workflows/deploy.yml@refs/heads/main',
-        CLAREOS_SERVER_APPROVAL_VERIFIED: 'true',
+      }).valid
+    ).toBe(false);
+
+    expect(
+      validateProductionWorkflowAuthorization(prodOpts, {
+        GITHUB_ACTIONS: 'true',
+        GITHUB_EVENT_NAME: 'pull_request',
+        GITHUB_REF: 'refs/heads/main',
       }).valid
     ).toBe(false);
 
@@ -1108,26 +1116,20 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
       validateProductionWorkflowAuthorization(prodOpts, {
         GITHUB_ACTIONS: 'true',
         GITHUB_REF: 'refs/heads/main',
-        GITHUB_WORKFLOW_REF: 'ClareOS/ClareOS/.github/workflows/ci.yml@refs/heads/main',
-        CLAREOS_SERVER_APPROVAL_VERIFIED: 'true',
+      })
+    ).toEqual({ valid: true, errors: [] });
+
+    expect(
+      validateProductionWorkflowAuthorization(prodOpts, {
+        WORKERS_CI: '1',
+        WORKERS_CI_BRANCH: 'feature/bypass',
       }).valid
     ).toBe(false);
 
     expect(
       validateProductionWorkflowAuthorization(prodOpts, {
-        GITHUB_ACTIONS: 'true',
-        GITHUB_REF: 'refs/heads/main',
-        GITHUB_WORKFLOW_REF: 'ClareOS/ClareOS/.github/workflows/deploy.yml@refs/heads/main',
-        CLAREOS_SERVER_APPROVAL_VERIFIED: 'false',
-      }).valid
-    ).toBe(false);
-
-    expect(
-      validateProductionWorkflowAuthorization(prodOpts, {
-        GITHUB_ACTIONS: 'true',
-        GITHUB_REF: 'refs/heads/main',
-        GITHUB_WORKFLOW_REF: 'ClareOS/ClareOS/.github/workflows/deploy.yml@refs/heads/main',
-        CLAREOS_SERVER_APPROVAL_VERIFIED: 'true',
+        WORKERS_CI: '1',
+        WORKERS_CI_BRANCH: 'main',
       })
     ).toEqual({ valid: true, errors: [] });
 
@@ -1234,13 +1236,18 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
     expect(deployWorkflow).toContain('workflow_dispatch:');
     expect(deployWorkflow).toContain('group: clareos-deploy-production');
     expect(deployWorkflow).toContain('cancel-in-progress: false');
-    expect(deployWorkflow).toContain('environment: production');
-    expect(deployWorkflow).toContain('/actions/runs/${{ github.run_id }}/approvals');
-    expect(deployWorkflow).toContain('CLAREOS_SERVER_APPROVAL_VERIFIED=true');
-    expect(deployWorkflow).toContain('--env=production');
-    expect(deployWorkflow).toContain('--db-name=clareos-db');
-    expect(deployWorkflow).toContain('--approve-migrations');
-    expect(deployWorkflow).toContain('--no-auto-create');
+    expect(deployWorkflow).toContain('bun run validate:wrangler');
+    expect(deployWorkflow).toContain('bun run migrations:check');
+    expect(deployWorkflow).toContain('bun run test');
+    expect(deployWorkflow).toContain('bun run build:ci');
+    expect(deployWorkflow).toContain('bun run deploy:check');
+    expect(deployWorkflow).not.toContain('deploy_production');
+    expect(deployWorkflow).not.toContain('CLOUDFLARE_API_TOKEN');
+    expect(deployWorkflow).not.toContain('CLOUDFLARE_ACCOUNT_ID');
+    expect(deployWorkflow).not.toContain('/approvals');
+    expect(deployWorkflow).not.toContain('CLAREOS_SERVER_APPROVAL_VERIFIED');
+    expect(deployWorkflow).not.toContain('environment: production');
+    expect(deployWorkflow).not.toContain('--approve-migrations');
     expect(deployWorkflow).not.toMatch(/--env[=\s]+(staging|preview)|environment:\s*(staging|preview)|clareos(-db)?-(staging|preview)|\boptions:\s*[\r\n]+\s*-\s*(staging|preview)/i);
 
     // Also verify executeDeployPlan refuses to invoke deploy-worker if Stage 5 verification was bypassed in plan
