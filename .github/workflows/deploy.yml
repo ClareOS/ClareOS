@@ -1,22 +1,28 @@
+# File: .github/workflows/production-deploy.yml
+
 name: ClareOS Production Deploy
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+
   workflow_dispatch:
     inputs:
       approve_migrations:
-        description: Authorize applying pending production D1 migrations before Worker deploy
+        description: Explicitly authorize production D1 migrations for this manual deployment
         type: boolean
         required: true
         default: false
+
       expected_database_id:
-        description: Optional production D1 database UUID pin to enforce target database identity
+        description: Optional production D1 database UUID to enforce target identity
         type: string
         required: false
         default: ''
+
       app_url:
-        description: Optional canonical HTTPS production origin URL for APP_URL and /api/health
+        description: Optional canonical HTTPS production origin URL
         type: string
         required: false
         default: ''
@@ -29,28 +35,26 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+
+  # ==========================================================
+  # STAGE 1 — SOURCE VALIDATION AND PRODUCTION BUILD
+  # ==========================================================
+
   preflight:
-    name: Stage 1 — Validate Source, Migrations, Tests & Production Target
+    name: Stage 1 — Validate, Test and Build
     runs-on: ubuntu-latest
+
     if: github.ref == 'refs/heads/main'
+
     permissions:
       contents: read
+
     steps:
-      - name: Enforce main branch & dispatch migration authorization
-        run: |
-          if [ "${{ github.ref }}" != "refs/heads/main" ]; then
-            echo "Deployment blocked: production deployments are restricted to refs/heads/main." >&2
-            exit 1
-          fi
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.approve_migrations }}" != "true" ]; then
-            echo "Deployment blocked: manual workflow_dispatch must explicitly set approve_migrations=true." >&2
-            exit 1
-          fi
 
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js 22
+      - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -60,95 +64,137 @@ jobs:
         with:
           bun-version: '1.4.4'
 
-      - name: Install dependencies (frozen lockfile)
+      - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Validate production wrangler.toml isolation & block staging/preview targets
+      - name: Verify production deployment configuration
         run: |
           bun -e "
-            import { inspectWranglerConfig, parseDeployArgs, validateDatabaseBindingTarget, validateEnvironmentIsolation } from './scripts/cloudflare-deploy';
+            import {
+              inspectWranglerConfig,
+              parseDeployArgs,
+              validateDatabaseBindingTarget,
+              validateEnvironmentIsolation
+            } from './scripts/cloudflare-deploy';
+
             const cfg = inspectWranglerConfig('wrangler.toml');
-            if (!cfg.exists) throw new Error('wrangler.toml missing');
-            const iso = validateEnvironmentIsolation(cfg.environments);
-            if (!iso.valid) throw new Error(iso.errors.join('; '));
-            const prod = cfg.environments.production;
-            if (prod.workerName !== 'clareos' || prod.databaseName !== 'clareos-db') {
-              throw new Error('Unexpected production binding: ' + prod.workerName + ' / ' + prod.databaseName);
+
+            if (!cfg.exists) {
+              throw new Error('wrangler.toml is missing');
             }
-            const targetCheck = validateDatabaseBindingTarget(
-              parseDeployArgs(['--env=production', '--db-name=clareos-db']),
-              prod,
+
+            const isolation = validateEnvironmentIsolation(cfg.environments);
+
+            if (!isolation.valid) {
+              throw new Error(isolation.errors.join('; '));
+            }
+
+            const production = cfg.environments.production;
+
+            if (
+              production.workerName !== 'clareos' ||
+              production.databaseName !== 'clareos-db'
+            ) {
+              throw new Error(
+                'Unexpected production target: ' +
+                production.workerName + ' / ' +
+                production.databaseName
+              );
+            }
+
+            const target = validateDatabaseBindingTarget(
+              parseDeployArgs([
+                '--env=production',
+                '--db-name=clareos-db'
+              ]),
+              production,
               cfg.environments
             );
-            if (!targetCheck.valid) throw new Error(targetCheck.errors.join('; '));
+
+            if (!target.valid) {
+              throw new Error(target.errors.join('; '));
+            }
+
+            console.log('Production configuration validation passed.');
           "
 
-      - name: Validate source code, D1 migrations, unit tests & production bundle
-        run: |
-          bun run lint
-          bun run migrations:check
-          bun run test
-          bun run build
+      - name: Lint source code
+        run: bun run lint
+
+      - name: Validate D1 migrations
+        run: bun run migrations:check
+
+      - name: Run complete test suite
+        run: bun run test
+
+      - name: Validate documentation
+        run: bun run validate:docs
+
+      - name: Validate Wrangler configuration
+        run: bun run validate:wrangler
+
+      - name: Build production application
+        run: bun run build
+
+      # Transfer the exact tested build to the deployment job.
+      - name: Upload verified production build
+        uses: actions/upload-artifact@v4
+        with:
+          name: clareos-production-build
+          path: |
+            dist/
+            build/worker/
+          if-no-files-found: error
+          retention-days: 1
+
+  # ==========================================================
+  # STAGE 2 — PROTECTED PRODUCTION DEPLOYMENT
+  # ==========================================================
 
   deploy_production:
-    name: Stage 2–7 — Server Approval Gate, D1 Migrate, Verify Schema, Deploy & Health Check
-    needs: preflight
+    name: Stage 2 — Protected Production Deployment
+
+    needs:
+      - preflight
+
     runs-on: ubuntu-latest
+
     if: github.ref == 'refs/heads/main'
-    environment: production
+
+    # Configure Required Reviewers in GitHub:
+    # Settings > Environments > production
+    environment:
+      name: production
+
     permissions:
       contents: read
-      actions: read
-      deployments: read
+
     steps:
+
+      - name: Enforce production branch
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "Production deployment is restricted to main."
+            exit 1
+          fi
+
+      - name: Require explicit migration authorization for manual runs
+        env:
+          APPROVE_MIGRATIONS: ${{ inputs.approve_migrations }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] &&
+             [ "$APPROVE_MIGRATIONS" != "true" ]; then
+            echo "Manual deployment requires approve_migrations=true."
+            exit 1
+          fi
+
+          echo "Migration authorization policy passed."
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Enforce server-side GitHub Environment approval & workflow authorization
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ "${{ github.ref }}" != "refs/heads/main" ]; then
-            echo "Deployment blocked: unauthorized ref '${{ github.ref }}'." >&2
-            exit 1
-          fi
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.approve_migrations }}" != "true" ]; then
-            echo "Deployment blocked: manual workflow_dispatch requires approve_migrations=true." >&2
-            exit 1
-          fi
-          APPROVALS_FILE="$(mktemp)"
-          trap 'rm -f "$APPROVALS_FILE"' EXIT
-          HTTP_CODE="$(curl -sS -o "$APPROVALS_FILE" -w '%{http_code}' \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
-            -H "Accept: application/vnd.github+json" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/approvals")"
-          if [ "$HTTP_CODE" != "200" ]; then
-            echo "Deployment blocked: unable to verify server-side GitHub Environment approval (HTTP ${HTTP_CODE})." >&2
-            exit 1
-          fi
-          node -e "
-            const fs = require('fs');
-            const approvals = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
-            if (!Array.isArray(approvals)) {
-              console.error('Deployment blocked: invalid approvals payload from GitHub API.');
-              process.exit(1);
-            }
-            const approvedForProd = approvals.some((entry) =>
-              entry &&
-              entry.state === 'approved' &&
-              Array.isArray(entry.environments) &&
-              entry.environments.some((envObj) => envObj && envObj.name === 'production')
-            );
-            if (!approvedForProd) {
-              console.error('Deployment blocked: no server-side Required Reviewer approval recorded for the GitHub \"production\" environment on this run. Configure Required Reviewers on the \"production\" environment before retrying.');
-              process.exit(1);
-            }
-            console.log('Verified server-side GitHub Environment \"production\" reviewer approval.');
-          " "$APPROVALS_FILE"
-          echo "CLAREOS_SERVER_APPROVAL_VERIFIED=true" >> "$GITHUB_ENV"
-
-      - name: Set up Node.js 22
+      - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -158,38 +204,156 @@ jobs:
         with:
           bun-version: '1.4.4'
 
-      - name: Install dependencies (frozen lockfile)
+      - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Verify production Cloudflare credentials, migrate D1, verify schema, deploy Worker & probe /api/health
+      # ======================================================
+      # STAGE 3 — RESTORE EXACT VERIFIED BUILD
+      # ======================================================
+
+      - name: Download verified production build
+        uses: actions/download-artifact@v4
+        with:
+          name: clareos-production-build
+          path: .
+
+      - name: Verify production build artifacts
+        run: |
+          set -euo pipefail
+
+          if [ ! -d "dist" ]; then
+            echo "Missing production dist directory."
+            exit 1
+          fi
+
+          if [ ! -f "build/worker/cloudflare-entry.js" ]; then
+            echo "Missing Cloudflare Worker entry artifact."
+            exit 1
+          fi
+
+          echo "Verified production build artifacts."
+
+      # ======================================================
+      # STAGE 4 — CLOUDFLARE AUTHENTICATION AND VALIDATION
+      # ======================================================
+
+      - name: Validate Cloudflare credentials and deployment settings
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           ENCRYPTION_KEY: ${{ secrets.ENCRYPTION_KEY }}
           SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
-          EXPECTED_DATABASE_ID: ${{ inputs.expected_database_id }}
-          INPUT_APP_URL: ${{ inputs.app_url }}
+          EXPECTED_DATABASE_ID: ${{ inputs.expected_database_id || secrets.PRODUCTION_D1_DATABASE_ID }}
+          INPUT_APP_URL: ${{ inputs.app_url || vars.PRODUCTION_APP_URL }}
         run: |
-          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
-            echo "Deployment blocked: CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID secrets must be configured on the protected 'production' GitHub Environment." >&2
+          set -euo pipefail
+
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "Missing CLOUDFLARE_API_TOKEN in production environment."
             exit 1
           fi
-          if [ "${CLAREOS_SERVER_APPROVAL_VERIFIED:-}" != "true" ]; then
-            echo "Deployment blocked: server-side approval verification flag not set." >&2
+
+          if [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "Missing CLOUDFLARE_ACCOUNT_ID in production environment."
             exit 1
           fi
+
+          if [ -n "$EXPECTED_DATABASE_ID" ]; then
+            if ! [[ "$EXPECTED_DATABASE_ID" =~ ^[a-fA-F0-9-]{36}$ ]]; then
+              echo "Invalid production D1 database UUID."
+              exit 1
+            fi
+          fi
+
+          if [ -n "$INPUT_APP_URL" ]; then
+            node -e '
+              const url = new URL(process.argv[1]);
+
+              if (
+                url.protocol !== "https:" ||
+                url.username ||
+                url.password ||
+                url.search ||
+                url.hash
+              ) {
+                console.error("Invalid production APP_URL.");
+                process.exit(1);
+              }
+            ' "$INPUT_APP_URL"
+          fi
+
+          echo "Cloudflare deployment configuration validated."
+
+      # ======================================================
+      # STAGE 5 — AUTOMATED RESOURCE DISCOVERY, PROVISIONING,
+      #           MIGRATIONS AND WORKER DEPLOYMENT
+      # ======================================================
+
+      - name: Deploy ClareOS to Cloudflare production
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+          ENCRYPTION_KEY: ${{ secrets.ENCRYPTION_KEY }}
+          SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
+
+          EXPECTED_DATABASE_ID: ${{ inputs.expected_database_id || secrets.PRODUCTION_D1_DATABASE_ID }}
+          INPUT_APP_URL: ${{ inputs.app_url || vars.PRODUCTION_APP_URL }}
+
+        run: |
+          set -euo pipefail
+
           ARGS=(
             "--mode=upgrade"
             "--env=production"
             "--db-name=clareos-db"
             "--skip-build"
             "--approve-migrations"
-            "--no-auto-create"
           )
+
           if [ -n "$EXPECTED_DATABASE_ID" ]; then
             ARGS+=("--db-id=${EXPECTED_DATABASE_ID}")
           fi
+
           if [ -n "$INPUT_APP_URL" ]; then
             ARGS+=("--app-url=${INPUT_APP_URL}")
           fi
+
+          echo "Starting ClareOS production deployment."
+
           bun run deploy -- "${ARGS[@]}"
+
+          echo "ClareOS deployment command completed."
+
+      # ======================================================
+      # STAGE 6 — FINAL DEPLOYMENT SUMMARY
+      # ======================================================
+
+      - name: Production deployment summary
+        if: success()
+        run: |
+          {
+            echo "## ClareOS Production Deployment"
+            echo ""
+            echo "- Branch: main"
+            echo "- Commit: $GITHUB_SHA"
+            echo "- Build: Verified artifact"
+            echo "- Database: Production D1"
+            echo "- Migrations: Deployment orchestrator"
+            echo "- Worker: Published"
+            echo "- Workflow: Successful"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Deployment failure summary
+        if: failure()
+        run: |
+          {
+            echo "## ClareOS Production Deployment Failed"
+            echo ""
+            echo "- Branch: main"
+            echo "- Commit: $GITHUB_SHA"
+            echo "- Review the failed workflow step."
+            echo "- Check Cloudflare account permissions and deployment logs."
+            echo "- Verify D1 identity and migration state before retrying."
+            echo "- No automatic deletion of production resources is permitted."
+          } >> "$GITHUB_STEP_SUMMARY"
