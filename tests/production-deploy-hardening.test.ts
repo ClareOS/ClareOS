@@ -47,6 +47,13 @@ import { createTestEnv, registerTestUser } from './test-harness';
 describe('Production Deployment, Cloudflare Infrastructure, Migrations & Security Hardening', () => {
   const cleanups: Array<() => void> = [];
 
+  const authorizedProdCiEnv = {
+    GITHUB_ACTIONS: 'true',
+    GITHUB_REF: 'refs/heads/main',
+    GITHUB_WORKFLOW_REF: 'ClareOS/ClareOS/.github/workflows/deploy.yml@refs/heads/main',
+    CLAREOS_SERVER_APPROVAL_VERIFIED: 'true',
+  };
+
   afterEach(() => {
     while (cleanups.length > 0) {
       cleanups.pop()?.();
@@ -901,6 +908,7 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
         plan: skipPlan,
         targetEnvConfig: prodConfig,
         resolveEnvironmentFn: fakeEnvContext,
+        envVars: authorizedProdCiEnv,
         runCli: (_cmd, args) => {
           skipInvoked.push(args.join(' '));
           return { status: 0, stdout: JSON.stringify([{ success: true, results: [] }]), stderr: '' };
@@ -922,6 +930,7 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
         plan: failPlan,
         targetEnvConfig: prodConfig,
         resolveEnvironmentFn: fakeEnvContext,
+        envVars: authorizedProdCiEnv,
         runCli: (_cmd, args) => {
           const joined = args.join(' ');
           failInvoked.push(joined);
@@ -946,6 +955,7 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
       plan: failPlan,
       targetEnvConfig: prodConfig,
       resolveEnvironmentFn: fakeEnvContext,
+      envVars: authorizedProdCiEnv,
       runCli: (_cmd, args) => {
         const joined = args.join(' ');
         okInvoked.push(joined);
@@ -1162,6 +1172,7 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
         plan: fullPlan,
         targetEnvConfig: prodConfig,
         resolveEnvironmentFn: fakeEnvContext,
+        envVars: authorizedProdCiEnv,
         runCli: (_cmd, args) => {
           const joined = args.join(' ');
           if (joined.includes('sqlite_master')) {
@@ -1233,15 +1244,21 @@ describe('Production Deployment, Cloudflare Infrastructure, Migrations & Securit
     expect(deployWorkflow).not.toMatch(/--env[=\s]+(staging|preview)|environment:\s*(staging|preview)|clareos(-db)?-(staging|preview)|\boptions:\s*[\r\n]+\s*-\s*(staging|preview)/i);
 
     // Also verify executeDeployPlan refuses to invoke deploy-worker if Stage 5 verification was bypassed in plan
+    const bypassInvoked: string[] = [];
     await expect(
       executeDeployPlan({
         opts: upgradeOpts,
         plan: buildDeployPlan(upgradeOpts).filter((s) => ['inspect-secrets', 'deploy-worker'].includes(s.id)),
         targetEnvConfig: prodConfig,
         resolveEnvironmentFn: fakeEnvContext,
-        runCli: () => ({ status: 0, stdout: 'should not run', stderr: '' }),
+        envVars: authorizedProdCiEnv,
+        runCli: (_cmd, args) => {
+          bypassInvoked.push(args.join(' '));
+          return { status: 0, stdout: 'should not run', stderr: '' };
+        },
       })
     ).rejects.toThrow(/Stage 5 post-migration D1 schema verification has not succeeded/i);
+    expect(bypassInvoked).toEqual([]);
 
     const wranglerToml = fs.readFileSync(path.join(root, 'wrangler.toml'), 'utf8');
     expect(wranglerToml).toMatch(/\[build\]\s*\ncommand\s*=\s*"npm run build:wrangler"/);
