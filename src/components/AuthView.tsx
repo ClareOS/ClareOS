@@ -991,27 +991,29 @@ export function AuthView({
                       <span>Sign in with Passkey (WebAuthn)</span>
                     </Button>
 
-                    {ssoProviders.length > 0 && (
-                      <div className="grid grid-cols-1 min-[360px]:grid-cols-3 gap-2">
-                        {ssoProviders.map((sp) => (
-                          <button
-                            key={sp.provider}
-                            type="button"
-                            onClick={() => handleSsoStart(sp.provider)}
-                            title={
-                              sp.configured
-                                ? `Sign in with ${sp.provider}`
-                                : `${sp.provider} SSO requires AUTH_${sp.provider.toUpperCase()}_CLIENT_ID/SECRET`
-                            }
-                            className={`min-h-[38px] py-2 px-2 text-xs font-medium rounded-lg border transition-colors capitalize ${
-                              sp.configured
-                                ? 'border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800/60 text-zinc-800 dark:text-zinc-200'
-                                : 'border-zinc-200/80 dark:border-zinc-800/70 text-zinc-400 dark:text-zinc-500 hover:bg-zinc-50 dark:hover:bg-zinc-900'
-                            }`}
-                          >
-                            {sp.provider}
-                          </button>
-                        ))}
+                    {ssoProviders.some((sp) => sp.provider !== 'microsoft') && (
+                      <div className="grid grid-cols-1 min-[360px]:grid-cols-2 gap-2">
+                        {ssoProviders
+                          .filter((sp) => sp.provider !== 'microsoft')
+                          .map((sp) => (
+                            <button
+                              key={sp.provider}
+                              type="button"
+                              onClick={() => handleSsoStart(sp.provider)}
+                              title={
+                                sp.configured
+                                  ? `Sign in with ${sp.provider}`
+                                  : `${sp.provider} SSO requires AUTH_${sp.provider.toUpperCase()}_CLIENT_ID/SECRET`
+                              }
+                              className={`min-h-[38px] py-2 px-2 text-xs font-medium rounded-lg border transition-colors capitalize ${
+                                sp.configured
+                                  ? 'border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800/60 text-zinc-800 dark:text-zinc-200'
+                                  : 'border-zinc-200/80 dark:border-zinc-800/70 text-zinc-400 dark:text-zinc-500 hover:bg-zinc-50 dark:hover:bg-zinc-900'
+                              }`}
+                            >
+                              {sp.provider}
+                            </button>
+                          ))}
                       </div>
                     )}
 
