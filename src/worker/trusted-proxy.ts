@@ -742,6 +742,7 @@ export interface StoredOAuthTransaction {
   appOrigin?: string | null;
   returnTo?: string | null;
   responseMode?: 'popup' | 'redirect';
+  pollTokenHash?: string | null;
 }
 
 export function resolveOAuthAppDestination(

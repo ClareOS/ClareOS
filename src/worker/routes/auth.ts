@@ -2812,12 +2812,17 @@ authRoutes.post('/api/auth/oauth/:provider/start', async (c) => {
     .bind(generateUuid(), provider, stateHash, encVerifier.ciphertext, encVerifier.iv, redirectUri, expiresAt, now.toISOString())
     .run();
 
+  let pollToken: string | undefined;
+  let pollTokenHash: string | undefined;
   if (c.env.APP_KV) {
+    pollToken = generateSecureToken(24);
+    pollTokenHash = sha256Hex(pollToken);
     const txMetadata: StoredOAuthTransaction = {
       provider,
       appOrigin: resolvedAppOrigin,
       returnTo: safeReturnTo,
       responseMode: parsedBody.data?.responseMode,
+      pollTokenHash,
     };
     await putKvWithValidatedTtl(
       c.env.APP_KV,
@@ -2825,6 +2830,13 @@ authRoutes.post('/api/auth/oauth/:provider/start', async (c) => {
       JSON.stringify(txMetadata),
       600,
       'auth sso oauth_tx metadata'
+    );
+    await putKvWithValidatedTtl(
+      c.env.APP_KV,
+      `oauth_poll:${pollTokenHash}`,
+      JSON.stringify({ status: 'pending', provider }),
+      600,
+      'auth sso oauth_poll pending'
     );
   }
 
@@ -2844,16 +2856,235 @@ authRoutes.post('/api/auth/oauth/:provider/start', async (c) => {
     appOrigin: resolvedAppOrigin,
     callbackOrigin: baseResolution.origin,
     returnTo: safeReturnTo,
+    pollToken,
   });
 });
 
-authRoutes.get('/api/auth/oauth/:provider/callback', async (c) => {
+type StoredOAuthExchangeTicket =
+  | {
+      kind: 'session';
+      sessionId: string;
+      rawTokenEncrypted: string;
+      rawTokenIv: string;
+      expiresAt: string;
+      csrfToken: string;
+      mfaRequired: boolean;
+      user: ReturnType<typeof buildClientUserPayload>;
+    }
+  | {
+      kind: 'org_select';
+      orgSelectionTokenEncrypted: string;
+      orgSelectionTokenIv: string;
+      organizations: Array<{
+        organizationId: string;
+        organizationName: string;
+        organizationSlug: string;
+        role: Role;
+      }>;
+    };
+
+const inflightOAuthExchanges = new Set<string>();
+
+async function consumeOAuthExchangeTicket(
+  c: Context<{ Bindings: WorkerEnv; Variables: AppVariables }>,
+  exchangeCode: string
+): Promise<
+  | { ok: true; body: Record<string, unknown> }
+  | { ok: false; status: 404 | 409 | 410 | 503; error: string; alreadyExchanged?: boolean }
+> {
+  if (!c.env.APP_KV) {
+    return { ok: false, status: 503, error: 'Session exchange store unavailable.' };
+  }
+  const exchangeHash = sha256Hex(exchangeCode);
+  if (inflightOAuthExchanges.has(exchangeHash)) {
+    return { ok: false, status: 409, error: 'OAuth handoff is already being processed.', alreadyExchanged: true };
+  }
+  inflightOAuthExchanges.add(exchangeHash);
+  try {
+    const key = `oauth_exchange:${exchangeHash}`;
+    const raw = await c.env.APP_KV.get(key).catch(() => null);
+    if (!raw) {
+      return { ok: false, status: 410, error: 'OAuth handoff code expired or already used.', alreadyExchanged: true };
+    }
+    await c.env.APP_KV.delete(key).catch(() => undefined);
+
+    let ticket: StoredOAuthExchangeTicket;
+    try {
+      ticket = JSON.parse(raw) as StoredOAuthExchangeTicket;
+    } catch {
+      return { ok: false, status: 410, error: 'Invalid OAuth handoff payload.' };
+    }
+
+    if (ticket.kind === 'org_select') {
+      const orgSelectionToken = await decryptSecretWithEnv(
+        ticket.orgSelectionTokenEncrypted,
+        ticket.orgSelectionTokenIv,
+        c.env
+      );
+      setOrgSelectCookie(c, orgSelectionToken, 300);
+      return {
+        ok: true,
+        body: {
+          kind: 'org_select',
+          orgSelectionToken,
+          organizations: ticket.organizations,
+        },
+      };
+    }
+
+    const sessionRow = await c.env.DB.prepare(
+      `SELECT id, revoked_at, expires_at FROM sessions WHERE id = ?`
+    )
+      .bind(ticket.sessionId)
+      .first<{ id: string; revoked_at: string | null; expires_at: string }>();
+
+    if (!sessionRow || sessionRow.revoked_at || new Date(sessionRow.expires_at).getTime() <= Date.now()) {
+      return { ok: false, status: 410, error: 'Session expired or revoked.' };
+    }
+
+    const rawToken = await decryptSecretWithEnv(ticket.rawTokenEncrypted, ticket.rawTokenIv, c.env);
+    setSessionCookie(c, rawToken, ticket.expiresAt);
+    return {
+      ok: true,
+      body: {
+        kind: 'session',
+        mfaRequired: ticket.mfaRequired,
+        csrfToken: ticket.csrfToken,
+        user: ticket.user,
+      },
+    };
+  } finally {
+    inflightOAuthExchanges.delete(exchangeHash);
+  }
+}
+
+const oauthPollSchema = z.object({
+  pollToken: z.string().min(16).max(256),
+});
+
+const oauthExchangeSchema = z.object({
+  exchangeCode: z.string().min(16).max(256),
+});
+
+authRoutes.post('/api/auth/oauth/same-window', async (c) => {
+  const rawBody = await c.req.json().catch(() => undefined);
+  const parsed = oauthPollSchema.safeParse(rawBody);
+  if (!parsed.success || !c.env.APP_KV) {
+    return c.json({ ok: false }, 400);
+  }
+  const pollKey = `oauth_poll:${sha256Hex(parsed.data.pollToken)}`;
+  const raw = await c.env.APP_KV.get(pollKey).catch(() => null);
+  if (!raw) {
+    return c.json({ ok: false }, 404);
+  }
+  try {
+    const current = JSON.parse(raw) as { status?: string; provider?: string };
+    if (current.status === 'pending') {
+      await putKvWithValidatedTtl(
+        c.env.APP_KV,
+        pollKey,
+        JSON.stringify({ ...current, status: 'redirect' }),
+        600,
+        'auth sso oauth_poll redirect'
+      );
+    }
+  } catch {
+    return c.json({ ok: false }, 400);
+  }
+  return c.json({ ok: true });
+});
+
+authRoutes.post('/api/auth/oauth/exchange-session', async (c) => {
+  const ip = getClientIp(c);
+  const rl = await checkRateLimit(c.env, `oauth_exchange:${ip}`, 60, 300);
+  if (rl.unavailable) {
+    return c.json({ error: 'Rate limiting service is temporarily unavailable.' }, 503);
+  }
+  if (!rl.allowed) {
+    return c.json({ error: 'Too many OAuth exchange requests.' }, 429);
+  }
+
+  const rawBody = await c.req.json().catch(() => undefined);
+  const parsed = oauthExchangeSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return c.json({ error: 'Invalid exchange code' }, 400);
+  }
+
+  const result = await consumeOAuthExchangeTicket(c, parsed.data.exchangeCode);
+  if (!result.ok) {
+    return c.json(
+      { error: result.error, alreadyExchanged: result.alreadyExchanged ?? false },
+      result.status
+    );
+  }
+  return c.json(result.body);
+});
+
+authRoutes.post('/api/auth/oauth/poll', async (c) => {
+  const ip = getClientIp(c);
+  const rl = await checkRateLimit(c.env, `oauth_poll:${ip}`, 360, 300);
+  if (rl.unavailable) {
+    return c.json({ error: 'Rate limiting service is temporarily unavailable.' }, 503);
+  }
+  if (!rl.allowed) {
+    return c.json({ error: 'Too many OAuth polling requests.' }, 429);
+  }
+
+  if (!c.env.APP_KV) {
+    return c.json({ status: 'expired' });
+  }
+
+  const rawBody = await c.req.json().catch(() => undefined);
+  const parsed = oauthPollSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return c.json({ error: 'Invalid poll token' }, 400);
+  }
+
+  const pollKey = `oauth_poll:${sha256Hex(parsed.data.pollToken)}`;
+  const raw = await c.env.APP_KV.get(pollKey).catch(() => null);
+  if (!raw) {
+    return c.json({ status: 'expired' });
+  }
+
+  let pollState: { status?: string; exchangeCode?: string; error?: string };
+  try {
+    pollState = JSON.parse(raw) as { status?: string; exchangeCode?: string; error?: string };
+  } catch {
+    return c.json({ status: 'expired' });
+  }
+
+  if (pollState.status === 'pending' || pollState.status === 'redirect') {
+    return c.json({ status: 'pending' });
+  }
+
+  if (pollState.status === 'error') {
+    await c.env.APP_KV.delete(pollKey).catch(() => undefined);
+    return c.json({ status: 'error', error: pollState.error || 'Single sign-on failed' });
+  }
+
+  if (pollState.status === 'completed' && pollState.exchangeCode) {
+    await c.env.APP_KV.delete(pollKey).catch(() => undefined);
+    const exchanged = await consumeOAuthExchangeTicket(c, pollState.exchangeCode);
+    if (!exchanged.ok) {
+      return c.json({ status: exchanged.alreadyExchanged ? 'already_exchanged' : 'expired' });
+    }
+    return c.json({
+      status: 'completed',
+      ...exchanged.body,
+    });
+  }
+
+  return c.json({ status: 'pending' });
+});
+
+async function handleSsoCallback(c: Context<{ Bindings: WorkerEnv; Variables: AppVariables }>) {
   const parsedProv = SSO_PROVIDER_ENUM.safeParse(c.req.param('provider'));
   const code = c.req.query('code');
   const state = c.req.query('state');
   const errorDesc = c.req.query('error_description') || c.req.query('error');
 
   let consumedTx: StoredOAuthTransaction | null = null;
+  let effectiveResponseMode: 'popup' | 'redirect' | undefined;
   if (parsedProv.success && state && c.env.APP_KV) {
     const txKey = `oauth_tx:${sha256Hex(state)}`;
     const rawTx = await c.env.APP_KV.get(txKey).catch(() => null);
@@ -2863,6 +3094,20 @@ authRoutes.get('/api/auth/oauth/:provider/callback', async (c) => {
         const parsedTx = JSON.parse(rawTx) as StoredOAuthTransaction;
         if (parsedTx.provider === parsedProv.data) {
           consumedTx = parsedTx;
+          effectiveResponseMode = parsedTx.responseMode;
+          if (parsedTx.pollTokenHash) {
+            const pollRaw = await c.env.APP_KV.get(`oauth_poll:${parsedTx.pollTokenHash}`).catch(() => null);
+            if (pollRaw) {
+              try {
+                const pollJson = JSON.parse(pollRaw) as { status?: string };
+                if (pollJson.status === 'redirect') {
+                  effectiveResponseMode = 'redirect';
+                }
+              } catch {
+                // ignore malformed poll record
+              }
+            }
+          }
         }
       } catch {
         consumedTx = null;
@@ -2871,6 +3116,40 @@ authRoutes.get('/api/auth/oauth/:provider/callback', async (c) => {
   }
 
   const destination = resolveOAuthAppDestination(c, consumedTx);
+  const isPopupMode = effectiveResponseMode === 'popup';
+
+  const recordPollError = async (errMessage: string) => {
+    if (!consumedTx?.pollTokenHash || !c.env.APP_KV) return;
+    await putKvWithValidatedTtl(
+      c.env.APP_KV,
+      `oauth_poll:${consumedTx.pollTokenHash}`,
+      JSON.stringify({ status: 'error', error: errMessage }),
+      120,
+      'auth sso oauth_poll error'
+    ).catch(() => undefined);
+  };
+
+  const issueExchangeTicket = async (ticket: StoredOAuthExchangeTicket): Promise<string | undefined> => {
+    if (!c.env.APP_KV) return undefined;
+    const exchangeCode = generateSecureToken(24);
+    await putKvWithValidatedTtl(
+      c.env.APP_KV,
+      `oauth_exchange:${sha256Hex(exchangeCode)}`,
+      JSON.stringify(ticket),
+      120,
+      'auth sso oauth_exchange ticket'
+    );
+    if (consumedTx?.pollTokenHash) {
+      await putKvWithValidatedTtl(
+        c.env.APP_KV,
+        `oauth_poll:${consumedTx.pollTokenHash}`,
+        JSON.stringify({ status: 'completed', exchangeCode }),
+        120,
+        'auth sso oauth_poll completed'
+      );
+    }
+    return exchangeCode;
+  };
 
   const escapeHtmlAttr = (val: string) =>
     val.replace(/[<>&"']/g, (ch) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&#39;' }[ch] || ch));
@@ -2895,6 +3174,7 @@ authRoutes.get('/api/auth/oauth/:provider/callback', async (c) => {
     const jsonPayload = safeJsonInline(payload);
     const jsonTargetOrigin = safeJsonInline(destination.appOrigin);
     const jsonRedirectTarget = safeJsonInline(redirectTarget);
+    const jsonIsPopupMode = safeJsonInline(isPopupMode);
     const nonce = generateSecureToken(16);
     setNoncedHtmlSecurityHeaders(c, nonce);
     return c.html(`<!doctype html>
@@ -2907,25 +3187,29 @@ authRoutes.get('/api/auth/oauth/:provider/callback', async (c) => {
       .card{max-width:440px;margin:24px auto;padding:24px;border-radius:14px;border:1px solid #1e293b;background:#1e293b66;}
       h2{margin:0 0 8px;font-size:18px;}
       p{margin:0 0 18px;color:#cbd5e1;font-size:14px;}
-      .btn{display:inline-block;padding:10px 16px;border-radius:8px;background:#ea580c;color:#fff;text-decoration:none;font-size:13px;font-weight:600;}
+      .btn{display:inline-block;padding:10px 16px;border-radius:8px;background:#ea580c;color:#fff;text-decoration:none;font-size:13px;font-weight:600;border:none;cursor:pointer;}
     </style>
   </head>
   <body>
     <div class="card">
       <h2>${ok ? 'Sign-In Verified' : 'Sign-In Failed'}</h2>
-      <p>${safeMsg}</p>
-      <a class="btn" href="${safeHref}">${ok ? 'Continue to ClareOS' : 'Return to ClareOS'}</a>
+      <p id="sso-status-msg">${safeMsg}</p>
+      <a id="sso-continue-link" class="btn" href="${safeHref}">${ok ? 'Continue to ClareOS' : 'Return to ClareOS'}</a>
     </div>
     <script nonce="${nonce}">
       (function () {
         var payload = ${jsonPayload};
         var targetOrigin = ${jsonTargetOrigin} || window.location.origin;
         var destinationUrl = ${jsonRedirectTarget};
+        var isPopupMode = ${jsonIsPopupMode};
         var navigated = false;
         function navigateToApp() {
           if (navigated) return;
           navigated = true;
           window.location.replace(destinationUrl);
+        }
+        function tryClosePopup() {
+          try { window.close(); } catch (e) {}
         }
         var hasOpener = false;
         try {
@@ -2937,21 +3221,45 @@ authRoutes.get('/api/auth/oauth/:provider/callback', async (c) => {
           try {
             window.opener.postMessage(payload, targetOrigin);
           } catch (e) {
-            navigateToApp();
-            return;
+            if (!isPopupMode) {
+              navigateToApp();
+              return;
+            }
           }
-          setTimeout(function () {
-            try { window.close(); } catch (e) {}
-          }, 450);
+          setTimeout(tryClosePopup, 120);
           setTimeout(function () {
             try {
               if (!window.closed) {
-                navigateToApp();
+                tryClosePopup();
+                if (!isPopupMode) {
+                  navigateToApp();
+                }
               }
             } catch (e) {
-              navigateToApp();
+              if (!isPopupMode) {
+                navigateToApp();
+              }
             }
           }, 1400);
+        } else if (isPopupMode) {
+          tryClosePopup();
+          setTimeout(tryClosePopup, 200);
+          setTimeout(function () {
+            try {
+              if (!window.closed) {
+                var msgEl = typeof document !== 'undefined' && document.getElementById('sso-status-msg');
+                var linkEl = typeof document !== 'undefined' && document.getElementById('sso-continue-link');
+                if (msgEl) {
+                  msgEl.textContent = ${ok ? "'Authentication complete — your main ClareOS window is signing in automatically. You may close this window.'" : "'Sign-in failed. You may close this window and try again in ClareOS.'"};
+                }
+                if (linkEl) {
+                  linkEl.textContent = 'Close Window';
+                  linkEl.setAttribute('href', '#');
+                  linkEl.onclick = function (ev) { ev.preventDefault(); tryClosePopup(); };
+                }
+              }
+            } catch (e) {}
+          }, 500);
         } else {
           navigateToApp();
         }
@@ -2962,6 +3270,7 @@ authRoutes.get('/api/auth/oauth/:provider/callback', async (c) => {
   };
 
   if (!parsedProv.success) {
+    await recordPollError('Unsupported OAuth provider.');
     return renderSsoPopup({ type: 'SSO_AUTH_ERROR', error: 'Unsupported provider' }, 'Unsupported OAuth provider.', false);
   }
   const provider = parsedProv.data;
@@ -2975,9 +3284,11 @@ authRoutes.get('/api/auth/oauth/:provider/callback', async (c) => {
         .run()
         .catch(() => undefined);
     }
+    await recordPollError(errorDesc);
     return renderSsoPopup({ type: 'SSO_AUTH_ERROR', error: errorDesc }, errorDesc, false);
   }
   if (!code || !state) {
+    await recordPollError('Missing OAuth code or state.');
     return renderSsoPopup({ type: 'SSO_AUTH_ERROR', error: 'Missing code or state' }, 'Missing OAuth code or state.', false);
   }
 
@@ -2998,11 +3309,13 @@ authRoutes.get('/api/auth/oauth/:provider/callback', async (c) => {
     }>();
 
   if (!stateRow) {
+    await recordPollError('OAuth state is invalid or expired.');
     return renderSsoPopup({ type: 'SSO_AUTH_ERROR', error: 'Invalid or expired state' }, 'OAuth state is invalid or expired.', false);
   }
 
   const creds = getSsoProviderCredentials(c.env, provider);
   if (!creds.clientId || !creds.clientSecret) {
+    await recordPollError('SSO credentials missing.');
     return renderSsoPopup({ type: 'SSO_AUTH_ERROR', error: 'Provider not configured' }, 'SSO credentials missing.', false);
   }
 
@@ -3167,16 +3480,31 @@ authRoutes.get('/api/auth/oauth/:provider/callback', async (c) => {
         'auth sso org_select challenge'
       );
       setOrgSelectCookie(c, challengeToken, 300);
+
+      const orgList = memberships.map((m) => ({
+        organizationId: m.organization_id,
+        organizationName: m.org_name,
+        organizationSlug: m.org_slug,
+        role: m.role,
+      }));
+      const encOrgTok = await encryptSecret(
+        challengeToken,
+        getEncryptionKey(c.env),
+        c.env.ENCRYPTION_KEY_VERSION || 'v1'
+      );
+      const exchangeCode = await issueExchangeTicket({
+        kind: 'org_select',
+        orgSelectionTokenEncrypted: encOrgTok.ciphertext,
+        orgSelectionTokenIv: encOrgTok.iv,
+        organizations: orgList,
+      });
+
       return renderSsoPopup(
         {
           type: 'SSO_ORG_SELECTION',
+          exchangeCode,
           orgSelectionToken: challengeToken,
-          organizations: memberships.map((m) => ({
-            organizationId: m.organization_id,
-            organizationName: m.org_name,
-            organizationSlug: m.org_slug,
-            role: m.role,
-          })),
+          organizations: orgList,
         },
         'Select your active organization in the ClareOS window.',
         true,
@@ -3226,30 +3554,52 @@ authRoutes.get('/api/auth/oauth/:provider/callback', async (c) => {
         })
       : false;
 
+    const clientUser = buildClientUserPayload({
+      id: user.id,
+      email: user.email,
+      fullName: user.full_name,
+      membership,
+      mfaEnabled: mfaRequired,
+      mfaVerified: !mfaRequired,
+      emailVerified: user.email_verified === 1,
+      isCatalogCurator,
+    });
+    const encRawTok = await encryptSecret(
+      session.rawToken,
+      getEncryptionKey(c.env),
+      c.env.ENCRYPTION_KEY_VERSION || 'v1'
+    );
+    const exchangeCode = await issueExchangeTicket({
+      kind: 'session',
+      sessionId: session.sessionId,
+      rawTokenEncrypted: encRawTok.ciphertext,
+      rawTokenIv: encRawTok.iv,
+      expiresAt: session.expiresAt,
+      csrfToken: session.csrfToken,
+      mfaRequired,
+      user: clientUser,
+    });
+
     return renderSsoPopup(
       {
         type: 'SSO_AUTH_SUCCESS',
+        exchangeCode,
         mfaRequired,
         csrfToken: session.csrfToken,
-        user: buildClientUserPayload({
-          id: user.id,
-          email: user.email,
-          fullName: user.full_name,
-          membership,
-          mfaEnabled: mfaRequired,
-          mfaVerified: !mfaRequired,
-          emailVerified: user.email_verified === 1,
-          isCatalogCurator,
-        }),
+        user: clientUser,
       },
       'Signed in successfully. Returning to ClareOS...',
       true
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'OAuth verification failed';
+    await recordPollError(msg);
     return renderSsoPopup({ type: 'SSO_AUTH_ERROR', error: msg }, msg, false);
   }
-});
+}
+
+authRoutes.get('/api/auth/oauth/:provider/callback', handleSsoCallback);
+authRoutes.get('/api/auth/oauth/:provider/callback/', handleSsoCallback);
 
 // ---------------------------------------------------------------------------
 // Team, Roles, Granular Permissions, & Invitations

@@ -701,4 +701,129 @@ describe('OAuth Dynamic Redirect Resolution & Completion (GitHub + Google)', () 
     expect(extractSessionCookie(replayAfterCancel)).toBe('');
     expect(await replayAfterCancel.text()).toContain('Invalid or expired state');
   });
+
+  it('supports single-use exchangeCode handoff via /api/auth/oauth/exchange-session and /api/auth/oauth/poll when opener is severed in popup mode', async () => {
+    const ctx = createTestEnv(createOAuthMockFetch('github'));
+    cleanups.push(ctx.cleanup);
+
+    const env = {
+      ...ctx.env,
+      ENVIRONMENT: 'production',
+      APP_URL: 'https://ais-preview.example.run.app',
+      AUTH_GITHUB_CLIENT_ID: 'gh-id',
+      AUTH_GITHUB_CLIENT_SECRET: 'gh-secret',
+    };
+
+    // Flow 1: postMessage exchangeCode handoff sets HttpOnly cookie in initiating iframe and blocks replay
+    const start1 = await ctx.app.fetch(
+      new Request('https://ais-preview.example.run.app/api/auth/oauth/github/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://ais-preview.example.run.app' },
+        body: JSON.stringify({ appOrigin: 'https://ais-preview.example.run.app', returnTo: '/', responseMode: 'popup' }),
+      }),
+      env
+    );
+    expect(start1.status).toBe(200);
+    const start1Json = (await start1.json()) as { url: string; pollToken: string };
+    expect(start1Json.pollToken).toBeTruthy();
+
+    const state1 = new URL(start1Json.url).searchParams.get('state')!;
+    const cb1 = await ctx.app.fetch(
+      new Request(`https://ais-preview.example.run.app/api/auth/oauth/github/callback?code=c1&state=${encodeURIComponent(state1)}`),
+      env
+    );
+    expect(cb1.status).toBe(200);
+    const html1 = await cb1.text();
+
+    const posted: Array<{ data: { type?: string; exchangeCode?: string } }> = [];
+    const popupRun1 = executeCallbackScript(html1, {
+      locationOrigin: 'https://ais-preview.example.run.app',
+      opener: {
+        closed: false,
+        postMessage: (data) => posted.push({ data: data as { type?: string; exchangeCode?: string } }),
+      },
+      closeBehavior: 'close',
+    });
+    expect(popupRun1.closed).toBe(true);
+    expect(posted[0]?.data?.type).toBe('SSO_AUTH_SUCCESS');
+    expect(posted[0]?.data?.exchangeCode).toBeTruthy();
+
+    const exchangeRes = await ctx.app.fetch(
+      new Request('https://ais-preview.example.run.app/api/auth/oauth/exchange-session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://ais-preview.example.run.app' },
+        body: JSON.stringify({ exchangeCode: posted[0].data.exchangeCode }),
+      }),
+      env
+    );
+    expect(exchangeRes.status).toBe(200);
+    const iframeCookie = extractSessionCookie(exchangeRes);
+    expect(iframeCookie).toBeTruthy();
+    const exchangeJson = (await exchangeRes.json()) as { kind: string; user: { email: string }; sessionToken?: string };
+    expect(exchangeJson.kind).toBe('session');
+    expect(exchangeJson.user.email).toBe('github-user@acme-test.org');
+    expect(exchangeJson.sessionToken).toBeUndefined();
+
+    // Replay of exchangeCode is rejected
+    const replayExchange = await ctx.app.fetch(
+      new Request('https://ais-preview.example.run.app/api/auth/oauth/exchange-session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ exchangeCode: posted[0].data.exchangeCode }),
+      }),
+      env
+    );
+    expect(replayExchange.status).toBe(410);
+
+    // Flow 2: COOP-severed popup (opener === null in popup mode) closes popup without redirecting it and completes via /api/auth/oauth/poll
+    const start2 = await ctx.app.fetch(
+      new Request('https://ais-preview.example.run.app/api/auth/oauth/github/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://ais-preview.example.run.app' },
+        body: JSON.stringify({ appOrigin: 'https://ais-preview.example.run.app', returnTo: '/', responseMode: 'popup' }),
+      }),
+      env
+    );
+    const start2Json = (await start2.json()) as { url: string; pollToken: string };
+    const state2 = new URL(start2Json.url).searchParams.get('state')!;
+
+    // Pending before callback
+    const pollPending = await ctx.app.fetch(
+      new Request('https://ais-preview.example.run.app/api/auth/oauth/poll', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pollToken: start2Json.pollToken }),
+      }),
+      env
+    );
+    expect((await pollPending.json()) as { status: string }).toEqual({ status: 'pending' });
+
+    const cb2 = await ctx.app.fetch(
+      new Request(`https://ais-preview.example.run.app/api/auth/oauth/github/callback?code=c2&state=${encodeURIComponent(state2)}`),
+      env
+    );
+    const html2 = await cb2.text();
+    const severedPopupRun = executeCallbackScript(html2, {
+      locationOrigin: 'https://ais-preview.example.run.app',
+      opener: null,
+      closeBehavior: 'close',
+    });
+    expect(severedPopupRun.closed).toBe(true);
+    expect(severedPopupRun.allRedirects).toEqual([]);
+
+    const pollDone = await ctx.app.fetch(
+      new Request('https://ais-preview.example.run.app/api/auth/oauth/poll', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://ais-preview.example.run.app' },
+        body: JSON.stringify({ pollToken: start2Json.pollToken }),
+      }),
+      env
+    );
+    expect(pollDone.status).toBe(200);
+    const pollCookie = extractSessionCookie(pollDone);
+    expect(pollCookie).toBeTruthy();
+    const pollDoneJson = (await pollDone.json()) as { status: string; user: { email: string } };
+    expect(pollDoneJson.status).toBe('completed');
+    expect(pollDoneJson.user.email).toBe('github-user@acme-test.org');
+  });
 });

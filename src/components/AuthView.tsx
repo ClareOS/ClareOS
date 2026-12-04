@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   BookOpen,
@@ -15,7 +15,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import { apiFetch, setAuthTokens } from '../lib/api';
+import { ApiError, apiFetch, setAuthTokens } from '../lib/api';
 import type { PublicRouteName } from '../lib/routes';
 import type { ThemePreference } from '../lib/theme';
 import type { AuthUser, OrganizationMembership } from '../types/api';
@@ -84,6 +84,30 @@ export function AuthView({
   const [loading, setLoading] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const expectedSsoOriginRef = useRef<string | null>(null);
+  const activePopupRef = useRef<Window | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+  const ssoCompletedRef = useRef<boolean>(false);
+
+  const stopSsoPopupAndPolling = useCallback(() => {
+    if (pollTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    if (activePopupRef.current) {
+      try {
+        activePopupRef.current.close();
+      } catch {
+        // Ignore cross-origin close restrictions
+      }
+      activePopupRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      stopSsoPopupAndPolling();
+    };
+  }, [stopSsoPopupAndPolling]);
 
   useEffect(() => {
     if (initialMfaRequired) {
@@ -159,6 +183,34 @@ export function AuthView({
       .catch(() => setSsoProviders([]));
   }, []);
 
+  const applySsoExchangePayload = useCallback(
+    (payload: {
+      kind?: 'session' | 'org_select';
+      user?: AuthUser;
+      csrfToken?: string;
+      mfaRequired?: boolean;
+      orgSelectionToken?: string;
+      organizations?: OrganizationMembership[];
+    }) => {
+      if (payload.kind === 'org_select' && payload.orgSelectionToken && payload.organizations) {
+        setOrgSelectionToken(payload.orgSelectionToken);
+        setPendingOrgs(payload.organizations);
+        setMode('org_select');
+        return;
+      }
+      if (payload.user) {
+        setAuthTokens(payload.csrfToken);
+        if (payload.mfaRequired) {
+          setMode('mfa_verify');
+          setNotice('Two-factor verification required to unlock your session.');
+        } else {
+          onAuthenticated(payload.user);
+        }
+      }
+    },
+    [onAuthenticated]
+  );
+
   useEffect(() => {
     const onMessage = (ev: MessageEvent) => {
       const allowedOrigin =
@@ -167,6 +219,7 @@ export function AuthView({
       if (!allowedOrigin) return;
       const data = ev.data as {
         type?: string;
+        exchangeCode?: string;
         user?: AuthUser;
         csrfToken?: string;
         mfaRequired?: boolean;
@@ -175,25 +228,79 @@ export function AuthView({
         error?: string;
       };
       if (!data?.type) return;
-      if (data.type === 'SSO_AUTH_SUCCESS' && data.user) {
-        setAuthTokens(data.csrfToken);
-        if (data.mfaRequired) {
-          setMode('mfa_verify');
-          setNotice('Two-factor verification required to unlock your session.');
-        } else {
-          onAuthenticated(data.user);
+
+      if (data.type === 'SSO_AUTH_SUCCESS' || data.type === 'SSO_ORG_SELECTION') {
+        stopSsoPopupAndPolling();
+        if (ssoCompletedRef.current) return;
+
+        if (data.exchangeCode) {
+          apiFetch<{
+            kind?: 'session' | 'org_select';
+            user?: AuthUser;
+            csrfToken?: string;
+            mfaRequired?: boolean;
+            orgSelectionToken?: string;
+            organizations?: OrganizationMembership[];
+          }>('/api/auth/oauth/exchange-session', {
+            method: 'POST',
+            body: JSON.stringify({ exchangeCode: data.exchangeCode }),
+          })
+            .then((res) => {
+              if (ssoCompletedRef.current) return;
+              ssoCompletedRef.current = true;
+              applySsoExchangePayload(res);
+            })
+            .catch(async (err) => {
+              if (ssoCompletedRef.current) return;
+              if (err instanceof ApiError && (err.status === 409 || err.status === 410)) {
+                try {
+                  const me = await apiFetch<{ user: AuthUser; csrfToken?: string; mfaRequired?: boolean }>(
+                    '/api/auth/me'
+                  );
+                  if (me.user && !ssoCompletedRef.current) {
+                    ssoCompletedRef.current = true;
+                    applySsoExchangePayload({
+                      kind: 'session',
+                      user: me.user,
+                      csrfToken: me.csrfToken,
+                      mfaRequired: me.mfaRequired,
+                    });
+                    return;
+                  }
+                } catch {
+                  // Fall through to error display if not authenticated
+                }
+              }
+              setError(err instanceof Error ? err.message : 'Single sign-on session exchange failed');
+            });
+          return;
         }
-      } else if (data.type === 'SSO_ORG_SELECTION' && data.orgSelectionToken && data.organizations) {
-        setOrgSelectionToken(data.orgSelectionToken);
-        setPendingOrgs(data.organizations);
-        setMode('org_select');
+
+        ssoCompletedRef.current = true;
+        if (data.type === 'SSO_AUTH_SUCCESS' && data.user) {
+          applySsoExchangePayload({
+            kind: 'session',
+            user: data.user,
+            csrfToken: data.csrfToken,
+            mfaRequired: data.mfaRequired,
+          });
+        } else if (data.type === 'SSO_ORG_SELECTION' && data.orgSelectionToken && data.organizations) {
+          applySsoExchangePayload({
+            kind: 'org_select',
+            orgSelectionToken: data.orgSelectionToken,
+            organizations: data.organizations,
+          });
+        }
       } else if (data.type === 'SSO_AUTH_ERROR') {
-        setError(data.error || 'Single sign-on failed');
+        stopSsoPopupAndPolling();
+        if (!ssoCompletedRef.current) {
+          setError(data.error || 'Single sign-on failed');
+        }
       }
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [onAuthenticated]);
+  }, [applySsoExchangePayload, stopSsoPopupAndPolling]);
 
   const handleLoginResult = (res: {
     user?: AuthUser;
@@ -363,6 +470,8 @@ export function AuthView({
   const handleSsoStart = async (provider: 'google' | 'github' | 'microsoft') => {
     setError(null);
     setNotice(null);
+    stopSsoPopupAndPolling();
+    ssoCompletedRef.current = false;
     try {
       let returnTo = '/';
       let appOrigin: string | undefined;
@@ -387,9 +496,10 @@ export function AuthView({
         url: string;
         redirectUri?: string;
         callbackOrigin?: string;
+        pollToken?: string;
       }>(`/api/auth/oauth/${provider}/start`, {
         method: 'POST',
-        body: JSON.stringify({ returnTo, appOrigin }),
+        body: JSON.stringify({ returnTo, appOrigin, responseMode: 'popup' }),
       });
 
       if (res.callbackOrigin) {
@@ -404,7 +514,67 @@ export function AuthView({
 
       const popup = window.open(res.url, `clareos_sso_${provider}`, 'width=540,height=680');
       if (!popup || popup.closed || typeof popup.closed === 'undefined') {
+        if (res.pollToken) {
+          await Promise.race([
+            apiFetch('/api/auth/oauth/same-window', {
+              method: 'POST',
+              body: JSON.stringify({ pollToken: res.pollToken }),
+            }).catch(() => undefined),
+            new Promise((resolve) => window.setTimeout(resolve, 250)),
+          ]);
+        }
         window.location.assign(res.url);
+        return;
+      }
+
+      activePopupRef.current = popup;
+      if (res.pollToken) {
+        const pollToken = res.pollToken;
+        const startedAt = Date.now();
+        let pollInFlight = false;
+        pollTimerRef.current = window.setInterval(async () => {
+          if (ssoCompletedRef.current || Date.now() - startedAt > 5 * 60 * 1000) {
+            stopSsoPopupAndPolling();
+            return;
+          }
+          if (pollInFlight) return;
+          pollInFlight = true;
+          try {
+            const pollRes = await apiFetch<{
+              status: 'pending' | 'completed' | 'error' | 'expired' | 'already_exchanged';
+              kind?: 'session' | 'org_select';
+              user?: AuthUser;
+              csrfToken?: string;
+              mfaRequired?: boolean;
+              orgSelectionToken?: string;
+              organizations?: OrganizationMembership[];
+              error?: string;
+            }>('/api/auth/oauth/poll', {
+              method: 'POST',
+              body: JSON.stringify({ pollToken }),
+            });
+            if (pollRes.status === 'completed') {
+              if (!ssoCompletedRef.current) {
+                ssoCompletedRef.current = true;
+                stopSsoPopupAndPolling();
+                applySsoExchangePayload(pollRes);
+              } else {
+                stopSsoPopupAndPolling();
+              }
+            } else if (pollRes.status === 'error') {
+              stopSsoPopupAndPolling();
+              if (!ssoCompletedRef.current) {
+                setError(pollRes.error || 'Single sign-on failed');
+              }
+            } else if (pollRes.status === 'expired' || pollRes.status === 'already_exchanged') {
+              stopSsoPopupAndPolling();
+            }
+          } catch {
+            // Transient poll error; retry on next tick
+          } finally {
+            pollInFlight = false;
+          }
+        }, 1000);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : `${provider} SSO is not configured`);
