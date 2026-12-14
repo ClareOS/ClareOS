@@ -1056,9 +1056,11 @@ export async function deactivateBrokerInstallation(
         status = 'error',
         status_message = 'Broker installation deactivated — reconnection required.',
         updated_at = ?
-       WHERE broker_installation_id = ? AND connection_origin = 'broker' AND status != 'disconnected'`
+       WHERE broker_installation_id = ? AND organization_id = ?
+         AND auth_type = 'oauth' AND connection_origin = 'broker'
+         AND status != 'disconnected'`
     )
-      .bind(nowIso, instId)
+      .bind(nowIso, instId, params.organizationId)
       .run();
     affectedAccounts += Number(acctRes.meta?.changes ?? 0);
   }

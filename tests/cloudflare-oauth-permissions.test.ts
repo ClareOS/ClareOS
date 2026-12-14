@@ -14,8 +14,15 @@ import {
   deriveScopeGrantMetadata,
   resolveCloudflareFeatureScopes,
 } from '../src/integrations/cloudflare/oauth';
+import {
+  BROKER_PATHS,
+} from '../src/integrations/clareos-auth/broker-client';
 import { decryptSecret } from '../src/worker/crypto';
-import { resolveAccountToken, type CloudflareAccountRow } from '../src/worker/services/credentials';
+import {
+  performOAuthTokenRefresh,
+  resolveAccountToken,
+  type CloudflareAccountRow,
+} from '../src/worker/services/credentials';
 import { createTestEnv, extractSessionCookie, registerTestUser } from './test-harness';
 
 async function addOrgMember(
@@ -4721,5 +4728,1158 @@ describe('Phase 1F-A.6: DTO Gating, Structured Metadata, Linked Account & Discon
     expect(afterBothDisc.cfAccountsJson.accounts).toEqual([]);
   });
 });
+
+describe('Phase 1F-A.8: Authentication Ownership Pointer Remediation', () => {
+  const cleanups: Array<() => void> = [];
+
+  afterEach(() => {
+    while (cleanups.length > 0) {
+      cleanups.pop()?.();
+    }
+  });
+
+  function extractCookie(setCookieHeader: string | null, name: string): string {
+    if (!setCookieHeader) return '';
+    const match = setCookieHeader.match(new RegExp(`${name}=([^;]+)`));
+    return match ? match[1] : '';
+  }
+
+  function createOwnershipTestEnv(opts?: {
+    accounts?: Array<{ id: string; name: string; type?: string }>;
+    scope?: string;
+  }) {
+    const defaultScopes = ['account-settings.read', 'memberships.read', 'user-details.read'];
+    const state = {
+      accounts: opts?.accounts ?? [{ id: 'a8'.repeat(16), name: 'Phase A8 Edge', type: 'standard' }],
+      scope: opts?.scope ?? defaultScopes.join(' '),
+      subjectId: 'cf-sub-a8-1',
+      exchangeCounter: 0,
+      refreshCounter: 0,
+      revokeCalls: 0,
+      brokerRevokeCalls: 0,
+      brokerRefreshCalls: 0,
+      capturedBrokerState: '',
+      capturedBrokerNonce: '',
+      failApiTokenVerify: false,
+      invalidTokenValues: new Set(['cf_bad_token_123456789012345']),
+    };
+
+    const ctx = createTestEnv(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const parsedUrl = new URL(url);
+      const authHeader = new Headers(init?.headers).get('Authorization') || '';
+
+      if (url === 'https://dash.cloudflare.com/oauth2/token') {
+        const bodyParams = new URLSearchParams(String(init?.body || ''));
+        if (bodyParams.get('grant_type') === 'refresh_token') {
+          state.refreshCounter++;
+          return new Response(
+            JSON.stringify({
+              access_token: `cfat_refreshed_${state.refreshCounter}`,
+              refresh_token: `cfrt_refreshed_${state.refreshCounter}`,
+              expires_in: 3600,
+              scope: state.scope,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        state.exchangeCounter++;
+        return new Response(
+          JSON.stringify({
+            access_token: `cfat_a8_${state.exchangeCounter}`,
+            refresh_token: `cfrt_a8_${state.exchangeCounter}`,
+            expires_in: 3600,
+            scope: state.scope,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url === 'https://dash.cloudflare.com/oauth2/userinfo') {
+        return new Response(
+          JSON.stringify({
+            sub: state.subjectId,
+            email: `${state.subjectId}@example.com`,
+            name: 'A8 Cloudflare User',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url === 'https://dash.cloudflare.com/oauth2/revoke') {
+        state.revokeCalls++;
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      if (parsedUrl.pathname === BROKER_PATHS.oauthCloudflareInit) {
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        state.capturedBrokerState = body.installationState;
+        state.capturedBrokerNonce = body.nonce;
+        return new Response(
+          JSON.stringify({
+            transactionId: 'tx_a8_broker',
+            authorizeUrl: 'https://dash.cloudflare.com/oauth2/auth?broker=a8',
+            expiresAt: new Date(Date.now() + 600_000).toISOString(),
+            scopes: body.requestedScopes,
+            authorizationMode: body.authorizationMode,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (parsedUrl.pathname === BROKER_PATHS.oauthHandoffRedeem) {
+        return new Response(
+          JSON.stringify({
+            installationId: 'inst_a8_01',
+            purpose: 'connect_account',
+            authorizationMode: 'connect_account',
+            cloudflareSub: 'cf-sub-broker-a8',
+            email: 'broker-a8@example.com',
+            name: 'Broker A8 User',
+            twoFactorEnabled: true,
+            requestedScopes: ['account:read', 'workers:write'],
+            requestedCapabilities: ['workers'],
+            grantedScopes: ['account:read', 'workers:write'],
+            missingScopes: [],
+            scopeGrantStatus: 'full',
+            accessToken: 'cfat_broker_a8_1',
+            refreshToken: 'cfrt_broker_a8_1',
+            tokenExpiresAt: new Date(Date.now() + 3600_000).toISOString(),
+            accounts: state.accounts.map((a) => ({ id: a.id, name: a.name })),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (parsedUrl.pathname === BROKER_PATHS.oauthCloudflareRefresh) {
+        state.brokerRefreshCalls++;
+        return new Response(
+          JSON.stringify({
+            accessToken: `cfat_broker_a8_refreshed_${state.brokerRefreshCalls}`,
+            refreshToken: `cfrt_broker_a8_refreshed_${state.brokerRefreshCalls}`,
+            tokenExpiresAt: new Date(Date.now() + 3600_000).toISOString(),
+            grantedScopes: ['account:read', 'workers:write'],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (parsedUrl.pathname === BROKER_PATHS.oauthCloudflareRevoke) {
+        state.brokerRevokeCalls++;
+        return new Response(
+          JSON.stringify({
+            upstreamStatus: 'upstream_confirmed',
+            upstreamConfirmed: true,
+            upstreamHttpStatus: 200,
+            errorCode: null,
+            message: 'Broker token revoked',
+            retryable: false,
+            revokedAt: new Date().toISOString(),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url.endsWith('/user/tokens/verify')) {
+        const bearer = authHeader.replace(/^Bearer\s+/i, '');
+        if (state.failApiTokenVerify || state.invalidTokenValues.has(bearer)) {
+          return new Response(
+            JSON.stringify({ success: false, errors: [{ code: 10000, message: 'Invalid API token' }], result: null }),
+            { status: 401, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({ success: true, errors: [], result: { id: 'tok_a8', status: 'active' } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url.includes('/client/v4/accounts?')) {
+        return new Response(
+          JSON.stringify({ success: true, errors: [], result: state.accounts }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      const acctMatch = url.match(/\/client\/v4\/accounts\/([a-f0-9]{32})$/i);
+      if (acctMatch) {
+        const matched = state.accounts.find((a) => a.id.toLowerCase() === acctMatch[1].toLowerCase()) ?? {
+          id: acctMatch[1].toLowerCase(),
+          name: 'Phase A8 Edge',
+          type: 'standard',
+        };
+        return new Response(
+          JSON.stringify({ success: true, errors: [], result: matched }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url.includes('/workers/scripts') || url.includes('/settings') || url.includes('/versions') || url.includes('/deployments')) {
+        return new Response(JSON.stringify({ success: true, errors: [], result: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      return new Response(JSON.stringify({ success: true, errors: [], result: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    ctx.env.CLAREOS_BROKER_BASE_URL = 'https://auth.clareos.workers.dev';
+    ctx.env.CLAREOS_ALLOW_ENV_INSTALLATION_FALLBACK = 'true';
+    ctx.env.CLAREOS_INSTALLATION_ID = 'inst_a8_01';
+    ctx.env.CLAREOS_INSTALLATION_SECRET = 'clsec_a8_secret_0123456789abcdef';
+    ctx.env.CLAREOS_BROKER_ENABLED = 'true';
+    cleanups.push(ctx.cleanup);
+    return { ctx, state };
+  }
+
+  async function connectIntegration(
+    ctx: ReturnType<typeof createTestEnv>,
+    user: { sessionToken: string },
+    opts?: { connectionId?: string; features?: string }
+  ) {
+    const params = new URLSearchParams({
+      mode: 'json',
+      features: opts?.features ?? 'account_identity',
+    });
+    if (opts?.connectionId) {
+      params.set('connectionId', opts.connectionId);
+    }
+    const connectRes = await ctx.app.fetch(
+      new Request(`https://test.worker-manager.local/api/integrations/cloudflare/connect?${params.toString()}`, {
+        headers: { Cookie: `wm_session=${user.sessionToken}` },
+      }),
+      ctx.env
+    );
+    expect(connectRes.status).toBe(200);
+    const txCookieName = `clareos_cf_oauth_tx_`;
+    const setCookies =
+      typeof (connectRes.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie === 'function'
+        ? (connectRes.headers as unknown as { getSetCookie: () => string[] }).getSetCookie()
+        : [connectRes.headers.get('set-cookie') || ''];
+    const txPair = setCookies
+      .map((raw) => raw.split(';')[0]?.trim())
+      .find((p) => p && p.startsWith(txCookieName)) || '';
+    const { url } = (await connectRes.json()) as { url: string };
+    const oauthState = new URL(url).searchParams.get('state')!;
+    const cbRes = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=code_a8&state=${encodeURIComponent(oauthState)}`,
+        { headers: { Cookie: txPair } }
+      ),
+      ctx.env
+    );
+    expect(cbRes.status).toBe(200);
+    const statusRes = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/integrations/cloudflare/status', {
+        headers: { Cookie: `wm_session=${user.sessionToken}` },
+      }),
+      ctx.env
+    );
+    const statusJson = (await statusRes.json()) as {
+      connections: Array<{ id: string; status: string }>;
+    };
+    return statusJson.connections[0]!;
+  }
+
+  async function connectStandaloneOAuth(
+    ctx: ReturnType<typeof createTestEnv>,
+    user: { sessionToken: string; csrfToken: string },
+    opts?: { selectAccounts?: boolean; targetAccountId?: string; cfAccountIdToSelect?: string }
+  ) {
+    const startRes = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/accounts/oauth/start', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${user.sessionToken}`,
+          'X-CSRF-Token': user.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          selectAccounts: opts?.selectAccounts ?? false,
+          ...(opts?.targetAccountId ? { targetAccountId: opts.targetAccountId } : {}),
+        }),
+      }),
+      ctx.env
+    );
+    expect(startRes.status).toBe(200);
+    const { url } = (await startRes.json()) as { url: string };
+    const oauthState = new URL(url).searchParams.get('state')!;
+    const cbRes = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/accounts/oauth/callback?code=standalone_code&state=${encodeURIComponent(oauthState)}`,
+        { headers: { Cookie: `wm_session=${user.sessionToken}` } }
+      ),
+      ctx.env
+    );
+    expect(cbRes.status).toBe(200);
+    if (opts?.selectAccounts) {
+      const html = await cbRes.text();
+      const pendingMatch = html.match(/"pendingToken":"([^"]+)"/);
+      expect(pendingMatch).not.toBeNull();
+      const confirmRes = await ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/accounts/oauth/confirm', {
+          method: 'POST',
+          headers: {
+            Cookie: `wm_session=${user.sessionToken}`,
+            'X-CSRF-Token': user.csrfToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            pendingToken: pendingMatch![1],
+            selectedCfAccountIds: [opts.cfAccountIdToSelect ?? 'a8'.repeat(16)],
+            ...(opts.targetAccountId ? { targetAccountId: opts.targetAccountId } : {}),
+          }),
+        }),
+        ctx.env
+      );
+      expect(confirmRes.status).toBe(201);
+    }
+  }
+
+  async function connectBrokerAuth(
+    ctx: ReturnType<typeof createTestEnv>,
+    state: { capturedBrokerState: string },
+    user: { sessionToken: string; csrfToken: string },
+    cfAccountId: string,
+    opts?: { targetAccountId?: string }
+  ) {
+    const startRes = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/accounts/broker/oauth/start', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${user.sessionToken}`,
+          'X-CSRF-Token': user.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          purpose: opts?.targetAccountId ? 'reconnect' : 'connect_account',
+          preset: 'workers_core',
+          selectAccounts: true,
+          ...(opts?.targetAccountId ? { accountId: opts.targetAccountId } : {}),
+        }),
+      }),
+      ctx.env
+    );
+    expect(startRes.status).toBe(200);
+    const bindCookie = extractCookie(startRes.headers.get('set-cookie'), 'clareos_broker_bind');
+    expect(bindCookie).toBeTruthy();
+
+    const cbRes = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/v1/installation/cloudflare/callback?code=hc_a8&state=${encodeURIComponent(state.capturedBrokerState)}`,
+        { headers: { Cookie: `wm_session=${user.sessionToken}; clareos_broker_bind=${bindCookie}` } }
+      ),
+      ctx.env
+    );
+    expect(cbRes.status).toBe(200);
+    const html = await cbRes.text();
+    if (opts?.targetAccountId) {
+      expect(html).toContain('OAUTH_AUTH_SUCCESS');
+      return;
+    }
+    const pendingMatch = html.match(/"pendingToken":"([^"]+)"/);
+    expect(pendingMatch).not.toBeNull();
+
+    const confirmRes = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/accounts/broker/oauth/confirm', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${user.sessionToken}`,
+          'X-CSRF-Token': user.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          pendingToken: pendingMatch![1],
+          selectedCfAccountIds: [cfAccountId],
+        }),
+      }),
+      ctx.env
+    );
+    expect(confirmRes.status).toBe(201);
+  }
+
+  it('Tests 1 & 4: clears oauth_connection_id and stale OAuth state across all API-token transition paths (/token, /bulk-import, /quick-connect, PATCH) and supports subsequent API-token reconnects', async () => {
+    const cfAcctId = 'a8'.repeat(16);
+    const { ctx } = createOwnershipTestEnv({
+      accounts: [{ id: cfAcctId, name: 'API Switch Edge', type: 'standard' }],
+    });
+    const owner = await registerTestUser(ctx.app, ctx.env, { email: 'a8-api-switches@example.com' });
+
+    const transitions: Array<{
+      name: string;
+      token: string;
+      run: (accountId: string, token: string) => Promise<void>;
+    }> = [
+      {
+        name: 'POST /api/accounts/token',
+        token: 'cf_api_token_switch_1_1234567890',
+        run: async (_accountId, token) => {
+          const res = await ctx.app.fetch(
+            new Request('https://test.worker-manager.local/api/accounts/token', {
+              method: 'POST',
+              headers: {
+                Cookie: `wm_session=${owner.sessionToken}`,
+                'X-CSRF-Token': owner.csrfToken,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                accountName: 'Token Route Edge',
+                cfAccountId: cfAcctId,
+                apiToken: token,
+              }),
+            }),
+            ctx.env
+          );
+          expect(res.status).toBe(201);
+        },
+      },
+      {
+        name: 'POST /api/accounts/bulk-import',
+        token: 'cf_api_token_bulk_2_123456789012',
+        run: async (_accountId, token) => {
+          const res = await ctx.app.fetch(
+            new Request('https://test.worker-manager.local/api/accounts/bulk-import', {
+              method: 'POST',
+              headers: {
+                Cookie: `wm_session=${owner.sessionToken}`,
+                'X-CSRF-Token': owner.csrfToken,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                syncInventory: false,
+                accounts: [
+                  {
+                    accountName: 'Bulk Token Edge',
+                    cfAccountId: cfAcctId,
+                    apiToken: token,
+                  },
+                ],
+              }),
+            }),
+            ctx.env
+          );
+          expect(res.status).toBe(201);
+          const json = (await res.json()) as { results: Array<{ success: boolean }> };
+          expect(json.results[0]?.success).toBe(true);
+        },
+      },
+      {
+        name: 'POST /api/accounts/:id/quick-connect',
+        token: 'cf_api_token_qc_3_1234567890123',
+        run: async (accountId, token) => {
+          const res = await ctx.app.fetch(
+            new Request(`https://test.worker-manager.local/api/accounts/${accountId}/quick-connect`, {
+              method: 'POST',
+              headers: {
+                Cookie: `wm_session=${owner.sessionToken}`,
+                'X-CSRF-Token': owner.csrfToken,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ apiToken: token }),
+            }),
+            ctx.env
+          );
+          expect(res.status).toBe(200);
+        },
+      },
+      {
+        name: 'PATCH /api/accounts/:id',
+        token: 'cf_api_token_patch_4_12345678901',
+        run: async (accountId, token) => {
+          const res = await ctx.app.fetch(
+            new Request(`https://test.worker-manager.local/api/accounts/${accountId}`, {
+              method: 'PATCH',
+              headers: {
+                Cookie: `wm_session=${owner.sessionToken}`,
+                'X-CSRF-Token': owner.csrfToken,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ apiToken: token }),
+            }),
+            ctx.env
+          );
+          expect(res.status).toBe(200);
+        },
+      },
+    ];
+
+    for (const transition of transitions) {
+      const conn = await connectIntegration(ctx, owner);
+      const beforeRow = await ctx.env.DB.prepare(
+        `SELECT * FROM cloudflare_accounts WHERE organization_id = ? AND cf_account_id = ?`
+      )
+        .bind(owner.user.organizationId, cfAcctId)
+        .first<CloudflareAccountRow>();
+      expect(beforeRow?.oauth_connection_id).toBe(conn.id);
+
+      await transition.run(beforeRow!.id, transition.token);
+
+      const afterRow = await ctx.env.DB.prepare(
+        `SELECT * FROM cloudflare_accounts WHERE id = ?`
+      )
+        .bind(beforeRow!.id)
+        .first<CloudflareAccountRow>();
+      expect(afterRow?.auth_type, transition.name).toBe('api_token');
+      expect(afterRow?.connection_origin, transition.name).toBe('api_token');
+      expect(afterRow?.oauth_connection_id, transition.name).toBeNull();
+      expect(afterRow?.broker_installation_id, transition.name).toBeNull();
+      expect(afterRow?.encrypted_access_token, transition.name).toBeNull();
+      expect(afterRow?.encrypted_refresh_token, transition.name).toBeNull();
+      expect(afterRow?.encrypted_api_token, transition.name).toBeTruthy();
+      expect(afterRow?.scope_grant_status, transition.name).toBeNull();
+      expect(afterRow?.granted_scopes_json, transition.name).toBeNull();
+      expect(afterRow?.authorized_features_json, transition.name).toBe('[]');
+      expect(await resolveAccountToken(ctx.env, afterRow!)).toBe(transition.token);
+
+      // Reconnect again with another API token (Test 4)
+      const rotatedToken = `${transition.token}_rotated`;
+      const rotateRes = await ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/accounts/token', {
+          method: 'POST',
+          headers: {
+            Cookie: `wm_session=${owner.sessionToken}`,
+            'X-CSRF-Token': owner.csrfToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ cfAccountId: cfAcctId, apiToken: rotatedToken }),
+        }),
+        ctx.env
+      );
+      expect(rotateRes.status).toBe(201);
+      const rotatedRow = await ctx.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+        .bind(beforeRow!.id)
+        .first<CloudflareAccountRow>();
+      expect(rotatedRow?.oauth_connection_id).toBeNull();
+      expect(await resolveAccountToken(ctx.env, rotatedRow!)).toBe(rotatedToken);
+    }
+  });
+
+  it('Tests 2, 3, 5, 6, 7 & 11: isolates broker, standalone OAuth, and API-token accounts from old integration disconnect/revoke/refresh and restores pointer on legitimate integration reconnect', async () => {
+    const cfAcctId = 'b8'.repeat(16);
+
+    // A. Integration OAuth -> Broker -> Disconnect/Revoke old integration -> Broker reconnect/refresh -> Legitimate Integration reconnect
+    {
+      const { ctx, state } = createOwnershipTestEnv({
+        accounts: [{ id: cfAcctId, name: 'Broker Switch Edge', type: 'standard' }],
+      });
+      const owner = await registerTestUser(ctx.app, ctx.env, { email: 'a8-broker-switch@example.com' });
+      const conn = await connectIntegration(ctx, owner);
+
+      // Switch to broker
+      await connectBrokerAuth(ctx, state, owner, cfAcctId);
+      const brokerRow = await ctx.env.DB.prepare(
+        `SELECT * FROM cloudflare_accounts WHERE organization_id = ? AND cf_account_id = ?`
+      )
+        .bind(owner.user.organizationId, cfAcctId)
+        .first<CloudflareAccountRow>();
+      expect(brokerRow?.auth_type).toBe('oauth');
+      expect(brokerRow?.connection_origin).toBe('broker');
+      expect(brokerRow?.broker_installation_id).toBe('inst_a8_01');
+      expect(brokerRow?.oauth_connection_id).toBeNull();
+      expect(brokerRow?.encrypted_api_token).toBeNull();
+      expect(brokerRow?.authorized_features_json).toBe('[]');
+
+      // Disconnect + Revoke old integration connection -> broker account remains connected & functional
+      const discRes = await ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/integrations/cloudflare/disconnect', {
+          method: 'POST',
+          headers: {
+            Cookie: `wm_session=${owner.sessionToken}`,
+            'X-CSRF-Token': owner.csrfToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ connectionId: conn.id }),
+        }),
+        ctx.env
+      );
+      expect(discRes.status).toBe(200);
+      const revRes = await ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/integrations/cloudflare/revoke', {
+          method: 'POST',
+          headers: {
+            Cookie: `wm_session=${owner.sessionToken}`,
+            'X-CSRF-Token': owner.csrfToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ connectionId: conn.id }),
+        }),
+        ctx.env
+      );
+      expect(revRes.status).toBe(200);
+
+      // Simulate legacy dirty row where broker had stale oauth_connection_id and update via broker + refresh (Test 5)
+      await ctx.env.DB.prepare(`UPDATE cloudflare_accounts SET oauth_connection_id = ? WHERE id = ?`)
+        .bind(conn.id, brokerRow!.id)
+        .run();
+      const dirtyBrokerRow = await ctx.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+        .bind(brokerRow!.id)
+        .first<CloudflareAccountRow>();
+      // DTO & resolveAccountToken ignore stale pointer on broker account
+      const acctGetRes = await ctx.app.fetch(
+        new Request(`https://test.worker-manager.local/api/accounts/${brokerRow!.id}`, {
+          headers: { Cookie: `wm_session=${owner.sessionToken}` },
+        }),
+        ctx.env
+      );
+      const acctGetJson = (await acctGetRes.json()) as { account: { status: string; connectionId: string | null } };
+      expect(acctGetJson.account.status).toBe('connected');
+      expect(acctGetJson.account.connectionId).toBeNull();
+      expect(await resolveAccountToken(ctx.env, dirtyBrokerRow!)).toBe('cfat_broker_a8_1');
+
+      // Broker token refresh clears any legacy pointer and never touches cloudflare_oauth_connections
+      await ctx.env.DB.prepare(`UPDATE cloudflare_accounts SET token_expires_at = ? WHERE id = ?`)
+        .bind(new Date(Date.now() + 10_000).toISOString(), brokerRow!.id)
+        .run();
+      const nearExpBroker = await ctx.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+        .bind(brokerRow!.id)
+        .first<CloudflareAccountRow>();
+      const refreshedBrokerTok = await performOAuthTokenRefresh(ctx.env, nearExpBroker!);
+      expect(refreshedBrokerTok).toBe('cfat_broker_a8_refreshed_1');
+      const cleanedBrokerRow = await ctx.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+        .bind(brokerRow!.id)
+        .first<CloudflareAccountRow>();
+      expect(cleanedBrokerRow?.oauth_connection_id).toBeNull();
+
+      // Broker update (reconnect) also keeps oauth_connection_id NULL
+      await connectBrokerAuth(ctx, state, owner, cfAcctId, { targetAccountId: brokerRow!.id });
+      const reBrokerRow = await ctx.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+        .bind(brokerRow!.id)
+        .first<CloudflareAccountRow>();
+      expect(reBrokerRow?.oauth_connection_id).toBeNull();
+
+      // Reconnecting through a legitimate integration restores oauth_connection_id and clears broker fields (Test 11)
+      const conn2 = await connectIntegration(ctx, owner);
+      const restoredRow = await ctx.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+        .bind(brokerRow!.id)
+        .first<CloudflareAccountRow>();
+      expect(restoredRow?.auth_type).toBe('oauth');
+      expect(restoredRow?.connection_origin).toBe('direct');
+      expect(restoredRow?.broker_installation_id).toBeNull();
+      expect(restoredRow?.oauth_connection_id).toBe(conn2.id);
+      expect(restoredRow?.status).toBe('connected');
+    }
+
+    // B. Integration OAuth -> Standalone OAuth (both selectAccounts=0 and selectAccounts=1/confirm) -> Disconnect/Revoke old integration
+    {
+      const { ctx } = createOwnershipTestEnv({
+        accounts: [{ id: cfAcctId, name: 'Standalone Switch Edge', type: 'standard' }],
+      });
+      const owner = await registerTestUser(ctx.app, ctx.env, { email: 'a8-standalone@example.com' });
+      const conn1 = await connectIntegration(ctx, owner);
+
+      // selectAccounts=0 switch
+      await connectStandaloneOAuth(ctx, owner, { selectAccounts: false });
+      const standalone0Row = await ctx.env.DB.prepare(
+        `SELECT * FROM cloudflare_accounts WHERE organization_id = ? AND cf_account_id = ?`
+      )
+        .bind(owner.user.organizationId, cfAcctId)
+        .first<CloudflareAccountRow>();
+      expect(standalone0Row?.auth_type).toBe('oauth');
+      expect(standalone0Row?.connection_origin).toBe('direct');
+      expect(standalone0Row?.oauth_connection_id).toBeNull();
+
+      // Disconnect & revoke conn1 -> standalone OAuth remains connected & usable
+      const discRes = await ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/integrations/cloudflare/disconnect', {
+          method: 'POST',
+          headers: {
+            Cookie: `wm_session=${owner.sessionToken}`,
+            'X-CSRF-Token': owner.csrfToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ connectionId: conn1.id }),
+        }),
+        ctx.env
+      );
+      expect(discRes.status).toBe(200);
+      const revRes = await ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/integrations/cloudflare/revoke', {
+          method: 'POST',
+          headers: {
+            Cookie: `wm_session=${owner.sessionToken}`,
+            'X-CSRF-Token': owner.csrfToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ connectionId: conn1.id }),
+        }),
+        ctx.env
+      );
+      expect(revRes.status).toBe(200);
+
+      const afterRevokeRow = await ctx.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+        .bind(standalone0Row!.id)
+        .first<CloudflareAccountRow>();
+      expect(afterRevokeRow?.status).toBe('connected');
+      expect(await resolveAccountToken(ctx.env, afterRevokeRow!)).toMatch(/^cfat_a8_/);
+
+      // Connect new integration conn2, then switch via selectAccounts=1 (/confirm) -> also clears oauth_connection_id
+      const conn2 = await connectIntegration(ctx, owner);
+      await connectStandaloneOAuth(ctx, owner, {
+        selectAccounts: true,
+        targetAccountId: standalone0Row!.id,
+        cfAccountIdToSelect: cfAcctId,
+      });
+      const afterConfirmRow = await ctx.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+        .bind(standalone0Row!.id)
+        .first<CloudflareAccountRow>();
+      expect(afterConfirmRow?.oauth_connection_id).toBeNull();
+
+      // Reconnecting through conn2 restores oauth_connection_id = conn2.id (Test 11)
+      const reconnectedConn = await connectIntegration(ctx, owner, { connectionId: conn2.id });
+      expect(reconnectedConn.id).toBe(conn2.id);
+      const reLinkedRow = await ctx.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+        .bind(standalone0Row!.id)
+        .first<CloudflareAccountRow>();
+      expect(reLinkedRow?.oauth_connection_id).toBe(conn2.id);
+      expect(reLinkedRow?.status).toBe('connected');
+    }
+
+    // C. Defense-in-depth query guards: planted stale oauth_connection_id on api_token & broker rows cannot be disconnected, revoked, or refreshed by integration endpoints
+    {
+      const { ctx } = createOwnershipTestEnv({
+        accounts: [{ id: cfAcctId, name: 'Stale Guard Edge', type: 'standard' }],
+      });
+      const owner = await registerTestUser(ctx.app, ctx.env, { email: 'a8-defense-guards@example.com' });
+      const conn = await connectIntegration(ctx, owner);
+
+      const apiAcctId = crypto.randomUUID();
+      const brokerAcctId = crypto.randomUUID();
+      const nowIso = new Date().toISOString();
+
+      await ctx.env.DB.prepare(
+        `INSERT INTO cloudflare_accounts (
+          id, organization_id, account_name, cf_account_id, auth_type, connection_origin,
+          oauth_connection_id, status, encrypted_api_token, api_token_iv, key_version, created_at, updated_at
+        ) VALUES (?, ?, 'Planted API', ?, 'api_token', 'api_token', ?, 'connected', 'enc', 'iv', 'v1', ?, ?)`
+      )
+        .bind(apiAcctId, owner.user.organizationId, 'c1'.repeat(16), conn.id, nowIso, nowIso)
+        .run();
+
+      await ctx.env.DB.prepare(
+        `INSERT INTO cloudflare_accounts (
+          id, organization_id, account_name, cf_account_id, auth_type, connection_origin,
+          broker_installation_id, oauth_connection_id, status, encrypted_access_token, access_token_iv, key_version, created_at, updated_at
+        ) VALUES (?, ?, 'Planted Broker', ?, 'oauth', 'broker', 'inst_a8_01', ?, 'connected', 'enc', 'iv', 'v1', ?, ?)`
+      )
+        .bind(brokerAcctId, owner.user.organizationId, 'c2'.repeat(16), conn.id, nowIso, nowIso)
+        .run();
+
+      // Refresh, disconnect, revoke on conn must NEVER touch planted API-token or broker accounts
+      const refreshRes = await ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/integrations/cloudflare/refresh', {
+          method: 'POST',
+          headers: {
+            Cookie: `wm_session=${owner.sessionToken}`,
+            'X-CSRF-Token': owner.csrfToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ connectionId: conn.id }),
+        }),
+        ctx.env
+      );
+      expect(refreshRes.status).toBe(200);
+
+      const discRes = await ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/integrations/cloudflare/disconnect', {
+          method: 'POST',
+          headers: {
+            Cookie: `wm_session=${owner.sessionToken}`,
+            'X-CSRF-Token': owner.csrfToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ connectionId: conn.id }),
+        }),
+        ctx.env
+      );
+      expect(discRes.status).toBe(200);
+
+      const revRes = await ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/integrations/cloudflare/revoke', {
+          method: 'POST',
+          headers: {
+            Cookie: `wm_session=${owner.sessionToken}`,
+            'X-CSRF-Token': owner.csrfToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ connectionId: conn.id }),
+        }),
+        ctx.env
+      );
+      expect(revRes.status).toBe(200);
+
+      const plantedApiAfter = await ctx.env.DB.prepare(
+        `SELECT status, encrypted_api_token FROM cloudflare_accounts WHERE id = ?`
+      )
+        .bind(apiAcctId)
+        .first<{ status: string; encrypted_api_token: string | null }>();
+      const plantedBrokerAfter = await ctx.env.DB.prepare(
+        `SELECT status, encrypted_access_token FROM cloudflare_accounts WHERE id = ?`
+      )
+        .bind(brokerAcctId)
+        .first<{ status: string; encrypted_access_token: string | null }>();
+      expect(plantedApiAfter?.status).toBe('connected');
+      expect(plantedApiAfter?.encrypted_api_token).toBe('enc');
+      expect(plantedBrokerAfter?.status).toBe('connected');
+      expect(plantedBrokerAfter?.encrypted_access_token).toBe('enc');
+    }
+  });
+
+  it('Tests 8 & 9: protects distinct integration connections and preserves sibling accounts when one sibling converts auth method or disconnects', async () => {
+    const acctA = 'd1'.repeat(16);
+    const acctB = 'd2'.repeat(16);
+    const acctC = 'd3'.repeat(16);
+
+    const { ctx, state } = createOwnershipTestEnv({
+      accounts: [
+        { id: acctA, name: 'Sibling Alpha', type: 'standard' },
+        { id: acctB, name: 'Sibling Beta', type: 'standard' },
+      ],
+    });
+    const owner = await registerTestUser(ctx.app, ctx.env, { email: 'a8-siblings@example.com' });
+
+    // conn1 covers [acctA, acctB]
+    const conn1 = await connectIntegration(ctx, owner);
+
+    // conn2 (different subject) covers [acctC]
+    state.subjectId = 'cf-sub-a8-2';
+    state.accounts = [{ id: acctC, name: 'Independent Gamma', type: 'standard' }];
+    const conn2 = await connectIntegration(ctx, owner);
+    expect(conn2.id).not.toBe(conn1.id);
+
+    // Convert acctA from conn1 to API token auth
+    const switchRes = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/accounts/token', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${owner.sessionToken}`,
+          'X-CSRF-Token': owner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          cfAccountId: acctA,
+          apiToken: 'cf_sibling_converted_token_123456',
+        }),
+      }),
+      ctx.env
+    );
+    expect(switchRes.status).toBe(201);
+
+    const rowA = await ctx.env.DB.prepare(
+      `SELECT * FROM cloudflare_accounts WHERE organization_id = ? AND cf_account_id = ?`
+    )
+      .bind(owner.user.organizationId, acctA)
+      .first<CloudflareAccountRow>();
+    const rowB = await ctx.env.DB.prepare(
+      `SELECT * FROM cloudflare_accounts WHERE organization_id = ? AND cf_account_id = ?`
+    )
+      .bind(owner.user.organizationId, acctB)
+      .first<CloudflareAccountRow>();
+    const rowC = await ctx.env.DB.prepare(
+      `SELECT * FROM cloudflare_accounts WHERE organization_id = ? AND cf_account_id = ?`
+    )
+      .bind(owner.user.organizationId, acctC)
+      .first<CloudflareAccountRow>();
+
+    expect(rowA?.oauth_connection_id).toBeNull();
+    expect(rowB?.oauth_connection_id).toBe(conn1.id);
+    expect(rowB?.status).toBe('connected');
+    expect(rowC?.oauth_connection_id).toBe(conn2.id);
+    expect(rowC?.status).toBe('connected');
+
+    // Disconnecting converted acctA must NOT disconnect conn1 or sibling acctB
+    const discARes = await ctx.app.fetch(
+      new Request(`https://test.worker-manager.local/api/accounts/${rowA!.id}/disconnect`, {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${owner.sessionToken}`,
+          'X-CSRF-Token': owner.csrfToken,
+        },
+      }),
+      ctx.env
+    );
+    expect(discARes.status).toBe(200);
+
+    const conn1StillUp = await ctx.env.DB.prepare(
+      `SELECT status FROM cloudflare_oauth_connections WHERE id = ?`
+    )
+      .bind(conn1.id)
+      .first<{ status: string }>();
+    const rowBStillUp = await ctx.env.DB.prepare(
+      `SELECT status FROM cloudflare_accounts WHERE id = ?`
+    )
+      .bind(rowB!.id)
+      .first<{ status: string }>();
+    expect(conn1StillUp?.status).toBe('connected');
+    expect(rowBStillUp?.status).toBe('connected');
+
+    // Disconnecting conn1 must NOT affect conn2 or acctC (Test 8)
+    const discConn1Res = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/integrations/cloudflare/disconnect', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${owner.sessionToken}`,
+          'X-CSRF-Token': owner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ connectionId: conn1.id }),
+      }),
+      ctx.env
+    );
+    expect(discConn1Res.status).toBe(200);
+
+    const conn2After = await ctx.env.DB.prepare(
+      `SELECT status FROM cloudflare_oauth_connections WHERE id = ?`
+    )
+      .bind(conn2.id)
+      .first<{ status: string }>();
+    const rowCAfter = await ctx.env.DB.prepare(
+      `SELECT * FROM cloudflare_accounts WHERE id = ?`
+    )
+      .bind(rowC!.id)
+      .first<CloudflareAccountRow>();
+    expect(conn2After?.status).toBe('connected');
+    expect(rowCAfter?.status).toBe('connected');
+    expect(await resolveAccountToken(ctx.env, rowCAfter!)).toMatch(/^cfat_a8_/);
+  });
+
+  it('Tests 10 & 12: rejects cross-org ownership manipulation and prevents failed updates from partially mutating ownership or credentials', async () => {
+    const cfAcctId = 'e8'.repeat(16);
+    const { ctx, state } = createOwnershipTestEnv({
+      accounts: [{ id: cfAcctId, name: 'Org A Protected Edge', type: 'standard' }],
+    });
+    const orgAOwner = await registerTestUser(ctx.app, ctx.env, { email: 'a8-org-a@example.com' });
+    const orgBOwner = await registerTestUser(ctx.app, ctx.env, { email: 'a8-org-b@example.com' });
+
+    const connA = await connectIntegration(ctx, orgAOwner);
+    const acctARow = await ctx.env.DB.prepare(
+      `SELECT * FROM cloudflare_accounts WHERE organization_id = ? AND cf_account_id = ?`
+    )
+      .bind(orgAOwner.user.organizationId, cfAcctId)
+      .first<CloudflareAccountRow>();
+    expect(acctARow?.oauth_connection_id).toBe(connA.id);
+
+    // 1. Cross-org ownership manipulation rejected (Test 10)
+    const crossTargetStart = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/accounts/oauth/start', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${orgBOwner.sessionToken}`,
+          'X-CSRF-Token': orgBOwner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ targetAccountId: acctARow!.id }),
+      }),
+      ctx.env
+    );
+    expect(crossTargetStart.status).toBe(404);
+
+    const crossConnStart = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/integrations/cloudflare/connect?mode=json', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${orgBOwner.sessionToken}`,
+          'X-CSRF-Token': orgBOwner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ connectionId: connA.id }),
+      }),
+      ctx.env
+    );
+    expect(crossConnStart.status).toBe(404);
+
+    const crossPatch = await ctx.app.fetch(
+      new Request(`https://test.worker-manager.local/api/accounts/${acctARow!.id}`, {
+        method: 'PATCH',
+        headers: {
+          Cookie: `wm_session=${orgBOwner.sessionToken}`,
+          'X-CSRF-Token': orgBOwner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ apiToken: 'cf_org_b_hijack_token_123456789' }),
+      }),
+      ctx.env
+    );
+    expect(crossPatch.status).toBe(404);
+
+    // Defense-in-depth: Org B account with manually planted cross-org oauth_connection_id pointing to Org A's connA
+    const crossRowId = crypto.randomUUID();
+    const nowIso = new Date().toISOString();
+    await ctx.env.DB.prepare(
+      `INSERT INTO cloudflare_accounts (
+        id, organization_id, account_name, cf_account_id, auth_type, connection_origin,
+        oauth_connection_id, status, encrypted_access_token, access_token_iv, encrypted_refresh_token, refresh_token_iv,
+        token_expires_at, key_version, created_at, updated_at
+      ) VALUES (?, ?, 'Cross Org Planted', ?, 'oauth', 'direct', ?, 'connected', 'enc', 'iv', 'renc', 'riv', ?, 'v1', ?, ?)`
+    )
+      .bind(
+        crossRowId,
+        orgBOwner.user.organizationId,
+        'e9'.repeat(16),
+        connA.id,
+        new Date(Date.now() + 10_000).toISOString(),
+        nowIso,
+        nowIso
+      )
+      .run();
+
+    const crossRow = await ctx.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+      .bind(crossRowId)
+      .first<CloudflareAccountRow>();
+    await expect(resolveAccountToken(ctx.env, crossRow!)).rejects.toThrow(/missing/i);
+    await expect(performOAuthTokenRefresh(ctx.env, crossRow!)).rejects.toThrow(/missing/i);
+
+    const orgBDtoRes = await ctx.app.fetch(
+      new Request(`https://test.worker-manager.local/api/accounts/${crossRowId}`, {
+        headers: { Cookie: `wm_session=${orgBOwner.sessionToken}` },
+      }),
+      ctx.env
+    );
+    expect(orgBDtoRes.status).toBe(200);
+    const orgBDtoJson = (await orgBDtoRes.json()) as {
+      account: { status: string; hasActivePermissions: boolean; connectionStatus: string | null };
+    };
+    expect(orgBDtoJson.account.status).toBe('error');
+    expect(orgBDtoJson.account.hasActivePermissions).toBe(false);
+    expect(orgBDtoJson.account.connectionStatus).toBe('missing');
+
+    // 2. Failed updates do NOT partially modify account ownership or credentials (Test 12)
+    const snapshot = await ctx.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+      .bind(acctARow!.id)
+      .first<CloudflareAccountRow>();
+
+    // Failed /api/accounts/token
+    const failTokenRes = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/accounts/token', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${orgAOwner.sessionToken}`,
+          'X-CSRF-Token': orgAOwner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          cfAccountId: cfAcctId,
+          apiToken: 'cf_bad_token_123456789012345',
+        }),
+      }),
+      ctx.env
+    );
+    expect(failTokenRes.status).toBe(401);
+
+    // Failed quick-connect replacement apiToken
+    const failQcRes = await ctx.app.fetch(
+      new Request(`https://test.worker-manager.local/api/accounts/${acctARow!.id}/quick-connect`, {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${orgAOwner.sessionToken}`,
+          'X-CSRF-Token': orgAOwner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ apiToken: 'cf_bad_token_123456789012345' }),
+      }),
+      ctx.env
+    );
+    expect(failQcRes.status).toBe(401);
+
+    // Failed PATCH apiToken + isDefault
+    const failPatchRes = await ctx.app.fetch(
+      new Request(`https://test.worker-manager.local/api/accounts/${acctARow!.id}`, {
+        method: 'PATCH',
+        headers: {
+          Cookie: `wm_session=${orgAOwner.sessionToken}`,
+          'X-CSRF-Token': orgAOwner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          apiToken: 'cf_bad_token_123456789012345',
+          isDefault: true,
+        }),
+      }),
+      ctx.env
+    );
+    expect(failPatchRes.status).toBe(401);
+
+    // Failed standalone OAuth downgrade (409)
+    state.scope = 'account-settings.read';
+    const startDowngrade = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/accounts/oauth/start', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${orgAOwner.sessionToken}`,
+          'X-CSRF-Token': orgAOwner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          targetAccountId: acctARow!.id,
+          scopes: ['account-settings.read', 'memberships.read', 'user-details.read', 'workers-scripts.metadata_read'],
+        }),
+      }),
+      ctx.env
+    );
+    const { url: dgUrl } = (await startDowngrade.json()) as { url: string };
+    const dgState = new URL(dgUrl).searchParams.get('state')!;
+    const dgCbRes = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/accounts/oauth/callback?code=dg_code&state=${encodeURIComponent(dgState)}`,
+        { headers: { Cookie: `wm_session=${orgAOwner.sessionToken}` } }
+      ),
+      ctx.env
+    );
+    expect(dgCbRes.status).toBe(409);
+
+    // Failed D1.batch during standalone OAuth callback
+    state.scope = 'account-settings.read memberships.read user-details.read';
+    const startBatchFail = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/accounts/oauth/start', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${orgAOwner.sessionToken}`,
+          'X-CSRF-Token': orgAOwner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ targetAccountId: acctARow!.id }),
+      }),
+      ctx.env
+    );
+    const { url: bfUrl } = (await startBatchFail.json()) as { url: string };
+    const bfState = new URL(bfUrl).searchParams.get('state')!;
+    const realBatch = ctx.env.DB.batch.bind(ctx.env.DB);
+    let failNextBatch = true;
+    ctx.env.DB.batch = (async (stmts: Parameters<typeof realBatch>[0]) => {
+      if (failNextBatch) {
+        failNextBatch = false;
+        throw new Error('Injected D1 batch failure');
+      }
+      return realBatch(stmts);
+    }) as typeof ctx.env.DB.batch;
+    const bfCbRes = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/accounts/oauth/callback?code=bf_code&state=${encodeURIComponent(bfState)}`,
+        { headers: { Cookie: `wm_session=${orgAOwner.sessionToken}` } }
+      ),
+      ctx.env
+    );
+    ctx.env.DB.batch = realBatch;
+    expect(bfCbRes.status).toBe(500);
+
+    const afterFailures = await ctx.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+      .bind(acctARow!.id)
+      .first<CloudflareAccountRow>();
+    expect(afterFailures?.auth_type).toBe(snapshot?.auth_type);
+    expect(afterFailures?.connection_origin).toBe(snapshot?.connection_origin);
+    expect(afterFailures?.oauth_connection_id).toBe(snapshot?.oauth_connection_id);
+    expect(afterFailures?.status).toBe('connected');
+    expect(afterFailures?.is_default).toBe(snapshot?.is_default);
+    expect(afterFailures?.encrypted_access_token).toBe(snapshot?.encrypted_access_token);
+    expect(afterFailures?.encrypted_api_token).toBe(snapshot?.encrypted_api_token);
+  });
+});
+
 
 

@@ -462,7 +462,7 @@ accountRoutes.post('/api/accounts/token', authMiddleware(), requireVerifiedEmail
   const accountName = parsed.data.accountName?.trim() || verification.account.name || cfAccountId;
 
   const existing = await c.env.DB.prepare(
-    `SELECT id FROM cloudflare_accounts WHERE organization_id = ? AND cf_account_id = ?`
+    `SELECT id FROM cloudflare_accounts WHERE organization_id = ? AND LOWER(cf_account_id) = LOWER(?)`
   )
     .bind(auth.organizationId, cfAccountId)
     .first<{ id: string }>();
@@ -485,10 +485,32 @@ accountRoutes.post('/api/accounts/token', authMiddleware(), requireVerifiedEmail
         account_name = ?,
         cf_account_type = ?,
         auth_type = 'api_token',
+        connection_origin = 'api_token',
+        broker_installation_id = NULL,
+        oauth_connection_id = NULL,
+        cloudflare_sub = NULL,
         status = 'connected',
         status_message = 'Verified via Cloudflare API',
         encrypted_api_token = ?,
         api_token_iv = ?,
+        encrypted_access_token = NULL,
+        access_token_iv = NULL,
+        encrypted_refresh_token = NULL,
+        refresh_token_iv = NULL,
+        token_expires_at = NULL,
+        oauth_scopes = NULL,
+        oauth_subject_email = NULL,
+        oauth_redirect_uri = NULL,
+        requested_scopes_json = NULL,
+        granted_scopes_json = NULL,
+        missing_scopes_json = NULL,
+        requested_capabilities_json = NULL,
+        granted_capabilities_json = NULL,
+        scope_grant_status = NULL,
+        authorized_features_json = '[]',
+        upstream_revocation_status = NULL,
+        upstream_revoked_at = NULL,
+        upstream_revocation_error = NULL,
         key_version = ?,
         permissions_json = ?,
         alias = COALESCE(?, alias),
@@ -497,7 +519,7 @@ accountRoutes.post('/api/accounts/token', authMiddleware(), requireVerifiedEmail
         is_default = CASE WHEN ? = 1 THEN 1 ELSE is_default END,
         last_verified_at = ?,
         updated_at = ?
-      WHERE id = ?`
+      WHERE id = ? AND organization_id = ?`
     )
       .bind(
         accountName,
@@ -512,7 +534,8 @@ accountRoutes.post('/api/accounts/token', authMiddleware(), requireVerifiedEmail
         parsed.data.isDefault ? 1 : 0,
         now,
         now,
-        accountId
+        accountId,
+        auth.organizationId
       )
       .run();
   } else {
@@ -520,10 +543,10 @@ accountRoutes.post('/api/accounts/token', authMiddleware(), requireVerifiedEmail
     await c.env.DB.prepare(
       `INSERT INTO cloudflare_accounts (
         id, organization_id, account_name, cf_account_id, cf_account_type,
-        auth_type, status, status_message, encrypted_api_token, api_token_iv,
+        auth_type, connection_origin, status, status_message, encrypted_api_token, api_token_iv,
         key_version, permissions_json, alias, labels_json, account_group, is_default,
         last_verified_at, created_by, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, 'api_token', 'connected', 'Verified via Cloudflare API', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, 'api_token', 'api_token', 'connected', 'Verified via Cloudflare API', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
       .bind(
         accountId,
@@ -611,7 +634,7 @@ accountRoutes.post('/api/accounts/bulk-import', authMiddleware(), requireVerifie
       const now = new Date().toISOString();
       const accountName = item.accountName?.trim() || verification.account.name || cfAccountId;
       const existing = await c.env.DB.prepare(
-        `SELECT id FROM cloudflare_accounts WHERE organization_id = ? AND cf_account_id = ?`
+        `SELECT id FROM cloudflare_accounts WHERE organization_id = ? AND LOWER(cf_account_id) = LOWER(?)`
       )
         .bind(auth.organizationId, cfAccountId)
         .first<{ id: string }>();
@@ -620,12 +643,21 @@ accountRoutes.post('/api/accounts/bulk-import', authMiddleware(), requireVerifie
       if (existing) {
         await c.env.DB.prepare(
           `UPDATE cloudflare_accounts SET
-            account_name = ?, cf_account_type = ?, auth_type = 'api_token', status = 'connected',
-            status_message = 'Verified via bulk import', encrypted_api_token = ?, api_token_iv = ?,
+            account_name = ?, cf_account_type = ?, auth_type = 'api_token',
+            connection_origin = 'api_token', broker_installation_id = NULL, oauth_connection_id = NULL, cloudflare_sub = NULL,
+            status = 'connected', status_message = 'Verified via bulk import',
+            encrypted_api_token = ?, api_token_iv = ?,
+            encrypted_access_token = NULL, access_token_iv = NULL,
+            encrypted_refresh_token = NULL, refresh_token_iv = NULL, token_expires_at = NULL,
+            oauth_scopes = NULL, oauth_subject_email = NULL, oauth_redirect_uri = NULL,
+            requested_scopes_json = NULL, granted_scopes_json = NULL, missing_scopes_json = NULL,
+            requested_capabilities_json = NULL, granted_capabilities_json = NULL, scope_grant_status = NULL,
+            authorized_features_json = '[]',
+            upstream_revocation_status = NULL, upstream_revoked_at = NULL, upstream_revocation_error = NULL,
             key_version = ?, permissions_json = ?,
             alias = COALESCE(?, alias), labels_json = COALESCE(?, labels_json), account_group = COALESCE(?, account_group),
             last_verified_at = ?, updated_at = ?
-          WHERE id = ?`
+          WHERE id = ? AND organization_id = ?`
         )
           .bind(
             accountName,
@@ -639,17 +671,18 @@ accountRoutes.post('/api/accounts/bulk-import', authMiddleware(), requireVerifie
             item.accountGroup?.trim() || null,
             now,
             now,
-            acctId
+            acctId,
+            auth.organizationId
           )
           .run();
       } else {
         await c.env.DB.prepare(
           `INSERT INTO cloudflare_accounts (
             id, organization_id, account_name, cf_account_id, cf_account_type,
-            auth_type, status, status_message, encrypted_api_token, api_token_iv,
+            auth_type, connection_origin, status, status_message, encrypted_api_token, api_token_iv,
             key_version, permissions_json, alias, labels_json, account_group,
             last_verified_at, created_by, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, 'api_token', 'connected', 'Verified via bulk import', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, 'api_token', 'api_token', 'connected', 'Verified via bulk import', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
           .bind(
             acctId,
@@ -907,7 +940,7 @@ async function evaluateOAuthCloudflareAccountScope(params: {
   }
   if (!existingRow) {
     existingRow = await params.env.DB.prepare(
-      `SELECT * FROM cloudflare_accounts WHERE organization_id = ? AND cf_account_id = ?`
+      `SELECT * FROM cloudflare_accounts WHERE organization_id = ? AND LOWER(cf_account_id) = LOWER(?)`
     )
       .bind(params.organizationId, cfAccountId)
       .first<CloudflareAccountRow>();
@@ -1007,6 +1040,11 @@ async function prepareOAuthCloudflareAccountMutation(params: {
                 cf_account_type = ?,
                 auth_type = 'oauth',
                 connection_origin = 'direct',
+                broker_installation_id = NULL,
+                oauth_connection_id = NULL,
+                cloudflare_sub = NULL,
+                encrypted_api_token = NULL,
+                api_token_iv = NULL,
                 status = 'error',
                 status_message = ?,
                 encrypted_access_token = NULL,
@@ -1021,8 +1059,12 @@ async function prepareOAuthCloudflareAccountMutation(params: {
                 missing_scopes_json = ?,
                 scope_grant_status = ?,
                 authorized_features_json = '[]',
+                granted_capabilities_json = '[]',
                 permissions_json = '[]',
                 oauth_subject_email = ?,
+                upstream_revocation_status = NULL,
+                upstream_revoked_at = NULL,
+                upstream_revocation_error = NULL,
                 updated_at = ?
               WHERE id = ? AND organization_id = ?${pendingWhereClause}`
             )
@@ -1168,6 +1210,11 @@ async function prepareOAuthCloudflareAccountMutation(params: {
               cf_account_type = ?,
               auth_type = 'oauth',
               connection_origin = 'direct',
+              broker_installation_id = NULL,
+              oauth_connection_id = NULL,
+              cloudflare_sub = NULL,
+              encrypted_api_token = NULL,
+              api_token_iv = NULL,
               status = ?,
               status_message = ?,
               encrypted_access_token = ?,
@@ -1187,6 +1234,9 @@ async function prepareOAuthCloudflareAccountMutation(params: {
               permission_probe_json = ?,
               last_permission_check_at = ?,
               oauth_subject_email = ?,
+              upstream_revocation_status = NULL,
+              upstream_revoked_at = NULL,
+              upstream_revocation_error = NULL,
               last_verified_at = ?,
               updated_at = ?
             WHERE id = ? AND organization_id = ?${pendingWhereClause}`
@@ -2600,10 +2650,32 @@ accountRoutes.post('/api/accounts/:id/quick-connect', authMiddleware(), requireV
       await c.env.DB.prepare(
         `UPDATE cloudflare_accounts SET
           auth_type = 'api_token',
+          connection_origin = 'api_token',
+          broker_installation_id = NULL,
+          oauth_connection_id = NULL,
+          cloudflare_sub = NULL,
           status = 'connected',
           status_message = 'Re-authenticated via Quick Connect',
           encrypted_api_token = ?,
           api_token_iv = ?,
+          encrypted_access_token = NULL,
+          access_token_iv = NULL,
+          encrypted_refresh_token = NULL,
+          refresh_token_iv = NULL,
+          token_expires_at = NULL,
+          oauth_scopes = NULL,
+          oauth_subject_email = NULL,
+          oauth_redirect_uri = NULL,
+          requested_scopes_json = NULL,
+          granted_scopes_json = NULL,
+          missing_scopes_json = NULL,
+          requested_capabilities_json = NULL,
+          granted_capabilities_json = NULL,
+          scope_grant_status = NULL,
+          authorized_features_json = '[]',
+          upstream_revocation_status = NULL,
+          upstream_revoked_at = NULL,
+          upstream_revocation_error = NULL,
           key_version = ?,
           permissions_json = ?,
           last_verified_at = ?,
@@ -2648,11 +2720,6 @@ accountRoutes.post('/api/accounts/:id/quick-connect', authMiddleware(), requireV
     } catch (err) {
       const msg = redactSecrets(err instanceof Error ? err.message : 'Token verification failed');
       const status = err instanceof CloudflareApiException && err.status >= 400 && err.status < 500 ? err.status : 400;
-      await c.env.DB.prepare(
-        `UPDATE cloudflare_accounts SET status = 'error', status_message = ?, updated_at = ? WHERE id = ? AND organization_id = ?`
-      )
-        .bind(msg, now, row.id, auth.organizationId)
-        .run();
       await recordAuditLog(c.env, {
         organizationId: auth.organizationId,
         actorUserId: auth.userId,
@@ -2667,16 +2734,21 @@ accountRoutes.post('/api/accounts/:id/quick-connect', authMiddleware(), requireV
     }
   }
 
-  // OAuth account: attempt silent refresh token exchange first, then fall back to PKCE re-authorization URL
-  if (row.auth_type === 'oauth') {
+  // OAuth account (direct/integration): attempt silent refresh token exchange first, then fall back to PKCE re-authorization URL
+  if (row.auth_type === 'oauth' && row.connection_origin !== 'broker') {
+    const activeIntegrationConnId = row.oauth_connection_id ?? null;
+    let verifiedIntegrationConnId: string | null = null;
     let linkedConnectionStatus: string | null = null;
-    if (row.oauth_connection_id) {
+    if (activeIntegrationConnId) {
       const linkedConn = await c.env.DB.prepare(
         `SELECT status FROM cloudflare_oauth_connections WHERE id = ? AND organization_id = ?`
       )
-        .bind(row.oauth_connection_id, auth.organizationId)
+        .bind(activeIntegrationConnId, auth.organizationId)
         .first<{ status: string }>();
       linkedConnectionStatus = linkedConn?.status ?? null;
+      if (linkedConn) {
+        verifiedIntegrationConnId = activeIntegrationConnId;
+      }
     }
 
     const isRevokedOrDisconnected =
@@ -2696,6 +2768,7 @@ accountRoutes.post('/api/accounts/:id/quick-connect', authMiddleware(), requireV
 
     if (
       !isRevokedOrDisconnected &&
+      (!activeIntegrationConnId || verifiedIntegrationConnId) &&
       oauthConfigured &&
       clientId &&
       row.encrypted_refresh_token &&
@@ -2720,7 +2793,7 @@ accountRoutes.post('/api/accounts/:id/quick-connect', authMiddleware(), requireV
              WHERE id = ? AND organization_id = ? AND status != 'disconnected'`
           ).bind(msg, now, row.id, auth.organizationId),
         ];
-        if (row.oauth_connection_id) {
+        if (verifiedIntegrationConnId) {
           errBatch.push(
             c.env.DB.prepare(
               `UPDATE cloudflare_oauth_connections
@@ -2728,7 +2801,7 @@ accountRoutes.post('/api/accounts/:id/quick-connect', authMiddleware(), requireV
                    status_message = ?,
                    updated_at = ?
                WHERE id = ? AND organization_id = ? AND status NOT IN ('revoked', 'disconnected')`
-            ).bind(msg, now, row.oauth_connection_id, auth.organizationId)
+            ).bind(msg, now, verifiedIntegrationConnId, auth.organizationId)
           );
         }
         await c.env.DB.batch(errBatch).catch(() => undefined);
@@ -2753,7 +2826,7 @@ accountRoutes.post('/api/accounts/:id/quick-connect', authMiddleware(), requireV
           });
           // Preserve previously stored encrypted credentials & expiry; never persist rejected replacement tokens.
           const failBatch: D1PreparedStatementLike[] = [
-            row.oauth_connection_id
+            verifiedIntegrationConnId
               ? c.env.DB.prepare(
                   `UPDATE cloudflare_accounts SET
                     status = 'error',
@@ -2766,14 +2839,16 @@ accountRoutes.post('/api/accounts/:id/quick-connect', authMiddleware(), requireV
                     authorized_features_json = '[]',
                     permissions_json = '[]',
                     updated_at = ?
-                  WHERE oauth_connection_id = ? AND organization_id = ? AND status != 'disconnected'`
+                  WHERE oauth_connection_id = ? AND organization_id = ?
+                    AND auth_type = 'oauth' AND COALESCE(connection_origin, 'direct') != 'broker'
+                    AND status != 'disconnected'`
                 ).bind(
                   errorMessage,
                   JSON.stringify(scopeResolution.requestedScopes),
                   JSON.stringify(scopeResolution.missingRequestedScopes),
                   scopeResolution.scopeGrantStatus,
                   now,
-                  row.oauth_connection_id,
+                  verifiedIntegrationConnId,
                   auth.organizationId
                 )
               : c.env.DB.prepare(
@@ -2799,7 +2874,7 @@ accountRoutes.post('/api/accounts/:id/quick-connect', authMiddleware(), requireV
                   auth.organizationId
                 ),
           ];
-          if (row.oauth_connection_id) {
+          if (verifiedIntegrationConnId) {
             failBatch.push(
               c.env.DB.prepare(
                 `UPDATE cloudflare_oauth_connections SET
@@ -2813,7 +2888,7 @@ accountRoutes.post('/api/accounts/:id/quick-connect', authMiddleware(), requireV
                 errorMessage,
                 JSON.stringify(scopeResolution.requestedScopes),
                 now,
-                row.oauth_connection_id,
+                verifiedIntegrationConnId,
                 auth.organizationId
               )
             );
@@ -2904,7 +2979,7 @@ accountRoutes.post('/api/accounts/:id/quick-connect', authMiddleware(), requireV
           });
 
           const successBatch: D1PreparedStatementLike[] = [
-            row.oauth_connection_id
+            verifiedIntegrationConnId
               ? c.env.DB.prepare(
                   `UPDATE cloudflare_accounts SET
                     encrypted_access_token = ?,
@@ -2924,7 +2999,9 @@ accountRoutes.post('/api/accounts/:id/quick-connect', authMiddleware(), requireV
                     status_message = ?,
                     last_verified_at = ?,
                     updated_at = ?
-                  WHERE oauth_connection_id = ? AND organization_id = ? AND status != 'disconnected'`
+                  WHERE oauth_connection_id = ? AND organization_id = ?
+                    AND auth_type = 'oauth' AND COALESCE(connection_origin, 'direct') != 'broker'
+                    AND status != 'disconnected'`
                 ).bind(
                   encAccess.ciphertext,
                   encAccess.iv,
@@ -2942,7 +3019,7 @@ accountRoutes.post('/api/accounts/:id/quick-connect', authMiddleware(), requireV
                   refreshStatusMessage,
                   now,
                   now,
-                  row.oauth_connection_id,
+                  verifiedIntegrationConnId,
                   auth.organizationId
                 )
               : c.env.DB.prepare(
@@ -2987,7 +3064,7 @@ accountRoutes.post('/api/accounts/:id/quick-connect', authMiddleware(), requireV
                 ),
           ];
 
-          if (row.oauth_connection_id) {
+          if (verifiedIntegrationConnId) {
             successBatch.push(
               c.env.DB.prepare(
                 `UPDATE cloudflare_oauth_connections SET
@@ -3016,7 +3093,7 @@ accountRoutes.post('/api/accounts/:id/quick-connect', authMiddleware(), requireV
                 refreshStatusMessage,
                 now,
                 now,
-                row.oauth_connection_id,
+                verifiedIntegrationConnId,
                 auth.organizationId
               )
             );
@@ -3243,44 +3320,91 @@ accountRoutes.patch('/api/accounts/:id', authMiddleware(), requireVerifiedEmail(
 
   const now = new Date().toISOString();
 
+  let verifiedTokenEnc: {
+    ciphertext: string;
+    iv: string;
+    keyVersion: string;
+    permissions: string[];
+  } | null = null;
+  if (parsed.data.apiToken) {
+    const cf = new CloudflareApiClient({ fetchFn: c.env.fetchImpl });
+    let verification;
+    try {
+      verification = await cf.verifyTokenAndAccount(parsed.data.apiToken, row.cf_account_id);
+    } catch (err) {
+      const message = redactSecrets(err instanceof Error ? err.message : 'Token verification failed');
+      const status =
+        err instanceof CloudflareApiException && err.status >= 400 && err.status < 500
+          ? err.status
+          : 400;
+      return c.json({ error: message }, status as 400 | 401 | 403 | 409);
+    }
+    const enc = await encryptSecret(
+      parsed.data.apiToken,
+      getEncryptionKey(c.env),
+      c.env.ENCRYPTION_KEY_VERSION || 'v1'
+    );
+    verifiedTokenEnc = {
+      ciphertext: enc.ciphertext,
+      iv: enc.iv,
+      keyVersion: enc.keyVersion,
+      permissions: verification.permissions,
+    };
+  }
+
   if (parsed.data.isDefault === true) {
     await c.env.DB.prepare(`UPDATE cloudflare_accounts SET is_default = 0 WHERE organization_id = ?`)
       .bind(auth.organizationId)
       .run();
   }
 
-  if (parsed.data.apiToken) {
-    const cf = new CloudflareApiClient({ fetchFn: c.env.fetchImpl });
-    const verification = await cf.verifyTokenAndAccount(parsed.data.apiToken, row.cf_account_id);
-    const enc = await encryptSecret(
-      parsed.data.apiToken,
-      getEncryptionKey(c.env),
-      c.env.ENCRYPTION_KEY_VERSION || 'v1'
-    );
-
+  if (verifiedTokenEnc) {
     await c.env.DB.prepare(
       `UPDATE cloudflare_accounts SET
         account_name = COALESCE(?, account_name),
         auth_type = 'api_token',
+        connection_origin = 'api_token',
+        broker_installation_id = NULL,
+        oauth_connection_id = NULL,
+        cloudflare_sub = NULL,
         status = 'connected',
         status_message = 'API token rotated and verified',
         encrypted_api_token = ?,
         api_token_iv = ?,
+        encrypted_access_token = NULL,
+        access_token_iv = NULL,
+        encrypted_refresh_token = NULL,
+        refresh_token_iv = NULL,
+        token_expires_at = NULL,
+        oauth_scopes = NULL,
+        oauth_subject_email = NULL,
+        oauth_redirect_uri = NULL,
+        requested_scopes_json = NULL,
+        granted_scopes_json = NULL,
+        missing_scopes_json = NULL,
+        requested_capabilities_json = NULL,
+        granted_capabilities_json = NULL,
+        scope_grant_status = NULL,
+        authorized_features_json = '[]',
+        upstream_revocation_status = NULL,
+        upstream_revoked_at = NULL,
+        upstream_revocation_error = NULL,
         key_version = ?,
         permissions_json = ?,
         last_verified_at = ?,
         updated_at = ?
-      WHERE id = ?`
+      WHERE id = ? AND organization_id = ?`
     )
       .bind(
         parsed.data.accountName?.trim() ?? null,
-        enc.ciphertext,
-        enc.iv,
-        enc.keyVersion,
-        JSON.stringify(verification.permissions),
+        verifiedTokenEnc.ciphertext,
+        verifiedTokenEnc.iv,
+        verifiedTokenEnc.keyVersion,
+        JSON.stringify(verifiedTokenEnc.permissions),
         now,
         now,
-        row.id
+        row.id,
+        auth.organizationId
       )
       .run();
   }
@@ -3428,11 +3552,18 @@ accountRoutes.post('/api/accounts/:id/disconnect', authMiddleware(), requireVeri
   let upstreamRevokedAt: string | null = null;
   let upstreamError: string | null = null;
 
+  const isDirectIntegrationOAuth =
+    row.auth_type === 'oauth' &&
+    row.connection_origin !== 'broker' &&
+    Boolean(row.oauth_connection_id);
+
   let activeSiblingCount = 0;
-  if (row.oauth_connection_id) {
+  if (isDirectIntegrationOAuth && row.oauth_connection_id) {
     const sibRow = await c.env.DB.prepare(
       `SELECT COUNT(*) AS cnt FROM cloudflare_accounts
-       WHERE organization_id = ? AND oauth_connection_id = ? AND id != ? AND status != 'disconnected'`
+       WHERE organization_id = ? AND oauth_connection_id = ? AND id != ?
+         AND auth_type = 'oauth' AND COALESCE(connection_origin, 'direct') != 'broker'
+         AND status != 'disconnected'`
     )
       .bind(auth.organizationId, row.oauth_connection_id, row.id)
       .first<{ cnt: number }>();
@@ -3507,6 +3638,7 @@ accountRoutes.post('/api/accounts/:id/disconnect', authMiddleware(), requireVeri
       `UPDATE cloudflare_accounts SET
         status = 'disconnected',
         status_message = 'Disconnected by user',
+        oauth_connection_id = CASE WHEN auth_type = 'oauth' AND COALESCE(connection_origin, 'direct') != 'broker' THEN oauth_connection_id ELSE NULL END,
         encrypted_api_token = NULL,
         api_token_iv = NULL,
         encrypted_access_token = NULL,
@@ -3525,7 +3657,7 @@ accountRoutes.post('/api/accounts/:id/disconnect', authMiddleware(), requireVeri
     ).bind(upstreamStatus, upstreamRevokedAt, upstreamError, now, row.id, auth.organizationId),
   ];
 
-  if (row.oauth_connection_id && activeSiblingCount === 0) {
+  if (isDirectIntegrationOAuth && row.oauth_connection_id && activeSiblingCount === 0) {
     disconnectBatch.push(
       c.env.DB.prepare(
         `UPDATE cloudflare_oauth_connections SET

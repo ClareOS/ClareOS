@@ -429,7 +429,10 @@ async function fetchLinkedAccountScopeMetaMap(
     .prepare(
       `SELECT id, cf_account_id, oauth_connection_id, status, scope_grant_status, granted_scopes_json, missing_scopes_json, token_expires_at, updated_at
        FROM cloudflare_accounts
-       WHERE organization_id = ? AND oauth_connection_id IN (${placeholders})
+       WHERE organization_id = ?
+         AND oauth_connection_id IN (${placeholders})
+         AND auth_type = 'oauth'
+         AND COALESCE(connection_origin, 'direct') != 'broker'
        ORDER BY updated_at DESC`
     )
     .bind(organizationId, ...uniqueIds)
@@ -1895,7 +1898,7 @@ async function handleIntegrationCallback(c: Context<{ Bindings: WorkerEnv; Varia
 
       for (const acct of authorizedAccountSummaries) {
         const existingAcct = await c.env.DB.prepare(
-          `SELECT id FROM cloudflare_accounts WHERE organization_id = ? AND cf_account_id = ?`
+          `SELECT id FROM cloudflare_accounts WHERE organization_id = ? AND LOWER(cf_account_id) = LOWER(?)`
         )
           .bind(consumedRow.organization_id, acct.id)
           .first<{ id: string }>();
@@ -1907,8 +1910,13 @@ async function handleIntegrationCallback(c: Context<{ Bindings: WorkerEnv; Varia
                 account_name = ?,
                 cf_account_type = ?,
                 auth_type = 'oauth',
+                connection_origin = 'direct',
+                broker_installation_id = NULL,
+                cloudflare_sub = ?,
                 status = 'error',
                 status_message = ?,
+                encrypted_api_token = NULL,
+                api_token_iv = NULL,
                 encrypted_access_token = NULL,
                 access_token_iv = NULL,
                 encrypted_refresh_token = NULL,
@@ -1924,11 +1932,15 @@ async function handleIntegrationCallback(c: Context<{ Bindings: WorkerEnv; Varia
                 scope_grant_status = ?,
                 authorized_features_json = '[]',
                 permissions_json = '[]',
+                upstream_revocation_status = NULL,
+                upstream_revoked_at = NULL,
+                upstream_revocation_error = NULL,
                 updated_at = ?
               WHERE id = ? AND organization_id = ?`
             ).bind(
               acct.name,
               acct.type,
+              userInfo.sub ?? null,
               errorMessage,
               userInfo.email ?? null,
               consumedRow.redirect_uri,
@@ -2132,14 +2144,16 @@ async function handleIntegrationCallback(c: Context<{ Bindings: WorkerEnv; Varia
 
     // Reconcile cloudflare_accounts linked to this connection: disconnect any previously linked account no longer consented
     const previouslyLinked = await c.env.DB.prepare(
-      `SELECT id, cf_account_id FROM cloudflare_accounts WHERE organization_id = ? AND oauth_connection_id = ?`
+      `SELECT id, cf_account_id FROM cloudflare_accounts
+       WHERE organization_id = ? AND oauth_connection_id = ?
+         AND auth_type = 'oauth' AND COALESCE(connection_origin, 'direct') != 'broker'`
     )
       .bind(consumedRow.organization_id, connectionId)
       .all<{ id: string; cf_account_id: string }>();
 
-    const grantedIdSet = new Set(authorizedAccountIds);
+    const grantedIdSet = new Set(authorizedAccountIds.map((id) => id.toLowerCase()));
     for (const prev of previouslyLinked.results) {
-      if (!grantedIdSet.has(prev.cf_account_id)) {
+      if (!grantedIdSet.has(prev.cf_account_id.toLowerCase())) {
         batchStatements.push(
           c.env.DB.prepare(
             `UPDATE cloudflare_accounts SET
@@ -2150,8 +2164,9 @@ async function handleIntegrationCallback(c: Context<{ Bindings: WorkerEnv; Varia
               encrypted_refresh_token = NULL,
               refresh_token_iv = NULL,
               updated_at = ?
-            WHERE id = ? AND organization_id = ?`
-          ).bind(syncTimestamp, prev.id, consumedRow.organization_id)
+            WHERE id = ? AND organization_id = ? AND oauth_connection_id = ?
+              AND auth_type = 'oauth' AND COALESCE(connection_origin, 'direct') != 'broker'`
+          ).bind(syncTimestamp, prev.id, consumedRow.organization_id, connectionId)
         );
       }
     }
@@ -2159,7 +2174,7 @@ async function handleIntegrationCallback(c: Context<{ Bindings: WorkerEnv; Varia
     // Upsert ONLY explicitly authorized Cloudflare accounts atomically in the same batch
     for (const acct of authorizedAccountSummaries) {
       const existingAcct = await c.env.DB.prepare(
-        `SELECT id FROM cloudflare_accounts WHERE organization_id = ? AND cf_account_id = ?`
+        `SELECT id FROM cloudflare_accounts WHERE organization_id = ? AND LOWER(cf_account_id) = LOWER(?)`
       )
         .bind(consumedRow.organization_id, acct.id)
         .first<{ id: string }>();
@@ -2172,8 +2187,13 @@ async function handleIntegrationCallback(c: Context<{ Bindings: WorkerEnv; Varia
               account_name = ?,
               cf_account_type = ?,
               auth_type = 'oauth',
+              connection_origin = 'direct',
+              broker_installation_id = NULL,
+              cloudflare_sub = ?,
               status = 'connected',
               status_message = ?,
+              encrypted_api_token = NULL,
+              api_token_iv = NULL,
               encrypted_access_token = ?,
               access_token_iv = ?,
               encrypted_refresh_token = COALESCE(?, encrypted_refresh_token),
@@ -2190,6 +2210,9 @@ async function handleIntegrationCallback(c: Context<{ Bindings: WorkerEnv; Varia
               scope_grant_status = ?,
               authorized_features_json = ?,
               permissions_json = ?,
+              upstream_revocation_status = NULL,
+              upstream_revoked_at = NULL,
+              upstream_revocation_error = NULL,
               last_verified_at = ?,
               last_synced_at = ?,
               updated_at = ?
@@ -2197,6 +2220,7 @@ async function handleIntegrationCallback(c: Context<{ Bindings: WorkerEnv; Varia
           ).bind(
             acct.name,
             acct.type,
+            userInfo.sub ?? null,
             connectionStatusMessage,
             encAccess.ciphertext,
             encAccess.iv,
@@ -2362,6 +2386,8 @@ cloudflareIntegrationsRoutes.get(
       {
         id: string;
         cf_account_id: string;
+        auth_type: string;
+        connection_origin: string | null;
         oauth_connection_id: string | null;
         status: string;
         token_expires_at: string | null;
@@ -2373,7 +2399,7 @@ cloudflareIntegrationsRoutes.get(
     if (allAuthorizedCfIds.length > 0) {
       const cfPlaceholders = allAuthorizedCfIds.map(() => '?').join(', ');
       const acctRows = await c.env.DB.prepare(
-        `SELECT id, cf_account_id, oauth_connection_id, status, token_expires_at,
+        `SELECT id, cf_account_id, auth_type, connection_origin, oauth_connection_id, status, token_expires_at,
                 scope_grant_status, granted_scopes_json, missing_scopes_json
          FROM cloudflare_accounts
          WHERE organization_id = ? AND LOWER(cf_account_id) IN (${cfPlaceholders})`
@@ -2382,6 +2408,8 @@ cloudflareIntegrationsRoutes.get(
         .all<{
           id: string;
           cf_account_id: string;
+          auth_type: string;
+          connection_origin: string | null;
           oauth_connection_id: string | null;
           status: string;
           token_expires_at: string | null;
@@ -2399,8 +2427,13 @@ cloudflareIntegrationsRoutes.get(
       .flatMap((conn) =>
         conn.authorizedAccounts.flatMap((acct) => {
           const acctRow = acctRowByCfId.get(acct.id.toLowerCase()) ?? null;
-          // If this cf_account_id is owned by another connection or detached (NULL), do not emit it under this connection.
-          if (acctRow && acctRow.oauth_connection_id !== conn.id) {
+          // If this cf_account_id is owned by another connection, detached (NULL), or switched to API token / broker, do not emit it under this connection.
+          if (
+            acctRow &&
+            (acctRow.oauth_connection_id !== conn.id ||
+              acctRow.auth_type !== 'oauth' ||
+              acctRow.connection_origin === 'broker')
+          ) {
             return [];
           }
           const acctExpired = Boolean(
@@ -2632,7 +2665,9 @@ cloudflareIntegrationsRoutes.post(
           c.env.DB.prepare(
             `UPDATE cloudflare_accounts
              SET status = 'expired', status_message = ?, updated_at = ?
-             WHERE oauth_connection_id = ? AND organization_id = ? AND status != 'disconnected'`
+             WHERE oauth_connection_id = ? AND organization_id = ?
+               AND auth_type = 'oauth' AND COALESCE(connection_origin, 'direct') != 'broker'
+               AND status != 'disconnected'`
           ).bind(msg, nowIso, conn.id, auth.organizationId)
         );
       }
@@ -2711,7 +2746,9 @@ cloudflareIntegrationsRoutes.post(
               authorized_features_json = '[]',
               permissions_json = '[]',
               updated_at = ?
-            WHERE oauth_connection_id = ? AND organization_id = ? AND status != 'disconnected'`
+            WHERE oauth_connection_id = ? AND organization_id = ?
+              AND auth_type = 'oauth' AND COALESCE(connection_origin, 'direct') != 'broker'
+              AND status != 'disconnected'`
           ).bind(
             refreshStatusMessage,
             JSON.stringify(scopeResolution.requestedScopes),
@@ -2841,7 +2878,9 @@ cloudflareIntegrationsRoutes.post(
             permissions_json = ?,
             last_verified_at = ?,
             updated_at = ?
-          WHERE oauth_connection_id = ? AND organization_id = ? AND status != 'disconnected'`
+          WHERE oauth_connection_id = ? AND organization_id = ?
+            AND auth_type = 'oauth' AND COALESCE(connection_origin, 'direct') != 'broker'
+            AND status != 'disconnected'`
         ).bind(
           refreshStatusMessage,
           encAccess.ciphertext,
@@ -2962,7 +3001,8 @@ cloudflareIntegrationsRoutes.post(
           granted_capabilities_json = '[]',
           permissions_json = '[]',
           updated_at = ?
-        WHERE oauth_connection_id = ? AND organization_id = ?`
+        WHERE oauth_connection_id = ? AND organization_id = ?
+          AND auth_type = 'oauth' AND COALESCE(connection_origin, 'direct') != 'broker'`
       ).bind(nowIso, conn.id, auth.organizationId),
     ]);
 
@@ -3093,7 +3133,8 @@ cloudflareIntegrationsRoutes.post(
           granted_capabilities_json = '[]',
           permissions_json = '[]',
           updated_at = ?
-        WHERE oauth_connection_id = ? AND organization_id = ?`
+        WHERE oauth_connection_id = ? AND organization_id = ?
+          AND auth_type = 'oauth' AND COALESCE(connection_origin, 'direct') != 'broker'`
       ).bind(nowIso, conn.id, auth.organizationId),
     ]);
 

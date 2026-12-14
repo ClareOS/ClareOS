@@ -115,7 +115,7 @@ async function verifyBrokerAccountInstallationActive(
   return resolved;
 }
 
-async function performOAuthTokenRefresh(
+export async function performOAuthTokenRefresh(
   env: WorkerEnv,
   account: CloudflareAccountRow
 ): Promise<string> {
@@ -128,6 +128,26 @@ async function performOAuthTokenRefresh(
       .bind('OAuth token expired and no refresh token is available. Reauthorization required.', new Date().toISOString(), account.id)
       .run();
     throw new Error('OAuth access token expired. Reauthorization required.');
+  }
+
+  let verifiedConnectionId: string | null = null;
+  if (
+    account.auth_type === 'oauth' &&
+    account.connection_origin !== 'broker' &&
+    account.oauth_connection_id
+  ) {
+    const connRow = await env.DB.prepare(
+      `SELECT id, status FROM cloudflare_oauth_connections WHERE id = ? AND organization_id = ?`
+    )
+      .bind(account.oauth_connection_id, account.organization_id)
+      .first<{ id: string; status: string }>();
+    if (!connRow) {
+      throw new Error('Linked Cloudflare OAuth connection record is missing. Reauthorization required.');
+    }
+    if (connRow.status === 'revoked' || connRow.status === 'disconnected') {
+      throw new Error(`Cloudflare OAuth connection is ${connRow.status}. Reauthorization required.`);
+    }
+    verifiedConnectionId = connRow.id;
   }
 
   const refreshToken = await decryptSecretWithEnv(account.encrypted_refresh_token, account.refresh_token_iv, env);
@@ -186,6 +206,7 @@ async function performOAuthTokenRefresh(
 
     await env.DB.prepare(
       `UPDATE cloudflare_accounts SET
+        oauth_connection_id = NULL,
         encrypted_access_token = ?,
         access_token_iv = ?,
         encrypted_refresh_token = COALESCE(?, encrypted_refresh_token),
@@ -195,7 +216,7 @@ async function performOAuthTokenRefresh(
         status = 'connected',
         status_message = 'OAuth token refreshed',
         updated_at = ?
-      WHERE id = ? AND status != 'disconnected'`
+      WHERE id = ? AND organization_id = ? AND connection_origin = 'broker' AND status != 'disconnected'`
     )
       .bind(
         encAccess.ciphertext,
@@ -205,38 +226,10 @@ async function performOAuthTokenRefresh(
         newExpiresAt,
         grantedScopesJson,
         nowIso,
-        account.id
+        account.id,
+        account.organization_id
       )
       .run();
-
-    if (account.oauth_connection_id) {
-      await env.DB.prepare(
-        `UPDATE cloudflare_oauth_connections SET
-          encrypted_access_token = ?,
-          access_token_iv = ?,
-          encrypted_refresh_token = COALESCE(?, encrypted_refresh_token),
-          refresh_token_iv = COALESCE(?, refresh_token_iv),
-          token_expires_at = ?,
-          status = 'connected',
-          status_message = 'OAuth token refreshed',
-          last_refreshed_at = ?,
-          updated_at = ?
-        WHERE id = ? AND organization_id = ?`
-      )
-        .bind(
-          encAccess.ciphertext,
-          encAccess.iv,
-          encRefresh?.ciphertext ?? null,
-          encRefresh?.iv ?? null,
-          newExpiresAt,
-          nowIso,
-          nowIso,
-          account.oauth_connection_id,
-          account.organization_id
-        )
-        .run()
-        .catch(() => undefined);
-    }
 
     return nextAccessToken;
   }
@@ -259,11 +252,11 @@ async function performOAuthTokenRefresh(
         `UPDATE cloudflare_accounts SET status = 'expired', status_message = ?, updated_at = ? WHERE id = ? AND organization_id = ? AND status != 'disconnected'`
       ).bind(msg, nowIso, account.id, account.organization_id),
     ];
-    if (account.oauth_connection_id) {
+    if (verifiedConnectionId) {
       errStmts.push(
         env.DB.prepare(
           `UPDATE cloudflare_oauth_connections SET status = 'expired', status_message = ?, updated_at = ? WHERE id = ? AND organization_id = ? AND status NOT IN ('revoked', 'disconnected')`
-        ).bind(msg, nowIso, account.oauth_connection_id, account.organization_id)
+        ).bind(msg, nowIso, verifiedConnectionId, account.organization_id)
       );
     }
     await env.DB.batch(errStmts).catch(() => undefined);
@@ -289,7 +282,7 @@ async function performOAuthTokenRefresh(
     const errorMessage = formatCloudflareScopeStatusMessage(scopeResolution, 1, { isRefresh: true });
     // Preserve previously stored encrypted credentials & expiry; never persist rejected replacement tokens.
     const failStmts: D1PreparedStatementLike[] = [
-      account.oauth_connection_id
+      verifiedConnectionId
         ? env.DB.prepare(
             `UPDATE cloudflare_accounts SET
               status = 'error',
@@ -302,14 +295,16 @@ async function performOAuthTokenRefresh(
               authorized_features_json = '[]',
               permissions_json = '[]',
               updated_at = ?
-            WHERE oauth_connection_id = ? AND organization_id = ? AND status != 'disconnected'`
+            WHERE oauth_connection_id = ? AND organization_id = ?
+              AND auth_type = 'oauth' AND COALESCE(connection_origin, 'direct') != 'broker'
+              AND status != 'disconnected'`
           ).bind(
             errorMessage,
             JSON.stringify(scopeResolution.requestedScopes),
             JSON.stringify(scopeResolution.missingRequestedScopes),
             scopeResolution.scopeGrantStatus,
             nowIso,
-            account.oauth_connection_id,
+            verifiedConnectionId,
             account.organization_id
           )
         : env.DB.prepare(
@@ -336,7 +331,7 @@ async function performOAuthTokenRefresh(
           ),
     ];
 
-    if (account.oauth_connection_id) {
+    if (verifiedConnectionId) {
       failStmts.push(
         env.DB.prepare(
           `UPDATE cloudflare_oauth_connections SET
@@ -350,7 +345,7 @@ async function performOAuthTokenRefresh(
           errorMessage,
           JSON.stringify(scopeResolution.requestedScopes),
           nowIso,
-          account.oauth_connection_id,
+          verifiedConnectionId,
           account.organization_id
         )
       );
@@ -362,8 +357,8 @@ async function performOAuthTokenRefresh(
       organizationId: account.organization_id,
       actorUserId: account.created_by ?? undefined,
       action: 'cloudflare_integration.refresh_scope_failed',
-      resourceType: account.oauth_connection_id ? 'cloudflare_oauth_connection' : 'cloudflare_account',
-      resourceId: account.oauth_connection_id || account.id,
+      resourceType: verifiedConnectionId ? 'cloudflare_oauth_connection' : 'cloudflare_account',
+      resourceId: verifiedConnectionId || account.id,
       status: 'failure',
       details: {
         accountId: account.id,
@@ -395,7 +390,7 @@ async function performOAuthTokenRefresh(
   });
 
   const successStmts: D1PreparedStatementLike[] = [
-    account.oauth_connection_id
+    verifiedConnectionId
       ? env.DB.prepare(
           `UPDATE cloudflare_accounts SET
             encrypted_access_token = ?,
@@ -414,7 +409,9 @@ async function performOAuthTokenRefresh(
             status = 'connected',
             status_message = ?,
             updated_at = ?
-          WHERE oauth_connection_id = ? AND organization_id = ? AND status != 'disconnected'`
+          WHERE oauth_connection_id = ? AND organization_id = ?
+            AND auth_type = 'oauth' AND COALESCE(connection_origin, 'direct') != 'broker'
+            AND status != 'disconnected'`
         ).bind(
           encAccess.ciphertext,
           encAccess.iv,
@@ -431,7 +428,7 @@ async function performOAuthTokenRefresh(
           JSON.stringify(scopeResolution.effectiveGrantedScopes),
           refreshStatusMessage,
           nowIso,
-          account.oauth_connection_id,
+          verifiedConnectionId,
           account.organization_id
         )
       : env.DB.prepare(
@@ -474,7 +471,7 @@ async function performOAuthTokenRefresh(
         ),
   ];
 
-  if (account.oauth_connection_id) {
+  if (verifiedConnectionId) {
     successStmts.push(
       env.DB.prepare(
         `UPDATE cloudflare_oauth_connections SET
@@ -503,7 +500,7 @@ async function performOAuthTokenRefresh(
         refreshStatusMessage,
         nowIso,
         nowIso,
-        account.oauth_connection_id,
+        verifiedConnectionId,
         account.organization_id
       )
     );
@@ -515,8 +512,8 @@ async function performOAuthTokenRefresh(
     organizationId: account.organization_id,
     actorUserId: account.created_by ?? undefined,
     action: 'cloudflare_integration.refreshed',
-    resourceType: account.oauth_connection_id ? 'cloudflare_oauth_connection' : 'cloudflare_account',
-    resourceId: account.oauth_connection_id || account.id,
+    resourceType: verifiedConnectionId ? 'cloudflare_oauth_connection' : 'cloudflare_account',
+    resourceId: verifiedConnectionId || account.id,
     status: 'success',
     details: {
       accountId: account.id,
@@ -571,7 +568,11 @@ export async function resolveAccountToken(
     await verifyBrokerAccountInstallationActive(env, account);
   }
 
-  if (account.oauth_connection_id) {
+  if (
+    account.auth_type === 'oauth' &&
+    account.connection_origin !== 'broker' &&
+    account.oauth_connection_id
+  ) {
     const conn = await env.DB.prepare(
       `SELECT status, authorized_account_ids_json, token_expires_at
        FROM cloudflare_oauth_connections WHERE id = ? AND organization_id = ?`
@@ -661,19 +662,28 @@ export async function sanitizeAccountsForClient(
   organizationId: string,
   rows: readonly CloudflareAccountRow[]
 ) {
-  const connIdsPresent = rows.some(
-    (r) => typeof r.oauth_connection_id === 'string' && r.oauth_connection_id.trim().length > 0
+  const isDirectOAuthRow = (r: Pick<CloudflareAccountRow, 'auth_type' | 'connection_origin'>) =>
+    r.auth_type === 'oauth' && r.connection_origin !== 'broker';
+  const directRowsWithConn = rows.filter(
+    (r) =>
+      isDirectOAuthRow(r) &&
+      typeof r.oauth_connection_id === 'string' &&
+      r.oauth_connection_id.trim().length > 0
   );
-  if (!connIdsPresent) {
+  if (directRowsWithConn.length === 0) {
     return rows.map((r) => sanitizeAccountForClient(r));
   }
-  const connMap = await fetchLinkedOAuthConnectionsMap(db, organizationId, rows);
-  return rows.map((r) =>
-    sanitizeAccountForClient(r, {
-      linkedConnection: r.oauth_connection_id ? (connMap.get(r.oauth_connection_id) ?? null) : null,
-      connectionLookupPerformed: Boolean(r.oauth_connection_id),
-    })
-  );
+  const connMap = await fetchLinkedOAuthConnectionsMap(db, organizationId, directRowsWithConn);
+  return rows.map((r) => {
+    const useLinkedConn =
+      isDirectOAuthRow(r) &&
+      typeof r.oauth_connection_id === 'string' &&
+      r.oauth_connection_id.trim().length > 0;
+    return sanitizeAccountForClient(r, {
+      linkedConnection: useLinkedConn && r.oauth_connection_id ? (connMap.get(r.oauth_connection_id) ?? null) : null,
+      connectionLookupPerformed: useLinkedConn,
+    });
+  });
 }
 
 export async function sanitizeSingleAccountForClient(
@@ -731,8 +741,11 @@ export function sanitizeAccountForClient(
 
   const isOAuth = row.auth_type === 'oauth';
   const isDirectOAuth = isOAuth && row.connection_origin !== 'broker';
-  const hasLinkedConnectionRef =
-    typeof row.oauth_connection_id === 'string' && row.oauth_connection_id.trim().length > 0;
+  const hasLinkedConnectionRef = Boolean(
+    isDirectOAuth &&
+      typeof row.oauth_connection_id === 'string' &&
+      row.oauth_connection_id.trim().length > 0
+  );
   const linkedConn = options?.linkedConnection ?? null;
   const linkedConnectionMissing = Boolean(
     hasLinkedConnectionRef && options?.connectionLookupPerformed && !linkedConn
@@ -888,7 +901,7 @@ export function sanitizeAccountForClient(
     connectionOrigin: row.connection_origin ?? (row.auth_type === 'api_token' ? 'api_token' : 'direct'),
     brokerInstallationId: row.broker_installation_id ?? null,
     cloudflareSub: row.cloudflare_sub ?? null,
-    connectionId: row.oauth_connection_id ?? null,
+    connectionId: isDirectOAuth ? (row.oauth_connection_id ?? null) : null,
     connectionStatus,
     status: effectiveStatus,
     statusMessage: row.status_message,
