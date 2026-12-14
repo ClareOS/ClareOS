@@ -13,6 +13,12 @@ function computeS256Challenge(verifier: string): string {
     .replace(/=+$/g, '');
 }
 
+function extractTxCookie(res: Response): string {
+  const setCookie = res.headers.get('set-cookie') || '';
+  const match = setCookie.match(/clareos_cf_oauth_tx=([^;]+)/);
+  return match ? match[1] : '';
+}
+
 async function addOrgMember(
   ctx: ReturnType<typeof createTestEnv>,
   organizationId: string,
@@ -155,11 +161,21 @@ describe('Cloudflare OAuth 2.0 + PKCE Account Integration', () => {
     const codeChallenge = authUrl.searchParams.get('code_challenge')!;
     expect(state.length).toBeGreaterThanOrEqual(32);
     expect(codeChallenge.length).toBeGreaterThanOrEqual(32);
+    const txSetCookie = redirectConnectRes.headers.get('set-cookie') || '';
+    expect(txSetCookie).toContain('clareos_cf_oauth_tx=');
+    expect(txSetCookie).toContain('HttpOnly');
+    expect(txSetCookie).toContain('Secure');
+    expect(txSetCookie).toContain('SameSite=Lax');
+    expect(txSetCookie).toContain('Path=/api/integrations/cloudflare/callback');
+    expect(txSetCookie).not.toMatch(/;\s*Domain=/i);
+    const txCookie = extractTxCookie(redirectConnectRes);
+    expect(txCookie).toBeTruthy();
 
-    // Execute callback (also supports trailing slash)
+    // Execute callback (also supports trailing slash) with browser-bound transaction cookie
     const cbRes = await ctx.app.fetch(
       new Request(
-        `https://test.worker-manager.local/api/integrations/cloudflare/callback/?code=cf_auth_code_1&state=${encodeURIComponent(state)}`
+        `https://test.worker-manager.local/api/integrations/cloudflare/callback/?code=cf_auth_code_1&state=${encodeURIComponent(state)}`,
+        { headers: { Cookie: `clareos_cf_oauth_tx=${txCookie}` } }
       ),
       ctx.env
     );
@@ -295,11 +311,13 @@ describe('Cloudflare OAuth 2.0 + PKCE Account Integration', () => {
       }),
       ctx.env
     );
+    const txCookie2 = extractTxCookie(connectRes2);
     const state2 = new URL(((await connectRes2.json()) as { url: string }).url).searchParams.get('state')!;
 
     const firstUse = await ctx.app.fetch(
       new Request(
-        `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=c2&state=${encodeURIComponent(state2)}`
+        `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=c2&state=${encodeURIComponent(state2)}`,
+        { headers: { Cookie: `clareos_cf_oauth_tx=${txCookie2}` } }
       ),
       ctx.env
     );
@@ -307,7 +325,8 @@ describe('Cloudflare OAuth 2.0 + PKCE Account Integration', () => {
 
     const replayUse = await ctx.app.fetch(
       new Request(
-        `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=c2&state=${encodeURIComponent(state2)}`
+        `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=c2&state=${encodeURIComponent(state2)}`,
+        { headers: { Cookie: `clareos_cf_oauth_tx=${txCookie2}` } }
       ),
       ctx.env
     );
@@ -358,10 +377,12 @@ describe('Cloudflare OAuth 2.0 + PKCE Account Integration', () => {
       }),
       ctx.env
     );
+    const zeroTxCookie = extractTxCookie(startZero);
     const zeroState = new URL(((await startZero.json()) as { url: string }).url).searchParams.get('state')!;
     const zeroCb = await ctx.app.fetch(
       new Request(
-        `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=czero&state=${encodeURIComponent(zeroState)}`
+        `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=czero&state=${encodeURIComponent(zeroState)}`,
+        { headers: { Cookie: `clareos_cf_oauth_tx=${zeroTxCookie}` } }
       ),
       ctx.env
     );
@@ -383,10 +404,12 @@ describe('Cloudflare OAuth 2.0 + PKCE Account Integration', () => {
       }),
       ctx.env
     );
+    const multiTxCookie = extractTxCookie(startMulti);
     const multiState = new URL(((await startMulti.json()) as { url: string }).url).searchParams.get('state')!;
     const multiCb = await ctx.app.fetch(
       new Request(
-        `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=cmulti&state=${encodeURIComponent(multiState)}`
+        `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=cmulti&state=${encodeURIComponent(multiState)}`,
+        { headers: { Cookie: `clareos_cf_oauth_tx=${multiTxCookie}` } }
       ),
       ctx.env
     );
@@ -470,10 +493,12 @@ describe('Cloudflare OAuth 2.0 + PKCE Account Integration', () => {
       }),
       ctx.env
     );
+    const startTxCookie = extractTxCookie(startRes);
     const state = new URL(((await startRes.json()) as { url: string }).url).searchParams.get('state')!;
     await ctx.app.fetch(
       new Request(
-        `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=ciso&state=${encodeURIComponent(state)}`
+        `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=ciso&state=${encodeURIComponent(state)}`,
+        { headers: { Cookie: `clareos_cf_oauth_tx=${startTxCookie}` } }
       ),
       ctx.env
     );
@@ -649,13 +674,15 @@ describe('Cloudflare OAuth 2.0 + PKCE Account Integration', () => {
       ),
       ctx.env
     );
+    const connectTxCookie = extractTxCookie(connectRes);
     const connectJson = (await connectRes.json()) as { url: string; scopes: string };
     expect(connectJson.scopes).toBe('account-settings.read memberships.read user-details.read');
     const state = new URL(connectJson.url).searchParams.get('state')!;
 
     await ctx.app.fetch(
       new Request(
-        `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=clife&state=${encodeURIComponent(state)}`
+        `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=clife&state=${encodeURIComponent(state)}`,
+        { headers: { Cookie: `clareos_cf_oauth_tx=${connectTxCookie}` } }
       ),
       ctx.env
     );
@@ -749,10 +776,12 @@ describe('Cloudflare OAuth 2.0 + PKCE Account Integration', () => {
       ),
       ctx.env
     );
+    const reTxCookie = extractTxCookie(reconnectRes);
     const reState = new URL(((await reconnectRes.json()) as { url: string }).url).searchParams.get('state')!;
     await ctx.app.fetch(
       new Request(
-        `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=creconn&state=${encodeURIComponent(reState)}`
+        `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=creconn&state=${encodeURIComponent(reState)}`,
+        { headers: { Cookie: `clareos_cf_oauth_tx=${reTxCookie}` } }
       ),
       ctx.env
     );
@@ -1003,5 +1032,310 @@ describe('Cloudflare OAuth 2.0 + PKCE Account Integration', () => {
       .bind(sha256Hex(stateRevoke))
       .first<{ consumed_at: string | null }>();
     expect(stateAfterRevoke?.consumed_at).toBeNull();
+  });
+
+  it('Phase 1E: enforces browser-bound transaction cookie on cookie-less callbacks, rejects forged/mismatched/expired/invalid-session attempts without burning state, and enforces concurrency + verifier/IV cleanup', async () => {
+    const acctId = '9'.repeat(32);
+    let tokenExchanges = 0;
+
+    const ctx = createTestEnv(async (input, init) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (u === 'https://dash.cloudflare.com/oauth2/token') {
+        tokenExchanges++;
+        const params = new URLSearchParams(String(init?.body || ''));
+        expect(params.get('code_verifier')).toBeTruthy();
+        return new Response(
+          JSON.stringify({
+            access_token: 'cfat_1e_access_' + tokenExchanges,
+            refresh_token: 'cfrt_1e_refresh_' + tokenExchanges,
+            expires_in: 3600,
+            scope: 'account-settings.read memberships.read user-details.read',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (u === 'https://dash.cloudflare.com/oauth2/userinfo') {
+        return new Response(JSON.stringify({ sub: 'sub-1e', email: '1e@example.com' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (u.includes('/client/v4/accounts')) {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            result: [{ id: acctId, name: 'Phase 1E Edge', type: 'standard' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 200 });
+    });
+    cleanups.push(ctx.cleanup);
+    delete ctx.env.CLOUDFLARE_OAUTH_CLIENT_SECRET;
+
+    const owner = await registerTestUser(ctx.app, ctx.env, { email: 'phase1e-owner@example.com', organizationName: 'Org 1E A' });
+    const otherUser = await registerTestUser(ctx.app, ctx.env, { email: 'phase1e-other@example.com', organizationName: 'Org 1E B' });
+
+    // Create a second org for owner to verify cross-organization protection
+    const secondOrgId = crypto.randomUUID();
+    const nowIso = new Date().toISOString();
+    await ctx.env.DB.prepare(
+      `INSERT INTO organizations (id, name, slug, owner_user_id, created_at, updated_at) VALUES (?, 'Org 1E Second', ?, ?, ?, ?)`
+    )
+      .bind(secondOrgId, `org-1e-${secondOrgId.slice(0, 6)}`, owner.user.id, nowIso, nowIso)
+      .run();
+    await ctx.env.DB.prepare(
+      `INSERT INTO organization_members (id, organization_id, user_id, role, custom_permissions_json, created_at, updated_at)
+       VALUES (?, ?, ?, 'org_admin', '{}', ?, ?)`
+    )
+      .bind(crypto.randomUUID(), secondOrgId, owner.user.id, nowIso, nowIso)
+      .run();
+
+    const startState = async (sessionCookie: string) => {
+      const res = await ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/integrations/cloudflare/connect?mode=json', {
+          headers: { Cookie: `wm_session=${sessionCookie}` },
+        }),
+        ctx.env
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { url: string };
+      return {
+        state: new URL(body.url).searchParams.get('state')!,
+        txCookie: extractTxCookie(res),
+        setCookieHeader: res.headers.get('set-cookie') || '',
+      };
+    };
+
+    const readState = async (state: string) =>
+      ctx.env.DB.prepare(
+        `SELECT id, consumed_at, code_verifier_encrypted, code_verifier_iv FROM oauth_states WHERE state_hash = ?`
+      )
+        .bind(sha256Hex(state))
+        .first<{ id: string; consumed_at: string | null; code_verifier_encrypted: string; code_verifier_iv: string }>();
+
+    // Flow A (owner in Org A) & Flow B (otherUser in Org B)
+    const flowA = await startState(owner.sessionToken);
+    const flowB = await startState(otherUser.sessionToken);
+
+    // Check cookie security properties (HttpOnly, Secure on HTTPS, SameSite=Lax, narrow Path, Max-Age=600, no Domain)
+    expect(flowA.setCookieHeader).toContain('clareos_cf_oauth_tx=');
+    expect(flowA.setCookieHeader).toContain('HttpOnly');
+    expect(flowA.setCookieHeader).toContain('Secure');
+    expect(flowA.setCookieHeader).toContain('SameSite=Lax');
+    expect(flowA.setCookieHeader).toContain('Path=/api/integrations/cloudflare/callback');
+    expect(flowA.setCookieHeader).toContain('Max-Age=600');
+    expect(flowA.setCookieHeader).not.toMatch(/;\s*Domain=/i);
+
+    // 3. Cookie-less callback WITHOUT browser proof is rejected and state stays unconsumed
+    const noProofRes = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=c_noproof&state=${encodeURIComponent(flowA.state)}`
+      ),
+      ctx.env
+    );
+    expect(noProofRes.status).toBe(403);
+    expect((await readState(flowA.state))?.consumed_at).toBeNull();
+
+    // 4. Cookie-less callback with malformed/tampered browser proof is rejected and state stays unconsumed
+    for (const badCookie of [
+      'not-a-valid-token',
+      `${flowA.txCookie.slice(0, -2)}00`,
+      `tamperednonce.${Date.now() + 60000}.${'a'.repeat(64)}`,
+    ]) {
+      const badRes = await ctx.app.fetch(
+        new Request(
+          `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=c_bad&state=${encodeURIComponent(flowA.state)}`,
+          { headers: { Cookie: `clareos_cf_oauth_tx=${badCookie}` } }
+        ),
+        ctx.env
+      );
+      expect(badRes.status).toBe(403);
+      expect((await readState(flowA.state))?.consumed_at).toBeNull();
+    }
+
+    // 5 & 10. Browser proof from another OAuth state / another user is rejected without burning flowA state
+    const crossStateRes = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=c_cross&state=${encodeURIComponent(flowA.state)}`,
+        { headers: { Cookie: `clareos_cf_oauth_tx=${flowB.txCookie}` } }
+      ),
+      ctx.env
+    );
+    expect(crossStateRes.status).toBe(403);
+    expect((await readState(flowA.state))?.consumed_at).toBeNull();
+
+    // Cross-user authenticated callback is rejected without burning flowA state
+    const crossUserSessionRes = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=c_cross_u&state=${encodeURIComponent(flowA.state)}`,
+        { headers: { Cookie: `wm_session=${otherUser.sessionToken}; clareos_cf_oauth_tx=${flowA.txCookie}` } }
+      ),
+      ctx.env
+    );
+    expect(crossUserSessionRes.status).toBe(403);
+    expect((await readState(flowA.state))?.consumed_at).toBeNull();
+
+    // 12. Invalid session cookie does NOT silently downgrade to cookie-less mode even when valid browser proof cookie is present!
+    const invalidSessionWithValidTxRes = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=c_downgrade&state=${encodeURIComponent(flowA.state)}`,
+        { headers: { Cookie: `wm_session=invalid_revoked_session_token; clareos_cf_oauth_tx=${flowA.txCookie}` } }
+      ),
+      ctx.env
+    );
+    expect(invalidSessionWithValidTxRes.status).toBe(403);
+    expect((await readState(flowA.state))?.consumed_at).toBeNull();
+
+    // MFA-unverified session cookie also MUST NOT downgrade to cookie-less mode
+    const mfaFlow = await startState(owner.sessionToken);
+    await ctx.env.DB.prepare(`UPDATE users SET mfa_enabled = 1 WHERE id = ?`).bind(owner.user.id).run();
+    await ctx.env.DB.prepare(`UPDATE sessions SET mfa_verified = 0 WHERE user_id = ?`).bind(owner.user.id).run();
+    const unverifiedMfaRes = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=c_mfa&state=${encodeURIComponent(mfaFlow.state)}`,
+        { headers: { Cookie: `wm_session=${owner.sessionToken}; clareos_cf_oauth_tx=${mfaFlow.txCookie}` } }
+      ),
+      ctx.env
+    );
+    expect(unverifiedMfaRes.status).toBe(403);
+    expect((await readState(mfaFlow.state))?.consumed_at).toBeNull();
+    // Restore MFA verified for owner
+    await ctx.env.DB.prepare(`UPDATE sessions SET mfa_verified = 1 WHERE user_id = ?`).bind(owner.user.id).run();
+    await ctx.env.DB.prepare(`UPDATE users SET mfa_enabled = 0 WHERE id = ?`).bind(owner.user.id).run();
+
+    // 11. Cross-organization state cannot be completed
+    const switchOrgRes = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/auth/switch-organization', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${owner.sessionToken}`,
+          'X-CSRF-Token': owner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ organizationId: secondOrgId }),
+      }),
+      ctx.env
+    );
+    expect(switchOrgRes.status).toBe(200);
+    const secondOrgSessionToken = extractSessionCookie(switchOrgRes) || owner.sessionToken;
+    const secondOrgCsrf = ((await switchOrgRes.json()) as { csrfToken: string }).csrfToken;
+    const crossOrgRes = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=c_org&state=${encodeURIComponent(flowA.state)}`,
+        { headers: { Cookie: `wm_session=${secondOrgSessionToken}` } }
+      ),
+      ctx.env
+    );
+    expect(crossOrgRes.status).toBe(403);
+    expect((await readState(flowA.state))?.consumed_at).toBeNull();
+
+    // Switch back to original org
+    const switchBackRes = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/auth/switch-organization', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${secondOrgSessionToken}`,
+          'X-CSRF-Token': secondOrgCsrf,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ organizationId: owner.user.organizationId }),
+      }),
+      ctx.env
+    );
+    expect(switchBackRes.status).toBe(200);
+    const restoredOwnerSession = extractSessionCookie(switchBackRes) || secondOrgSessionToken;
+
+    // 6. Expired browser proof is rejected even if oauth_states.expires_at is still in the future
+    const expProofFlow = await startState(restoredOwnerSession);
+    const futureIso = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+    await ctx.env.DB.prepare(`UPDATE oauth_states SET expires_at = ? WHERE state_hash = ?`)
+      .bind(futureIso, sha256Hex(expProofFlow.state))
+      .run();
+    const origDateNow = Date.now;
+    try {
+      Date.now = () => origDateNow() + 15 * 60 * 1000; // past the 10-minute cookie proof lifetime, before DB +60m expiry
+      const expiredProofRes = await ctx.app.fetch(
+        new Request(
+          `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=c_exp_proof&state=${encodeURIComponent(expProofFlow.state)}`,
+          { headers: { Cookie: `clareos_cf_oauth_tx=${expProofFlow.txCookie}` } }
+        ),
+        ctx.env
+      );
+      expect(expiredProofRes.status).toBe(403);
+      expect((await readState(expProofFlow.state))?.consumed_at).toBeNull();
+    } finally {
+      Date.now = origDateNow;
+    }
+
+    // 9. Concurrent duplicate cookie-less callbacks result in strictly ONE success and ONE rejection
+    const [race1, race2] = await Promise.all([
+      ctx.app.fetch(
+        new Request(
+          `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=c_race&state=${encodeURIComponent(flowA.state)}`,
+          { headers: { Cookie: `clareos_cf_oauth_tx=${flowA.txCookie}` } }
+        ),
+        ctx.env
+      ),
+      ctx.app.fetch(
+        new Request(
+          `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=c_race&state=${encodeURIComponent(flowA.state)}`,
+          { headers: { Cookie: `clareos_cf_oauth_tx=${flowA.txCookie}` } }
+        ),
+        ctx.env
+      ),
+    ]);
+    const raceStatuses = [race1.status, race2.status].sort((a, b) => a - b);
+    expect(raceStatuses).toEqual([200, 400]);
+    expect(tokenExchanges).toBe(1);
+
+    const winnerRes = race1.status === 200 ? race1 : race2;
+    expect(winnerRes.headers.get('set-cookie') || '').toContain('clareos_cf_oauth_tx=;');
+
+    // Verify PKCE verifier AND IV are scrubbed cleanly after consumption
+    const consumedStateA = await readState(flowA.state);
+    expect(consumedStateA?.consumed_at).toBeTruthy();
+    expect(consumedStateA?.code_verifier_encrypted).toBe('[CONSUMED]');
+    expect(consumedStateA?.code_verifier_iv).toBe('');
+
+    // Replaying the same consumed state even with the valid transaction cookie MUST fail and not exchange tokens again
+    const replayRes = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=c_replay&state=${encodeURIComponent(flowA.state)}`,
+        { headers: { Cookie: `clareos_cf_oauth_tx=${flowA.txCookie}` } }
+      ),
+      ctx.env
+    );
+    expect(replayRes.status).toBe(400);
+    expect(tokenExchanges).toBe(1);
+
+    // 1. Valid authenticated callback succeeds (with wm_session, without needing clareos_cf_oauth_tx)
+    const authOnlyRes = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=c_auth_ok&state=${encodeURIComponent(mfaFlow.state)}`,
+        { headers: { Cookie: `wm_session=${restoredOwnerSession}` } }
+      ),
+      ctx.env
+    );
+    expect(authOnlyRes.status).toBe(200);
+    expect(tokenExchanges).toBe(2);
+
+    const consumedAuthState = await readState(mfaFlow.state);
+    expect(consumedAuthState?.code_verifier_encrypted).toBe('[CONSUMED]');
+    expect(consumedAuthState?.code_verifier_iv).toBe('');
+
+    // Verify audit logs never store raw cookies, nonces, OAuth states, codes, or tokens
+    const auditRows = await ctx.env.DB.prepare(`SELECT action, details_json FROM audit_logs`).all<{
+      action: string;
+      details_json: string | null;
+    }>();
+    const auditBlob = JSON.stringify(auditRows.results);
+    expect(auditBlob).not.toContain(flowA.txCookie);
+    expect(auditBlob).not.toContain(flowA.txCookie.split('.')[0]);
+    expect(auditBlob).not.toContain(flowA.state);
+    expect(auditBlob).not.toContain('c_race');
+    expect(auditBlob).not.toContain('cfat_1e_access_1');
+    expect(auditBlob).not.toContain('cfrt_1e_refresh_1');
   });
 });

@@ -284,4 +284,110 @@ describe('F-01 Encryption Key Management & Rotation Adversarial Suite', () => {
     const tamperedIv = enc.iv.slice(0, -2) + (enc.iv.endsWith('AA') ? 'BB' : 'AA');
     await expect(decryptSecret(enc.ciphertext, tamperedIv, key1)).rejects.toThrow();
   });
+
+  it('Phase 1E: safely skips/normalizes consumed oauth_states rows (new and legacy non-empty IV) while rotating valid unconsumed states and rejecting invalid records', async () => {
+    const ctx = createTestEnv();
+    cleanups.push(ctx.cleanup);
+
+    const now = new Date().toISOString();
+    const future = new Date(Date.now() + 600_000).toISOString();
+    const orgId = generateUuid();
+    const userId = generateUuid();
+
+    await ctx.db
+      .prepare(`INSERT INTO users (id, email, full_name, password_hash, created_at, updated_at) VALUES (?, 'enc-oauth@example.com', 'Enc User', 'hash', ?, ?)`)
+      .bind(userId, now, now)
+      .run();
+    await ctx.db
+      .prepare(`INSERT INTO organizations (id, name, slug, owner_user_id, created_at, updated_at) VALUES (?, 'Enc Org', 'enc-org', ?, ?, ?)`)
+      .bind(orgId, userId, now, now)
+      .run();
+
+    // 1. Newly consumed oauth_states row (both code_verifier_encrypted='[CONSUMED]' and code_verifier_iv='')
+    await ctx.db
+      .prepare(
+        `INSERT INTO oauth_states (id, organization_id, user_id, state_hash, code_verifier_encrypted, code_verifier_iv, redirect_uri, scopes, expires_at, consumed_at, created_at, flow_source)
+         VALUES ('os-consumed-clean', ?, ?, 'hash-clean', '[CONSUMED]', '', 'https://app.local/cb', 'account-settings.read', ?, ?, ?, 'integrations')`
+      )
+      .bind(orgId, userId, future, now, now)
+      .run();
+
+    // 2. Legacy pre-1E consumed row (code_verifier_encrypted='[CONSUMED]' WITH non-empty code_verifier_iv)
+    await ctx.db
+      .prepare(
+        `INSERT INTO oauth_states (id, organization_id, user_id, state_hash, code_verifier_encrypted, code_verifier_iv, redirect_uri, scopes, expires_at, consumed_at, created_at, flow_source)
+         VALUES ('os-consumed-legacy-iv', ?, ?, 'hash-legacy', '[CONSUMED]', 'legacyNonEmptyIv1234', 'https://app.local/cb', 'account-settings.read', ?, ?, ?, 'integrations')`
+      )
+      .bind(orgId, userId, future, now, now)
+      .run();
+
+    // 3. Valid unconsumed encrypted oauth_states row under key v1
+    const oldKey = ctx.env.ENCRYPTION_KEY!;
+    const encVerifier = await encryptSecret('pkce-verifier-secret-unconsumed', oldKey, 'v1');
+    await ctx.db
+      .prepare(
+        `INSERT INTO oauth_states (id, organization_id, user_id, state_hash, code_verifier_encrypted, code_verifier_iv, redirect_uri, scopes, expires_at, consumed_at, created_at, flow_source)
+         VALUES ('os-unconsumed-valid', ?, ?, 'hash-unconsumed', ?, ?, 'https://app.local/cb', 'account-settings.read', ?, NULL, ?, 'integrations')`
+      )
+      .bind(orgId, userId, encVerifier.ciphertext, encVerifier.iv, future, now)
+      .run();
+
+    // Verify readability passes (consumed rows skipped, unconsumed row checked & readable)
+    const verifyBefore = await verifyAllEncryptedSecrets(ctx.env);
+    expect(verifyBefore.ok).toBe(true);
+    expect(verifyBefore.checkedCount).toBe(1);
+    expect(verifyBefore.failedRecords).toHaveLength(0);
+
+    // Rotate to new v2 key -> unconsumed row rotates cleanly, legacy consumed row skips decryption and normalizes IV to ''
+    const rotatedKey = Buffer.from(randomBytes(32)).toString('base64');
+    const rotationEnv = {
+      ...ctx.env,
+      ENCRYPTION_KEY: rotatedKey,
+      ENCRYPTION_KEY_VERSION: 'v2',
+      ENCRYPTION_KEY_PREVIOUS: `v1:${oldKey}`,
+    };
+
+    const rotation = await rotateAllEncryptedSecrets(rotationEnv, { targetVersion: 'v2' });
+    expect(rotation.failed).toHaveLength(0);
+    expect(rotation.rotated).toBe(1);
+
+    const legacyAfterRotation = await ctx.db
+      .prepare(`SELECT code_verifier_encrypted, code_verifier_iv FROM oauth_states WHERE id = 'os-consumed-legacy-iv'`)
+      .first<{ code_verifier_encrypted: string; code_verifier_iv: string }>();
+    expect(legacyAfterRotation?.code_verifier_encrypted).toBe('[CONSUMED]');
+    expect(legacyAfterRotation?.code_verifier_iv).toBe('');
+
+    const unconsumedAfterRotation = await ctx.db
+      .prepare(`SELECT code_verifier_encrypted, code_verifier_iv FROM oauth_states WHERE id = 'os-unconsumed-valid'`)
+      .first<{ code_verifier_encrypted: string; code_verifier_iv: string }>();
+    expect(unconsumedAfterRotation?.code_verifier_encrypted.startsWith('v2:v2:')).toBe(true);
+
+    const cutoverEnv = { ...rotationEnv, ENCRYPTION_KEY_PREVIOUS: undefined };
+    const verifyAfter = await verifyAllEncryptedSecrets(cutoverEnv);
+    expect(verifyAfter.ok).toBe(true);
+    expect(verifyAfter.checkedCount).toBe(1);
+    expect(
+      await decryptSecretWithEnv(
+        unconsumedAfterRotation!.code_verifier_encrypted,
+        unconsumedAfterRotation!.code_verifier_iv,
+        cutoverEnv
+      )
+    ).toBe('pkce-verifier-secret-unconsumed');
+
+    // 4. Invalid / unconsumed corrupted records MUST still fail verification & rotation!
+    await ctx.db
+      .prepare(
+        `INSERT INTO oauth_states (id, organization_id, user_id, state_hash, code_verifier_encrypted, code_verifier_iv, redirect_uri, scopes, expires_at, consumed_at, created_at, flow_source)
+         VALUES ('os-unconsumed-corrupted', ?, ?, 'hash-corrupt', '[CONSUMED]', 'stillHasIv', 'https://app.local/cb', 'account-settings.read', ?, NULL, ?, 'integrations')`
+      )
+      .bind(orgId, userId, future, now)
+      .run();
+
+    const verifyCorrupt = await verifyAllEncryptedSecrets(cutoverEnv);
+    expect(verifyCorrupt.ok).toBe(false);
+    expect(verifyCorrupt.failedRecords.some((r) => r.table === 'oauth_states' && r.id === 'os-unconsumed-corrupted')).toBe(true);
+
+    const rotateCorrupt = await rotateAllEncryptedSecrets(cutoverEnv, { targetVersion: 'v2' });
+    expect(rotateCorrupt.failed.some((r) => r.table === 'oauth_states' && r.id === 'os-unconsumed-corrupted')).toBe(true);
+  });
 });

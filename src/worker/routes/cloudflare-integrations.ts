@@ -1,5 +1,5 @@
 import { Hono, type Context } from 'hono';
-import { getCookie } from 'hono/cookie';
+import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { z } from 'zod';
 import {
   CLOUDFLARE_OAUTH_FEATURES,
@@ -28,7 +28,16 @@ import {
   CloudflareApiClient,
   CloudflareApiException,
 } from '../cloudflare-api';
-import { sha256Hex, redactSecrets, generateUuid, generateSecureToken, generatePkcePair, encryptSecret } from '../crypto';
+import {
+  sha256Hex,
+  redactSecrets,
+  generateUuid,
+  generateSecureToken,
+  generatePkcePair,
+  encryptSecret,
+  hmacSha256Hex,
+  verifyHmacSha256Hex,
+} from '../crypto';
 import { ensureD1SchemaBootstrapped } from '../d1-bootstrap';
 import {
   SESSION_COOKIE_NAME,
@@ -36,6 +45,7 @@ import {
   checkRateLimit,
   decryptSecretWithEnv,
   getClientIp,
+  getDecryptionKeyEntries,
   getEncryptionKey,
   isProductionRuntime,
   recordAuditLog,
@@ -44,12 +54,154 @@ import {
   resolveSessionAuthContext,
 } from '../security';
 import { setNoncedHtmlSecurityHeaders } from '../security-headers';
-import { getAllowedHosts, isHostAllowed, resolveCanonicalAppBaseUrl } from '../trusted-proxy';
+import { getAllowedHosts, isHostAllowed, resolveCanonicalAppBaseUrl, resolveRequestTransport } from '../trusted-proxy';
 import { hasPermission, type AppVariables, type WorkerEnv } from '../types';
 
 const cloudflareIntegrationsRoutes = new Hono<{ Bindings: WorkerEnv; Variables: AppVariables }>();
 
 export const CLOUDFLARE_INTEGRATIONS_CALLBACK_PATH = '/api/integrations/cloudflare/callback';
+export const CLOUDFLARE_OAUTH_TX_COOKIE_NAME = 'clareos_cf_oauth_tx';
+const CLOUDFLARE_OAUTH_TX_TTL_SECONDS = 10 * 60;
+const CLOUDFLARE_OAUTH_TX_NONCE_RE = /^[A-Za-z0-9_-]{32,128}$/;
+const CLOUDFLARE_OAUTH_TX_MAC_RE = /^[a-f0-9]{64}$/;
+
+function getOAuthTransactionBindingKeys(env: WorkerEnv): string[] {
+  const sessionSecret = (
+    env.SESSION_SECRET ||
+    (typeof process !== 'undefined' ? process.env?.SESSION_SECRET : undefined) ||
+    ''
+  ).trim();
+  const encEntries = getDecryptionKeyEntries(env);
+  return encEntries.map((entry) =>
+    sha256Hex(`clareos:cf-oauth-tx-binding:v1:${sessionSecret}:${entry.key}`)
+  );
+}
+
+function buildOAuthTransactionCanonicalMessage(params: {
+  stateId: string;
+  stateHash: string;
+  userId: string;
+  organizationId: string;
+  expiresAtMs: number;
+  nonce: string;
+}): string {
+  return [
+    'clareos-cf-oauth-tx-v1',
+    params.stateId,
+    params.stateHash,
+    params.userId,
+    params.organizationId,
+    String(params.expiresAtMs),
+    params.nonce,
+  ].join('|');
+}
+
+async function createOAuthTransactionProofToken(
+  env: WorkerEnv,
+  params: {
+    stateId: string;
+    stateHash: string;
+    userId: string;
+    organizationId: string;
+    expiresAtMs: number;
+  }
+): Promise<string> {
+  const nonce = generateSecureToken(32);
+  const keys = getOAuthTransactionBindingKeys(env);
+  const message = buildOAuthTransactionCanonicalMessage({ ...params, nonce });
+  const macHex = await hmacSha256Hex(keys[0], message);
+  return `${nonce}.${params.expiresAtMs}.${macHex}`;
+}
+
+async function verifyOAuthTransactionProofToken(
+  env: WorkerEnv,
+  rawCookie: string | undefined,
+  expected: {
+    stateId: string;
+    stateHash: string;
+    userId: string;
+    organizationId: string;
+    stateExpiresAtIso: string;
+  }
+): Promise<{ valid: true } | { valid: false; reason: string }> {
+  if (!rawCookie) {
+    return { valid: false, reason: 'missing_browser_binding_cookie' };
+  }
+  const parts = rawCookie.split('.');
+  if (parts.length !== 3) {
+    return { valid: false, reason: 'malformed_browser_binding_cookie' };
+  }
+  const [nonce, expiresRaw, macHex] = parts;
+  if (
+    !CLOUDFLARE_OAUTH_TX_NONCE_RE.test(nonce) ||
+    !/^\d{10,16}$/.test(expiresRaw) ||
+    !CLOUDFLARE_OAUTH_TX_MAC_RE.test(macHex)
+  ) {
+    return { valid: false, reason: 'malformed_browser_binding_cookie' };
+  }
+
+  const proofExpiresAtMs = Number(expiresRaw);
+  const stateExpiresAtMs = new Date(expected.stateExpiresAtIso).getTime();
+  if (!Number.isSafeInteger(proofExpiresAtMs) || !Number.isFinite(stateExpiresAtMs)) {
+    return { valid: false, reason: 'invalid_browser_binding_expiry' };
+  }
+  if (proofExpiresAtMs <= Date.now()) {
+    return { valid: false, reason: 'expired_browser_binding_cookie' };
+  }
+  if (proofExpiresAtMs > stateExpiresAtMs) {
+    return { valid: false, reason: 'browser_binding_expiry_exceeds_state' };
+  }
+
+  const keys = getOAuthTransactionBindingKeys(env);
+  const message = buildOAuthTransactionCanonicalMessage({
+    stateId: expected.stateId,
+    stateHash: expected.stateHash,
+    userId: expected.userId,
+    organizationId: expected.organizationId,
+    expiresAtMs: proofExpiresAtMs,
+    nonce,
+  });
+
+  for (const key of keys) {
+    if (await verifyHmacSha256Hex(key, message, macHex)) {
+      return { valid: true };
+    }
+  }
+  return { valid: false, reason: 'browser_binding_state_mismatch' };
+}
+
+function isHttpsRequest(c: Context<{ Bindings: WorkerEnv; Variables: AppVariables }>): boolean {
+  return resolveRequestTransport({
+    request: c.req.raw,
+    url: c.req.url,
+    headers: c.req.raw.headers,
+    env: c.env,
+  }).isHttps;
+}
+
+function setCloudflareOAuthTransactionCookie(
+  c: Context<{ Bindings: WorkerEnv; Variables: AppVariables }>,
+  token: string,
+  maxAgeSeconds = CLOUDFLARE_OAUTH_TX_TTL_SECONDS
+): void {
+  setCookie(c, CLOUDFLARE_OAUTH_TX_COOKIE_NAME, token, {
+    httpOnly: true,
+    secure: isHttpsRequest(c),
+    sameSite: 'Lax',
+    path: CLOUDFLARE_INTEGRATIONS_CALLBACK_PATH,
+    maxAge: maxAgeSeconds,
+  });
+}
+
+function clearCloudflareOAuthTransactionCookie(
+  c: Context<{ Bindings: WorkerEnv; Variables: AppVariables }>
+): void {
+  deleteCookie(c, CLOUDFLARE_OAUTH_TX_COOKIE_NAME, {
+    path: CLOUDFLARE_INTEGRATIONS_CALLBACK_PATH,
+    secure: isHttpsRequest(c),
+    sameSite: 'Lax',
+  });
+}
 
 interface CloudflareOAuthConnectionRow {
   id: string;
@@ -526,13 +678,15 @@ async function handleConnectRequest(c: Context<{ Bindings: WorkerEnv; Variables:
   }
 
   const scopeResolution = effective.resolved;
+  const stateId = generateUuid();
   const state = generateSecureToken(32);
   const stateHash = sha256Hex(state);
   const pkce = await generatePkcePair();
   const encKey = getEncryptionKey(c.env);
   const encVerifier = await encryptSecret(pkce.codeVerifier, encKey, c.env.ENCRYPTION_KEY_VERSION || 'v1');
   const now = new Date();
-  const expiresAt = new Date(now.getTime() + 10 * 60 * 1000).toISOString();
+  const expiresAtMs = now.getTime() + CLOUDFLARE_OAUTH_TX_TTL_SECONDS * 1000;
+  const expiresAt = new Date(expiresAtMs).toISOString();
   const responseMode = input.responseMode || (input.mode === 'redirect' ? 'redirect' : 'popup');
 
   await c.env.DB.prepare(
@@ -543,7 +697,7 @@ async function handleConnectRequest(c: Context<{ Bindings: WorkerEnv; Variables:
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'integrations', ?, 0, ?, ?)`
   )
     .bind(
-      generateUuid(),
+      stateId,
       auth.organizationId,
       auth.userId,
       stateHash,
@@ -585,6 +739,16 @@ async function handleConnectRequest(c: Context<{ Bindings: WorkerEnv; Variables:
       400
     );
   }
+
+  const txProofToken = await createOAuthTransactionProofToken(c.env, {
+    stateId,
+    stateHash,
+    userId: auth.userId,
+    organizationId: auth.organizationId,
+    expiresAtMs,
+  });
+  setCloudflareOAuthTransactionCookie(c, txProofToken, CLOUDFLARE_OAUTH_TX_TTL_SECONDS);
+  c.header('Cache-Control', 'no-store');
 
   await recordAuditLog(c.env, {
     organizationId: auth.organizationId,
@@ -695,6 +859,7 @@ async function handleIntegrationCallback(c: Context<{ Bindings: WorkerEnv; Varia
     responseMode?: string;
     connectionId?: string;
     accountsConnected?: number;
+    clearTxCookie?: boolean;
   }) => {
     const safeMsg = escapeHtml(options.message);
     const payload = safeJsonForInlineScript({
@@ -728,6 +893,9 @@ async function handleIntegrationCallback(c: Context<{ Bindings: WorkerEnv; Varia
 
     const nonce = generateSecureToken(16);
     setNoncedHtmlSecurityHeaders(c, nonce);
+    if (options.clearTxCookie) {
+      clearCloudflareOAuthTransactionCookie(c);
+    }
     c.status((options.status ?? (options.success ? 200 : 400)) as 200 | 400 | 401 | 403);
     return c.html(`<!doctype html>
 <html>
@@ -811,7 +979,8 @@ async function handleIntegrationCallback(c: Context<{ Bindings: WorkerEnv; Varia
     });
   }
 
-  // If browser sent a ClareOS session cookie, validate session + effective delegated organization context before consuming state
+  // If browser sent a ClareOS session cookie, validate session + effective delegated organization context before consuming state.
+  // Invalid/expired/revoked session cookies NEVER silently downgrade to cookie-less mode.
   const activeSession = await resolveOptionalSessionIdentity(c);
   if (activeSession.present) {
     if (!activeSession.valid) {
@@ -856,6 +1025,34 @@ async function handleIntegrationCallback(c: Context<{ Bindings: WorkerEnv; Varia
         responseMode: existingState.response_mode || 'popup',
       });
     }
+  } else {
+    // Cookie-less fallback requires a valid browser-bound OAuth transaction cookie cryptographically bound to this state
+    const rawTxCookie = getCookie(c, CLOUDFLARE_OAUTH_TX_COOKIE_NAME);
+    const txProof = await verifyOAuthTransactionProofToken(c.env, rawTxCookie, {
+      stateId: existingState.id,
+      stateHash,
+      userId: existingState.user_id,
+      organizationId: existingState.organization_id,
+      stateExpiresAtIso: existingState.expires_at,
+    });
+    if (!txProof.valid) {
+      await recordAuditLog(c.env, {
+        organizationId: existingState.organization_id,
+        actorUserId: existingState.user_id,
+        action: 'cloudflare_integration.oauth_denied',
+        resourceType: 'cloudflare_oauth_connection',
+        status: 'denied',
+        ipAddress: getClientIp(c),
+        details: { reason: txProof.reason },
+      });
+      return renderCallbackResult({
+        success: false,
+        message:
+          'OAuth browser verification failed or expired. Please restart the Cloudflare connection flow from your active ClareOS browser.',
+        status: 403,
+        responseMode: existingState.response_mode || 'popup',
+      });
+    }
   }
 
   // Single-use atomic state consumption
@@ -889,13 +1086,15 @@ async function handleIntegrationCallback(c: Context<{ Bindings: WorkerEnv; Varia
     });
   }
 
-  // Immediately scrub encrypted verifier after reading so it cannot be decrypted again
+  // Immediately scrub encrypted verifier and IV after reading so it cannot be decrypted again or break key rotation
   const codeVerifier = await decryptSecretWithEnv(
     consumedRow.code_verifier_encrypted,
     consumedRow.code_verifier_iv,
     c.env
   );
-  await c.env.DB.prepare(`UPDATE oauth_states SET code_verifier_encrypted = '[CONSUMED]' WHERE id = ?`)
+  await c.env.DB.prepare(
+    `UPDATE oauth_states SET code_verifier_encrypted = '[CONSUMED]', code_verifier_iv = '' WHERE id = ?`
+  )
     .bind(consumedRow.id)
     .run();
 
@@ -906,6 +1105,7 @@ async function handleIntegrationCallback(c: Context<{ Bindings: WorkerEnv; Varia
       message: 'Cloudflare OAuth client ID is not configured on the server.',
       status: 400,
       responseMode: consumedRow.response_mode || 'popup',
+      clearTxCookie: true,
     });
   }
 
@@ -943,6 +1143,7 @@ async function handleIntegrationCallback(c: Context<{ Bindings: WorkerEnv; Varia
           'No Cloudflare accounts were authorized during consent. Select at least one Cloudflare account when authorizing ClareOS.',
         status: 400,
         responseMode: consumedRow.response_mode || 'popup',
+        clearTxCookie: true,
       });
     }
 
@@ -1240,6 +1441,7 @@ async function handleIntegrationCallback(c: Context<{ Bindings: WorkerEnv; Varia
       responseMode: consumedRow.response_mode || 'popup',
       connectionId,
       accountsConnected: authorizedAccountSummaries.length,
+      clearTxCookie: true,
     });
   } catch (err) {
     const safeErr = redactSecrets(err instanceof Error ? err.message : 'Cloudflare OAuth code exchange failed');
@@ -1257,6 +1459,7 @@ async function handleIntegrationCallback(c: Context<{ Bindings: WorkerEnv; Varia
       message: safeErr,
       status: 400,
       responseMode: consumedRow.response_mode || 'popup',
+      clearTxCookie: true,
     });
   }
 }

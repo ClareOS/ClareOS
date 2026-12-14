@@ -215,8 +215,12 @@ export async function verifyAllEncryptedSecrets(env: WorkerEnv): Promise<SecretV
     id: string;
     code_verifier_encrypted: string | null;
     code_verifier_iv: string | null;
-  }>(env.DB, `SELECT id, code_verifier_encrypted, code_verifier_iv FROM oauth_states`);
+    consumed_at: string | null;
+  }>(env.DB, `SELECT id, code_verifier_encrypted, code_verifier_iv, consumed_at FROM oauth_states`);
   for (const row of oauthStates) {
+    if (row.code_verifier_encrypted === '[CONSUMED]' && row.consumed_at) {
+      continue;
+    }
     await checkCell('oauth_states', row.id, 'code_verifier_encrypted', row.code_verifier_encrypted, row.code_verifier_iv);
   }
 
@@ -431,8 +435,15 @@ export async function rotateAllEncryptedSecrets(
     id: string;
     code_verifier_encrypted: string | null;
     code_verifier_iv: string | null;
-  }>(env.DB, `SELECT id, code_verifier_encrypted, code_verifier_iv FROM oauth_states`);
+    consumed_at: string | null;
+  }>(env.DB, `SELECT id, code_verifier_encrypted, code_verifier_iv, consumed_at FROM oauth_states`);
   for (const row of oauthStates) {
+    if (row.code_verifier_encrypted === '[CONSUMED]' && row.consumed_at) {
+      if (row.code_verifier_iv) {
+        await env.DB.prepare(`UPDATE oauth_states SET code_verifier_iv = '' WHERE id = ?`).bind(row.id).run();
+      }
+      continue;
+    }
     const next = await reencryptCell('oauth_states', row.id, 'code_verifier_encrypted', row.code_verifier_encrypted, row.code_verifier_iv, null);
     if (next) {
       await env.DB.prepare(
