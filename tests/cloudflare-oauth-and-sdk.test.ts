@@ -54,6 +54,48 @@ describe('Cloudflare OAuth, Pending Selection, 12-Service Probes & SDK Client', 
       ctx.env
     );
     expect(badRedirect.status).toBe(400);
+
+    // Production without APP_URL works when CLOUDFLARE_OAUTH_REDIRECT_URI is set, and ALLOWED_CORS_ORIGINS is accepted
+    const prodEnv = {
+      ...ctx.env,
+      ENVIRONMENT: 'production',
+      APP_URL: undefined,
+      ALLOWED_HOSTS: undefined,
+      ALLOWED_CORS_ORIGINS: 'https://selfhosted.custom-client.io',
+      CLOUDFLARE_OAUTH_REDIRECT_URI: 'https://api.custom-client.io/custom/cf-callback',
+    };
+    const cfgRes = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/accounts/oauth/config', {
+        headers: { Cookie: `wm_session=${reg.sessionToken}` },
+      }),
+      prodEnv
+    );
+    expect(cfgRes.status).toBe(200);
+    const cfgJson = (await cfgRes.json()) as {
+      configured: boolean;
+      redirectUri: string | null;
+      redirectUriOverridden?: boolean;
+    };
+    expect(cfgJson.redirectUri).toBe('https://api.custom-client.io/custom/cf-callback');
+    expect(cfgJson.redirectUriOverridden).toBe(true);
+
+    const corsOverrideRes = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/accounts/oauth/start', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${reg.sessionToken}`,
+          'X-CSRF-Token': reg.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          redirectUri: 'https://selfhosted.custom-client.io/api/accounts/oauth/callback',
+        }),
+      }),
+      prodEnv
+    );
+    expect(corsOverrideRes.status).toBe(200);
+    const corsOverrideJson = (await corsOverrideRes.json()) as { redirectUri: string };
+    expect(corsOverrideJson.redirectUri).toBe('https://selfhosted.custom-client.io/api/accounts/oauth/callback');
   });
 
   it('handles OAuth callback with selectAccounts pending flow, 12-service probe, soft disconnect, and expired transitions', async () => {

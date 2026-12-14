@@ -826,4 +826,166 @@ describe('OAuth Dynamic Redirect Resolution & Completion (GitHub + Google)', () 
     expect(pollDoneJson.status).toBe('completed');
     expect(pollDoneJson.user.email).toBe('github-user@acme-test.org');
   });
+
+  it('supports custom self-hosted SSO callback URLs via AUTH_*_REDIRECT_URI (even without APP_URL) and returns matching callbackOrigin', async () => {
+    let capturedTokenBody = '';
+    const baseFetch = createOAuthMockFetch('google');
+    const customFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('oauth2.googleapis.com/token')) {
+        capturedTokenBody = String(init?.body || '');
+      }
+      return baseFetch(input, init);
+    };
+
+    const ctx = createTestEnv(customFetch);
+    cleanups.push(ctx.cleanup);
+
+    const customGoogleCallback = 'https://sso.selfhosted-client.io/custom/oauth/google-cb';
+    const customGitHubCallback = 'https://sso.selfhosted-client.io/api/auth/oauth/github/callback';
+    const env = {
+      ...ctx.env,
+      ENVIRONMENT: 'production',
+      APP_URL: undefined,
+      ALLOWED_HOSTS: 'console.selfhosted-client.io,sso.selfhosted-client.io',
+      AUTH_GOOGLE_CLIENT_ID: 'google-id',
+      AUTH_GOOGLE_CLIENT_SECRET: 'google-secret',
+      AUTH_GOOGLE_REDIRECT_URI: customGoogleCallback,
+      AUTH_GITHUB_CLIENT_ID: 'gh-id',
+      AUTH_GITHUB_CLIENT_SECRET: 'gh-secret',
+      AUTH_GITHUB_REDIRECT_URI: customGitHubCallback,
+    };
+
+    // 1. Providers endpoint surfaces custom override URLs and redirectUriOverridden flags
+    const providersRes = await ctx.app.fetch(
+      new Request('https://console.selfhosted-client.io/api/auth/oauth/providers'),
+      env
+    );
+    expect(providersRes.status).toBe(200);
+    const providersJson = (await providersRes.json()) as {
+      providers: Array<{
+        provider: string;
+        configured: boolean;
+        redirectUri: string | null;
+        redirectUriOverridden?: boolean;
+      }>;
+    };
+    const googleInfo = providersJson.providers.find((p) => p.provider === 'google');
+    const githubInfo = providersJson.providers.find((p) => p.provider === 'github');
+    expect(googleInfo).toMatchObject({
+      configured: true,
+      redirectUri: customGoogleCallback,
+      redirectUriOverridden: true,
+    });
+    expect(githubInfo).toMatchObject({
+      configured: true,
+      redirectUri: customGitHubCallback,
+      redirectUriOverridden: true,
+    });
+
+    // 2. /start works without APP_URL when AUTH_GOOGLE_REDIRECT_URI is configured and exposes custom callbackOrigin
+    const startRes = await ctx.app.fetch(
+      new Request('https://console.selfhosted-client.io/api/auth/oauth/google/start', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://console.selfhosted-client.io',
+        },
+        body: JSON.stringify({
+          appOrigin: 'https://console.selfhosted-client.io',
+          returnTo: '/',
+          responseMode: 'popup',
+        }),
+      }),
+      env
+    );
+    expect(startRes.status).toBe(200);
+    const startJson = (await startRes.json()) as {
+      url: string;
+      redirectUri: string;
+      appOrigin: string;
+      callbackOrigin: string;
+    };
+    expect(startJson.redirectUri).toBe(customGoogleCallback);
+    expect(startJson.appOrigin).toBe('https://console.selfhosted-client.io');
+    expect(startJson.callbackOrigin).toBe('https://sso.selfhosted-client.io');
+
+    const authUrl = new URL(startJson.url);
+    expect(authUrl.searchParams.get('redirect_uri')).toBe(customGoogleCallback);
+    const state = authUrl.searchParams.get('state')!;
+
+    // 3. Callback (routed to Worker callback handler) exchanges code using the exact custom redirect_uri and posts back to appOrigin
+    const cbRes = await ctx.app.fetch(
+      new Request(
+        `https://sso.selfhosted-client.io/api/auth/oauth/google/callback?code=g-custom-code&state=${encodeURIComponent(state)}`
+      ),
+      env
+    );
+    expect(cbRes.status).toBe(200);
+    expect(capturedTokenBody).toContain(`redirect_uri=${encodeURIComponent(customGoogleCallback)}`);
+
+    const html = await cbRes.text();
+    const posted: Array<{ origin: string; data: { type?: string } }> = [];
+    executeCallbackScript(html, {
+      locationOrigin: 'https://sso.selfhosted-client.io',
+      opener: {
+        closed: false,
+        postMessage: (data, origin) => posted.push({ origin, data: data as { type?: string } }),
+      },
+      closeBehavior: 'close',
+    });
+    expect(posted).toHaveLength(1);
+    expect(posted[0].origin).toBe('https://console.selfhosted-client.io');
+    expect(posted[0].data.type).toBe('SSO_AUTH_SUCCESS');
+  });
+
+  it('validates explicit redirectUri overrides in /api/auth/oauth/:provider/start against trusted origins and callback paths', async () => {
+    const ctx = createTestEnv(createOAuthMockFetch('github'));
+    cleanups.push(ctx.cleanup);
+
+    const env = {
+      ...ctx.env,
+      ENVIRONMENT: 'production',
+      APP_URL: 'https://app.clareos.in',
+      ALLOWED_CORS_ORIGINS: 'https://tenant.selfhosted.dev',
+      AUTH_GITHUB_CLIENT_ID: 'gh-id',
+      AUTH_GITHUB_CLIENT_SECRET: 'gh-secret',
+    };
+
+    // Trusted ALLOWED_CORS_ORIGINS explicit redirectUri is accepted
+    const validRes = await ctx.app.fetch(
+      new Request('https://app.clareos.in/api/auth/oauth/github/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          appOrigin: 'https://tenant.selfhosted.dev',
+          redirectUri: 'https://tenant.selfhosted.dev/api/auth/oauth/github/callback',
+          returnTo: '/',
+        }),
+      }),
+      env
+    );
+    expect(validRes.status).toBe(200);
+    const validJson = (await validRes.json()) as { redirectUri: string; callbackOrigin: string };
+    expect(validJson.redirectUri).toBe('https://tenant.selfhosted.dev/api/auth/oauth/github/callback');
+    expect(validJson.callbackOrigin).toBe('https://tenant.selfhosted.dev');
+
+    // Untrusted origin, HTTP in production, and wrong path are rejected with 400
+    for (const badRedirect of [
+      'https://evil.attacker.com/api/auth/oauth/github/callback',
+      'http://tenant.selfhosted.dev/api/auth/oauth/github/callback',
+      'https://tenant.selfhosted.dev/unexpected/path',
+    ]) {
+      const badRes = await ctx.app.fetch(
+        new Request('https://app.clareos.in/api/auth/oauth/github/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ redirectUri: badRedirect }),
+        }),
+        env
+      );
+      expect(badRes.status).toBe(400);
+    }
+  });
 });
+

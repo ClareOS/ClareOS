@@ -2026,7 +2026,34 @@ describe('Phase 1F-A.2: OAuth Scope Integrity Remediation', () => {
     expect(qcOmitJson.account.scopeGrantStatus).toBe('omitted_identical_inferred');
     expect(qcOmitJson.account.scopeConfirmedByProvider).toBe(false);
 
-    // 4. Refresh returning explicit empty scope fails closed (422), wipes tokens, sets status='error'
+    // 4. Refresh returning explicit empty scope fails closed (422), preserves previous encrypted tokens & expiry, sets status='error'
+    const connBeforeEmpty = await ctx.env.DB.prepare(
+      `SELECT encrypted_access_token, access_token_iv, encrypted_refresh_token, refresh_token_iv, token_expires_at
+       FROM cloudflare_oauth_connections WHERE id = ?`
+    )
+      .bind(connId)
+      .first<{
+        encrypted_access_token: string;
+        access_token_iv: string;
+        encrypted_refresh_token: string;
+        refresh_token_iv: string;
+        token_expires_at: string | null;
+      }>();
+    const acctBeforeEmpty = await ctx.env.DB.prepare(
+      `SELECT encrypted_access_token, access_token_iv, encrypted_refresh_token, refresh_token_iv, token_expires_at
+       FROM cloudflare_accounts WHERE id = ?`
+    )
+      .bind(acctRowBeforeRefresh!.id)
+      .first<{
+        encrypted_access_token: string;
+        access_token_iv: string;
+        encrypted_refresh_token: string;
+        refresh_token_iv: string;
+        token_expires_at: string | null;
+      }>();
+    const expectedPrevAccessPlain = state.lastAccessToken;
+    const expectedPrevRefreshPlain = state.lastRefreshToken;
+
     state.includeRefreshScope = true;
     state.nextRefreshScope = '';
     const refreshEmptyRes = await ctx.app.fetch(
@@ -2046,19 +2073,32 @@ describe('Phase 1F-A.2: OAuth Scope Integrity Remediation', () => {
     expect(refreshEmptyJson.code).toBe('INVALID_REFRESH_SCOPE');
 
     const failedConn = await ctx.env.DB.prepare(
-      `SELECT status, granted_scopes_json, encrypted_access_token, encrypted_refresh_token FROM cloudflare_oauth_connections WHERE id = ?`
+      `SELECT status, granted_scopes_json, encrypted_access_token, access_token_iv, encrypted_refresh_token, refresh_token_iv, token_expires_at
+       FROM cloudflare_oauth_connections WHERE id = ?`
     )
       .bind(connId)
       .first<{
         status: string;
         granted_scopes_json: string;
         encrypted_access_token: string | null;
+        access_token_iv: string | null;
         encrypted_refresh_token: string | null;
+        refresh_token_iv: string | null;
+        token_expires_at: string | null;
       }>();
     expect(failedConn?.status).toBe('error');
     expect(JSON.parse(failedConn!.granted_scopes_json)).toEqual([]);
-    expect(failedConn?.encrypted_access_token).toBeNull();
-    expect(failedConn?.encrypted_refresh_token).toBeNull();
+    expect(failedConn?.encrypted_access_token).toBe(connBeforeEmpty!.encrypted_access_token);
+    expect(failedConn?.access_token_iv).toBe(connBeforeEmpty!.access_token_iv);
+    expect(failedConn?.encrypted_refresh_token).toBe(connBeforeEmpty!.encrypted_refresh_token);
+    expect(failedConn?.refresh_token_iv).toBe(connBeforeEmpty!.refresh_token_iv);
+    expect(failedConn?.token_expires_at).toBe(connBeforeEmpty!.token_expires_at);
+    expect(
+      await decryptSecret(failedConn!.encrypted_access_token!, failedConn!.access_token_iv!, ctx.env.ENCRYPTION_KEY!)
+    ).toBe(expectedPrevAccessPlain);
+    expect(
+      await decryptSecret(failedConn!.encrypted_refresh_token!, failedConn!.refresh_token_iv!, ctx.env.ENCRYPTION_KEY!)
+    ).toBe(expectedPrevRefreshPlain);
 
     const failedAcct = await ctx.env.DB.prepare(
       `SELECT * FROM cloudflare_accounts WHERE id = ?`
@@ -2068,7 +2108,11 @@ describe('Phase 1F-A.2: OAuth Scope Integrity Remediation', () => {
     expect(failedAcct?.status).toBe('error');
     expect(failedAcct?.scope_grant_status).toBe('explicit_empty_unconfirmed');
     expect(JSON.parse(failedAcct!.granted_scopes_json!)).toEqual([]);
-    expect(failedAcct?.encrypted_access_token).toBeNull();
+    expect(failedAcct?.encrypted_access_token).toBe(acctBeforeEmpty!.encrypted_access_token);
+    expect(failedAcct?.access_token_iv).toBe(acctBeforeEmpty!.access_token_iv);
+    expect(failedAcct?.encrypted_refresh_token).toBe(acctBeforeEmpty!.encrypted_refresh_token);
+    expect(failedAcct?.refresh_token_iv).toBe(acctBeforeEmpty!.refresh_token_iv);
+    expect(failedAcct?.token_expires_at).toBe(acctBeforeEmpty!.token_expires_at);
     await expect(resolveAccountToken(ctx.env, failedAcct!)).rejects.toThrow(
       /explicit empty scope field|Reauthorization required/i
     );
@@ -2084,7 +2128,7 @@ describe('Phase 1F-A.2: OAuth Scope Integrity Remediation', () => {
     expect(combinedAudit).not.toContain('cfrt_secret_');
   });
 
-  it('reauthorization allows intentional scope reduction driven by updated saved D1 config and direct refresh fails closed on empty scope', async () => {
+  it('reauthorization allows intentional scope reduction driven by updated saved D1 config and direct refresh fails closed on empty/invalid scope while preserving tokens', async () => {
     const { ctx, state } = createOAuthMockEnv({
       initialScope: 'account-settings.read memberships.read user-details.read dns.read',
       hasScopeOnExchange: true,
@@ -2202,28 +2246,1515 @@ describe('Phase 1F-A.2: OAuth Scope Integrity Remediation', () => {
     expect(statusAfterReauth.activeConnection.scopeGrantStatus).toBe('provider_confirmed_full');
 
     // Direct performOAuthTokenRefresh via resolveAccountToken fails closed when refresh returns invalid/non-canonical scope
+    // while preserving the existing encrypted credentials and expiry.
+    const preservedExpiry = new Date(Date.now() - 60_000).toISOString();
     await ctx.env.DB.prepare(
       `UPDATE cloudflare_accounts SET token_expires_at = ? WHERE organization_id = ?`
     )
-      .bind(new Date(Date.now() - 60_000).toISOString(), owner.user.organizationId)
+      .bind(preservedExpiry, owner.user.organizationId)
       .run();
     const expiringAcct = await ctx.env.DB.prepare(
       `SELECT * FROM cloudflare_accounts WHERE organization_id = ?`
     )
       .bind(owner.user.organizationId)
       .first<CloudflareAccountRow>();
+    const connBeforeInvalid = await ctx.env.DB.prepare(
+      `SELECT encrypted_access_token, access_token_iv, encrypted_refresh_token, refresh_token_iv, token_expires_at
+       FROM cloudflare_oauth_connections WHERE id = ?`
+    )
+      .bind(connId)
+      .first<{
+        encrypted_access_token: string;
+        access_token_iv: string;
+        encrypted_refresh_token: string;
+        refresh_token_iv: string;
+        token_expires_at: string | null;
+      }>();
 
     state.includeRefreshScope = true;
     state.nextRefreshScope = 'openid profile invalid_scope';
     await expect(resolveAccountToken(ctx.env, expiringAcct!)).rejects.toThrow(/no valid canonical permission scopes/i);
 
     const brokenConn = await ctx.env.DB.prepare(
-      `SELECT status, granted_scopes_json, encrypted_access_token FROM cloudflare_oauth_connections WHERE id = ?`
+      `SELECT status, granted_scopes_json, encrypted_access_token, access_token_iv, encrypted_refresh_token, refresh_token_iv, token_expires_at
+       FROM cloudflare_oauth_connections WHERE id = ?`
     )
       .bind(connId)
-      .first<{ status: string; granted_scopes_json: string; encrypted_access_token: string | null }>();
+      .first<{
+        status: string;
+        granted_scopes_json: string;
+        encrypted_access_token: string | null;
+        access_token_iv: string | null;
+        encrypted_refresh_token: string | null;
+        refresh_token_iv: string | null;
+        token_expires_at: string | null;
+      }>();
     expect(brokenConn?.status).toBe('error');
     expect(JSON.parse(brokenConn!.granted_scopes_json)).toEqual([]);
-    expect(brokenConn?.encrypted_access_token).toBeNull();
+    expect(brokenConn?.encrypted_access_token).toBe(connBeforeInvalid!.encrypted_access_token);
+    expect(brokenConn?.access_token_iv).toBe(connBeforeInvalid!.access_token_iv);
+    expect(brokenConn?.encrypted_refresh_token).toBe(connBeforeInvalid!.encrypted_refresh_token);
+    expect(brokenConn?.refresh_token_iv).toBe(connBeforeInvalid!.refresh_token_iv);
+    expect(brokenConn?.token_expires_at).toBe(connBeforeInvalid!.token_expires_at);
+
+    const brokenAcct = await ctx.env.DB.prepare(
+      `SELECT * FROM cloudflare_accounts WHERE id = ?`
+    )
+      .bind(expiringAcct!.id)
+      .first<CloudflareAccountRow>();
+    expect(brokenAcct?.status).toBe('error');
+    expect(brokenAcct?.scope_grant_status).toBe('invalid_provider_scope');
+    expect(brokenAcct?.encrypted_access_token).toBe(expiringAcct!.encrypted_access_token);
+    expect(brokenAcct?.access_token_iv).toBe(expiringAcct!.access_token_iv);
+    expect(brokenAcct?.encrypted_refresh_token).toBe(expiringAcct!.encrypted_refresh_token);
+    expect(brokenAcct?.refresh_token_iv).toBe(expiringAcct!.refresh_token_iv);
+    expect(brokenAcct?.token_expires_at).toBe(preservedExpiry);
+    await expect(resolveAccountToken(ctx.env, brokenAcct!)).rejects.toThrow(/no valid canonical permission scopes/i);
   });
 });
+
+describe('Phase 1F-A.4: Credential Preservation, Quick-Connect 422, Sibling Sync & Batch Atomicity', () => {
+  const cleanups: Array<() => void> = [];
+
+  afterEach(() => {
+    while (cleanups.length > 0) {
+      cleanups.pop()?.();
+    }
+  });
+
+  function extractTxCookieHeader(res: Response): string {
+    const sc = res.headers.get('set-cookie') || '';
+    const match = sc.match(/(clareos_cf_oauth_tx_[A-Za-z0-9_-]+=[^;]+)/);
+    return match?.[1] || '';
+  }
+
+  function createMultiAccountRefreshEnv(opts?: {
+    accounts?: Array<{ id: string; name: string; type?: string }>;
+    initialScope?: string;
+  }) {
+    const state = {
+      nextExchangeScope:
+        opts?.initialScope ??
+        'account-settings.read memberships.read user-details.read workers-scripts.metadata_read workers-scripts.content_read',
+      nextRefreshScope: undefined as unknown,
+      includeRefreshScope: true,
+      exchangeCounter: 0,
+      refreshCounter: 0,
+      accounts: opts?.accounts ?? [
+        { id: '1'.repeat(32), name: 'Primary Edge', type: 'standard' },
+        { id: '2'.repeat(32), name: 'Sibling Edge', type: 'standard' },
+        { id: '3'.repeat(32), name: 'Disconnected Sibling', type: 'standard' },
+      ],
+      lastExchangeAccessToken: '',
+      lastExchangeRefreshToken: '',
+      lastRejectedOrRefreshedAccessToken: '',
+      lastRejectedOrRefreshedRefreshToken: '',
+    };
+
+    const ctx = createTestEnv(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'https://dash.cloudflare.com/oauth2/token') {
+        const params = new URLSearchParams(String(init?.body || ''));
+        if (params.get('grant_type') === 'refresh_token') {
+          state.refreshCounter++;
+          const access = `cfat_ref_${state.refreshCounter}_rejected_or_new`;
+          const refresh = `cfrt_ref_${state.refreshCounter}_rejected_or_new`;
+          state.lastRejectedOrRefreshedAccessToken = access;
+          state.lastRejectedOrRefreshedRefreshToken = refresh;
+          const payload: Record<string, unknown> = {
+            access_token: access,
+            refresh_token: refresh,
+            expires_in: 7200,
+          };
+          if (state.includeRefreshScope && state.nextRefreshScope !== undefined) {
+            payload.scope = state.nextRefreshScope;
+          }
+          return new Response(JSON.stringify(payload), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+
+        state.exchangeCounter++;
+        const access = `cfat_init_${state.exchangeCounter}_good`;
+        const refresh = `cfrt_init_${state.exchangeCounter}_good`;
+        state.lastExchangeAccessToken = access;
+        state.lastExchangeRefreshToken = refresh;
+        return new Response(
+          JSON.stringify({
+            access_token: access,
+            refresh_token: refresh,
+            expires_in: 3600,
+            scope: state.nextExchangeScope,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url === 'https://dash.cloudflare.com/oauth2/userinfo') {
+        return new Response(
+          JSON.stringify({ sub: 'cf-sub-a4', email: 'a4-owner@example.com', name: 'A4 Owner' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url.includes('/client/v4/accounts?')) {
+        return new Response(
+          JSON.stringify({ success: true, errors: [], result: state.accounts }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url.includes('/workers/scripts')) {
+        return new Response(JSON.stringify({ success: true, errors: [], result: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      return new Response(JSON.stringify({ success: true, result: [] }), { status: 200 });
+    });
+
+    cleanups.push(ctx.cleanup);
+    return { ctx, state };
+  }
+
+  async function setupConnectedMultiAccountOAuth(
+    ctx: ReturnType<typeof createTestEnv>,
+    owner: Awaited<ReturnType<typeof registerTestUser>>
+  ) {
+    const connectRes = await ctx.app.fetch(
+      new Request(
+        'https://test.worker-manager.local/api/integrations/cloudflare/connect?mode=json&scopes=account-settings.read,memberships.read,user-details.read,workers-scripts.metadata_read,workers-scripts.content_read',
+        { headers: { Cookie: `wm_session=${owner.sessionToken}` } }
+      ),
+      ctx.env
+    );
+    expect(connectRes.status).toBe(200);
+    const tx = extractTxCookieHeader(connectRes);
+    const { url } = (await connectRes.json()) as { url: string };
+    const oauthState = new URL(url).searchParams.get('state')!;
+    const cbRes = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=c_init_a4&state=${encodeURIComponent(oauthState)}`,
+        { headers: { Cookie: tx } }
+      ),
+      ctx.env
+    );
+    expect(cbRes.status).toBe(200);
+
+    const statusJson = (await (
+      await ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/integrations/cloudflare/status', {
+          headers: { Cookie: `wm_session=${owner.sessionToken}` },
+        }),
+        ctx.env
+      )
+    ).json()) as { activeConnection: { id: string } };
+    const connId = statusJson.activeConnection.id;
+
+    // Mark account #3 as locally disconnected while leaving #1 and #2 connected
+    await ctx.env.DB.prepare(
+      `UPDATE cloudflare_accounts
+       SET status = 'disconnected',
+           status_message = 'Locally disconnected sibling',
+           encrypted_access_token = NULL,
+           access_token_iv = NULL,
+           encrypted_refresh_token = NULL,
+           refresh_token_iv = NULL,
+           updated_at = '2025-01-01T00:00:00.000Z'
+       WHERE organization_id = ? AND cf_account_id = ?`
+    )
+      .bind(owner.user.organizationId, '3'.repeat(32))
+      .run();
+
+    const accounts = await ctx.env.DB.prepare(
+      `SELECT * FROM cloudflare_accounts WHERE organization_id = ? ORDER BY cf_account_id ASC`
+    )
+      .bind(owner.user.organizationId)
+      .all<CloudflareAccountRow>();
+
+    const conn = await ctx.env.DB.prepare(
+      `SELECT * FROM cloudflare_oauth_connections WHERE id = ?`
+    )
+      .bind(connId)
+      .first<{
+        id: string;
+        status: string;
+        encrypted_access_token: string;
+        access_token_iv: string;
+        encrypted_refresh_token: string;
+        refresh_token_iv: string;
+        token_expires_at: string | null;
+        granted_scopes_json: string;
+      }>();
+
+    return {
+      connId,
+      conn: conn!,
+      primary: accounts.results.find((a) => a.cf_account_id === '1'.repeat(32))!,
+      sibling: accounts.results.find((a) => a.cf_account_id === '2'.repeat(32))!,
+      disconnectedSibling: accounts.results.find((a) => a.cf_account_id === '3'.repeat(32))!,
+    };
+  }
+
+  it('preserves all encrypted credentials & expiry across empty, whitespace-only, non-string, and zero-canonical refresh scope responses while synchronizing siblings and guarding disconnected rows', async () => {
+    const cases: Array<{
+      label: string;
+      providerScope: unknown;
+      expectedScopeStatus: 'explicit_empty_unconfirmed' | 'invalid_provider_scope';
+    }> = [
+      { label: 'explicit_empty', providerScope: '', expectedScopeStatus: 'explicit_empty_unconfirmed' },
+      { label: 'whitespace_only', providerScope: '   \t\n  ', expectedScopeStatus: 'explicit_empty_unconfirmed' },
+      { label: 'non_string_number', providerScope: 12345, expectedScopeStatus: 'invalid_provider_scope' },
+      { label: 'non_string_object', providerScope: { raw: 'dns.read' }, expectedScopeStatus: 'invalid_provider_scope' },
+      { label: 'zero_canonical', providerScope: 'openid profile email bogus.scope', expectedScopeStatus: 'invalid_provider_scope' },
+    ];
+
+    for (const tc of cases) {
+      const { ctx, state } = createMultiAccountRefreshEnv();
+      const owner = await registerTestUser(ctx.app, ctx.env, { email: `a4-${tc.label}@example.com` });
+      const { connId, conn, primary, sibling, disconnectedSibling } = await setupConnectedMultiAccountOAuth(
+        ctx,
+        owner
+      );
+
+      state.includeRefreshScope = true;
+      state.nextRefreshScope = tc.providerScope;
+
+      // Test via quick-connect (must return HTTP 422 directly, never swallow into HTTP 200)
+      const qcRes = await ctx.app.fetch(
+        new Request(`https://test.worker-manager.local/api/accounts/${primary.id}/quick-connect`, {
+          method: 'POST',
+          headers: {
+            Cookie: `wm_session=${owner.sessionToken}`,
+            'X-CSRF-Token': owner.csrfToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ mode: 'auto' }),
+        }),
+        ctx.env
+      );
+
+      expect(qcRes.status, `quick-connect status for ${tc.label}`).toBe(422);
+      const qcText = await qcRes.text();
+      expect(qcText).not.toContain(state.lastRejectedOrRefreshedAccessToken);
+      expect(qcText).not.toContain(state.lastRejectedOrRefreshedRefreshToken);
+      expect(qcText).not.toContain(state.lastExchangeAccessToken);
+      expect(qcText).not.toContain(state.lastExchangeRefreshToken);
+
+      const qcJson = JSON.parse(qcText) as {
+        success: boolean;
+        code: string;
+        reauthRequired: boolean;
+        scopeDiscrepancy: { scopeGrantStatus: string };
+        account: { status: string; scopeGrantStatus: string };
+      };
+      expect(qcJson.success).toBe(false);
+      expect(qcJson.code).toBe('INVALID_REFRESH_SCOPE');
+      expect(qcJson.reauthRequired).toBe(true);
+      expect(qcJson.scopeDiscrepancy.scopeGrantStatus).toBe(tc.expectedScopeStatus);
+      expect(qcJson.account.status).toBe('error');
+      expect(qcJson.account.scopeGrantStatus).toBe(tc.expectedScopeStatus);
+
+      // Connection row: status='error', granted_scopes_json='[]', ALL encrypted credential fields & expiry preserved
+      const connAfter = await ctx.env.DB.prepare(
+        `SELECT status, granted_scopes_json, encrypted_access_token, access_token_iv, encrypted_refresh_token, refresh_token_iv, token_expires_at
+         FROM cloudflare_oauth_connections WHERE id = ?`
+      )
+        .bind(connId)
+        .first<typeof conn>();
+      expect(connAfter?.status).toBe('error');
+      expect(JSON.parse(connAfter!.granted_scopes_json)).toEqual([]);
+      expect(connAfter?.encrypted_access_token).toBe(conn.encrypted_access_token);
+      expect(connAfter?.access_token_iv).toBe(conn.access_token_iv);
+      expect(connAfter?.encrypted_refresh_token).toBe(conn.encrypted_refresh_token);
+      expect(connAfter?.refresh_token_iv).toBe(conn.refresh_token_iv);
+      expect(connAfter?.token_expires_at).toBe(conn.token_expires_at);
+      expect(
+        await decryptSecret(connAfter!.encrypted_access_token, connAfter!.access_token_iv, ctx.env.ENCRYPTION_KEY!)
+      ).toBe(state.lastExchangeAccessToken);
+      expect(
+        await decryptSecret(connAfter!.encrypted_refresh_token, connAfter!.refresh_token_iv, ctx.env.ENCRYPTION_KEY!)
+      ).toBe(state.lastExchangeRefreshToken);
+
+      // Both primary and active sibling accounts updated consistently & preserve previous credentials
+      for (const target of [primary, sibling]) {
+        const acctAfter = await ctx.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+          .bind(target.id)
+          .first<CloudflareAccountRow>();
+        expect(acctAfter?.status).toBe('error');
+        expect(acctAfter?.scope_grant_status).toBe(tc.expectedScopeStatus);
+        expect(JSON.parse(acctAfter!.granted_scopes_json!)).toEqual([]);
+        expect(acctAfter?.encrypted_access_token).toBe(target.encrypted_access_token);
+        expect(acctAfter?.access_token_iv).toBe(target.access_token_iv);
+        expect(acctAfter?.encrypted_refresh_token).toBe(target.encrypted_refresh_token);
+        expect(acctAfter?.refresh_token_iv).toBe(target.refresh_token_iv);
+        expect(acctAfter?.token_expires_at).toBe(target.token_expires_at);
+
+        const decAcc = await decryptSecret(
+          acctAfter!.encrypted_access_token!,
+          acctAfter!.access_token_iv!,
+          ctx.env.ENCRYPTION_KEY!
+        );
+        const decRef = await decryptSecret(
+          acctAfter!.encrypted_refresh_token!,
+          acctAfter!.refresh_token_iv!,
+          ctx.env.ENCRYPTION_KEY!
+        );
+        expect(decAcc).toBe(state.lastExchangeAccessToken);
+        expect(decRef).toBe(state.lastExchangeRefreshToken);
+        expect(decAcc).not.toBe(state.lastRejectedOrRefreshedAccessToken);
+        expect(decRef).not.toBe(state.lastRejectedOrRefreshedRefreshToken);
+
+        // resolveAccountToken MUST refuse to use preserved credentials while in error state
+        await expect(resolveAccountToken(ctx.env, acctAfter!)).rejects.toThrow(
+          /explicit empty scope field|no valid canonical|error|Reauthorization required/i
+        );
+      }
+
+      // Disconnected sibling row MUST remain untouched
+      const discAfter = await ctx.env.DB.prepare(
+        `SELECT status, status_message, encrypted_access_token, updated_at FROM cloudflare_accounts WHERE id = ?`
+      )
+        .bind(disconnectedSibling.id)
+        .first<{ status: string; status_message: string; encrypted_access_token: string | null; updated_at: string }>();
+      expect(discAfter?.status).toBe('disconnected');
+      expect(discAfter?.status_message).toBe('Locally disconnected sibling');
+      expect(discAfter?.encrypted_access_token).toBeNull();
+      expect(discAfter?.updated_at).toBe('2025-01-01T00:00:00.000Z');
+    }
+  });
+
+  it('quick-connect and /refresh synchronize eligible sibling accounts on success/recovery while leaving disconnected and revoked records untouched', async () => {
+    const { ctx, state } = createMultiAccountRefreshEnv();
+    const owner = await registerTestUser(ctx.app, ctx.env, { email: 'a4-sibling-sync@example.com' });
+    const { connId, primary, sibling, disconnectedSibling } = await setupConnectedMultiAccountOAuth(ctx, owner);
+
+    // 1. Fail closed once via /integrations/cloudflare/refresh (whitespace-only), preserving credentials
+    state.includeRefreshScope = true;
+    state.nextRefreshScope = '   ';
+    const failRes = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/integrations/cloudflare/refresh', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${owner.sessionToken}`,
+          'X-CSRF-Token': owner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ connectionId: connId }),
+      }),
+      ctx.env
+    );
+    expect(failRes.status).toBe(422);
+    expect(((await failRes.json()) as { code: string }).code).toBe('INVALID_REFRESH_SCOPE');
+
+    // Verify sibling also moved to error while disconnected sibling remained disconnected
+    const siblingAfterFail = await ctx.env.DB.prepare(`SELECT status, scope_grant_status FROM cloudflare_accounts WHERE id = ?`)
+      .bind(sibling.id)
+      .first<{ status: string; scope_grant_status: string }>();
+    expect(siblingAfterFail?.status).toBe('error');
+    expect(siblingAfterFail?.scope_grant_status).toBe('explicit_empty_unconfirmed');
+
+    // 2. Recover cleanly via quick-connect when provider resumes returning valid canonical scopes
+    state.includeRefreshScope = true;
+    state.nextRefreshScope =
+      'account-settings.read memberships.read user-details.read workers-scripts.metadata_read';
+    const recoverRes = await ctx.app.fetch(
+      new Request(`https://test.worker-manager.local/api/accounts/${primary.id}/quick-connect`, {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${owner.sessionToken}`,
+          'X-CSRF-Token': owner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ mode: 'refresh' }),
+      }),
+      ctx.env
+    );
+    expect(recoverRes.status).toBe(200);
+    const recoverJson = (await recoverRes.json()) as { mode: string; success: boolean; account: { status: string } };
+    expect(recoverJson.mode).toBe('refreshed');
+    expect(recoverJson.success).toBe(true);
+    expect(recoverJson.account.status).toBe('connected');
+
+    // Both primary & sibling received the new tokens and partial canonical scopes
+    for (const acctId of [primary.id, sibling.id]) {
+      const acctRow = await ctx.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+        .bind(acctId)
+        .first<CloudflareAccountRow>();
+      expect(acctRow?.status).toBe('connected');
+      expect(acctRow?.scope_grant_status).toBe('provider_confirmed_partial');
+      expect(
+        await decryptSecret(acctRow!.encrypted_access_token!, acctRow!.access_token_iv!, ctx.env.ENCRYPTION_KEY!)
+      ).toBe(state.lastRejectedOrRefreshedAccessToken);
+      expect(
+        await decryptSecret(acctRow!.encrypted_refresh_token!, acctRow!.refresh_token_iv!, ctx.env.ENCRYPTION_KEY!)
+      ).toBe(state.lastRejectedOrRefreshedRefreshToken);
+    }
+
+    // Disconnected sibling stayed disconnected
+    const discStillDisconnected = await ctx.env.DB.prepare(
+      `SELECT status, encrypted_access_token, updated_at FROM cloudflare_accounts WHERE id = ?`
+    )
+      .bind(disconnectedSibling.id)
+      .first<{ status: string; encrypted_access_token: string | null; updated_at: string }>();
+    expect(discStillDisconnected?.status).toBe('disconnected');
+    expect(discStillDisconnected?.encrypted_access_token).toBeNull();
+    expect(discStillDisconnected?.updated_at).toBe('2025-01-01T00:00:00.000Z');
+
+    // 3. Revoked connection refuses quick-connect mode='refresh' and never touches connection/account state
+    await ctx.env.DB.prepare(
+      `UPDATE cloudflare_oauth_connections SET status = 'revoked', status_message = 'Revoked by test' WHERE id = ?`
+    )
+      .bind(connId)
+      .run();
+
+    const revokedRefreshRes = await ctx.app.fetch(
+      new Request(`https://test.worker-manager.local/api/accounts/${primary.id}/quick-connect`, {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${owner.sessionToken}`,
+          'X-CSRF-Token': owner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ mode: 'refresh' }),
+      }),
+      ctx.env
+    );
+    expect(revokedRefreshRes.status).toBe(400);
+
+    const connStillRevoked = await ctx.env.DB.prepare(
+      `SELECT status, status_message FROM cloudflare_oauth_connections WHERE id = ?`
+    )
+      .bind(connId)
+      .first<{ status: string; status_message: string }>();
+    expect(connStillRevoked?.status).toBe('revoked');
+    expect(connStillRevoked?.status_message).toBe('Revoked by test');
+  });
+
+  it('prevents D1 batch failure from leaving partially updated connection or account records across /refresh, quick-connect, and performOAuthTokenRefresh', async () => {
+    const { ctx, state } = createMultiAccountRefreshEnv();
+    const owner = await registerTestUser(ctx.app, ctx.env, { email: 'a4-batch-rollback@example.com' });
+    const { connId, conn, primary, sibling } = await setupConnectedMultiAccountOAuth(ctx, owner);
+
+    const realBatch = ctx.env.DB.batch.bind(ctx.env.DB);
+    let failNextBatch = false;
+    ctx.env.DB.batch = (async (stmts) => {
+      if (failNextBatch) {
+        failNextBatch = false;
+        throw new Error('Simulated D1 batch persistence failure');
+      }
+      return realBatch(stmts);
+    }) as typeof ctx.env.DB.batch;
+
+    const assertUntouched = async () => {
+      const cRow = await ctx.env.DB.prepare(
+        `SELECT status, granted_scopes_json, encrypted_access_token, encrypted_refresh_token FROM cloudflare_oauth_connections WHERE id = ?`
+      )
+        .bind(connId)
+        .first<{ status: string; granted_scopes_json: string; encrypted_access_token: string; encrypted_refresh_token: string }>();
+      expect(cRow?.status).toBe('connected');
+      expect(cRow?.granted_scopes_json).toBe(conn.granted_scopes_json);
+      expect(cRow?.encrypted_access_token).toBe(conn.encrypted_access_token);
+      expect(cRow?.encrypted_refresh_token).toBe(conn.encrypted_refresh_token);
+
+      for (const orig of [primary, sibling]) {
+        const aRow = await ctx.env.DB.prepare(
+          `SELECT status, scope_grant_status, encrypted_access_token, encrypted_refresh_token FROM cloudflare_accounts WHERE id = ?`
+        )
+          .bind(orig.id)
+          .first<{ status: string; scope_grant_status: string; encrypted_access_token: string; encrypted_refresh_token: string }>();
+        expect(aRow?.status).toBe('connected');
+        expect(aRow?.scope_grant_status).toBe('provider_confirmed_full');
+        expect(aRow?.encrypted_access_token).toBe(orig.encrypted_access_token);
+        expect(aRow?.encrypted_refresh_token).toBe(orig.encrypted_refresh_token);
+      }
+    };
+
+    // 1. /integrations/cloudflare/refresh batch failure on failClosed
+    state.nextRefreshScope = '';
+    failNextBatch = true;
+    const res1 = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/integrations/cloudflare/refresh', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${owner.sessionToken}`,
+          'X-CSRF-Token': owner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ connectionId: connId }),
+      }),
+      ctx.env
+    );
+    expect(res1.status).toBe(500);
+    await assertUntouched();
+
+    // 2. quick-connect batch failure on success path
+    state.nextRefreshScope =
+      'account-settings.read memberships.read user-details.read workers-scripts.metadata_read workers-scripts.content_read';
+    failNextBatch = true;
+    const res2 = await ctx.app.fetch(
+      new Request(`https://test.worker-manager.local/api/accounts/${primary.id}/quick-connect`, {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${owner.sessionToken}`,
+          'X-CSRF-Token': owner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ mode: 'refresh' }),
+      }),
+      ctx.env
+    );
+    expect(res2.status).toBe(500);
+    await assertUntouched();
+
+    // 3. performOAuthTokenRefresh batch failure via resolveAccountToken
+    const nearExpiryAcct: CloudflareAccountRow = {
+      ...primary,
+      token_expires_at: new Date(Date.now() - 60_000).toISOString(),
+    };
+    state.nextRefreshScope = 'invalid.scope';
+    failNextBatch = true;
+    await expect(resolveAccountToken(ctx.env, nearExpiryAcct)).rejects.toThrow(/Simulated D1 batch persistence failure/);
+    await assertUntouched();
+  });
+});
+
+describe('Phase 1F-A.5: OAuth Downgrade and Pending-State Safety', () => {
+  const cleanups: Array<() => void> = [];
+
+  afterEach(() => {
+    while (cleanups.length > 0) {
+      cleanups.pop()?.();
+    }
+  });
+
+  function extractTxCookieHeader(res: Response): string {
+    const sc = res.headers.get('set-cookie') || '';
+    const match = sc.match(/(clareos_cf_oauth_tx_[A-Za-z0-9_-]+=[^;]+)/);
+    return match?.[1] || '';
+  }
+
+  function createPhase5MockEnv(opts?: {
+    accounts?: Array<{ id: string; name: string; type?: string }>;
+    initialScope?: unknown;
+    hasScopeOnExchange?: boolean;
+  }) {
+    const state = {
+      accounts: opts?.accounts ?? [
+        { id: 'a'.repeat(32), name: 'Primary Edge', type: 'standard' },
+        { id: 'b'.repeat(32), name: 'Secondary Edge', type: 'standard' },
+      ],
+      includeExchangeScope: opts?.hasScopeOnExchange ?? true,
+      nextExchangeScope: opts?.initialScope as unknown,
+      exchangeCounter: 0,
+      lastAccessToken: '',
+      lastRefreshToken: '',
+    };
+
+    const ctx = createTestEnv(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'https://dash.cloudflare.com/oauth2/token') {
+        state.exchangeCounter++;
+        const access = `cfat_a5_ex_${state.exchangeCounter}_secret`;
+        const refresh = `cfrt_a5_ex_${state.exchangeCounter}_secret`;
+        state.lastAccessToken = access;
+        state.lastRefreshToken = refresh;
+        const payload: Record<string, unknown> = {
+          access_token: access,
+          refresh_token: refresh,
+          expires_in: 3600,
+        };
+        if (state.includeExchangeScope && state.nextExchangeScope !== undefined) {
+          payload.scope = state.nextExchangeScope;
+        }
+        return new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url === 'https://dash.cloudflare.com/oauth2/userinfo') {
+        return new Response(
+          JSON.stringify({ sub: 'cf-sub-a5', email: 'cf-a5@example.com', name: 'Phase5 Operator' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/client/v4/accounts?')) {
+        return new Response(
+          JSON.stringify({ success: true, errors: [], result: state.accounts }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ success: true, errors: [], result: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    cleanups.push(ctx.cleanup);
+    return { ctx, state };
+  }
+
+  it('additive-upgrade omitted scope preserves previous confirmed grants without silent expansion on both OAuth callbacks, while handling empty/invalid/partial/full and intentional reauth', async () => {
+    const acctOne = '1'.repeat(32);
+    const initialScopes = [
+      'account-settings.read',
+      'memberships.read',
+      'user-details.read',
+      'workers-scripts.metadata_read',
+    ];
+    const extraRequestedScope = 'dns.read';
+
+    // 1. /api/integrations/cloudflare/callback additive upgrade tests
+    {
+      const { ctx, state } = createPhase5MockEnv({
+        accounts: [{ id: acctOne, name: 'Integ Upgrade Edge' }],
+        initialScope: initialScopes.join(' '),
+      });
+      const owner = await registerTestUser(ctx.app, ctx.env, { email: 'a5-integ-upgrade@example.com' });
+
+      // Save D1 permission config strictly to initialScopes so unioned additive upgrades request exact scopes
+      await ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/integrations/cloudflare/permissions/config', {
+          method: 'PUT',
+          headers: {
+            Cookie: `wm_session=${owner.sessionToken}`,
+            'X-CSRF-Token': owner.csrfToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            activeProfileIds: [],
+            customProfileIds: [],
+            selectedGroups: [],
+            includedScopes: initialScopes,
+            excludedScopes: [],
+          }),
+        }),
+        ctx.env
+      );
+
+      // Initial connection with 4 confirmed scopes
+      const initConnect = await ctx.app.fetch(
+        new Request(
+          `https://test.worker-manager.local/api/integrations/cloudflare/connect?mode=json&scopes=${encodeURIComponent(initialScopes.join(','))}`,
+          { headers: { Cookie: `wm_session=${owner.sessionToken}` } }
+        ),
+        ctx.env
+      );
+      const initTx = extractTxCookieHeader(initConnect);
+      const initState = new URL(((await initConnect.json()) as { url: string }).url).searchParams.get('state')!;
+      const initCb = await ctx.app.fetch(
+        new Request(
+          `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=c1&state=${encodeURIComponent(initState)}`,
+          { headers: { Cookie: initTx } }
+        ),
+        ctx.env
+      );
+      expect(initCb.status).toBe(200);
+
+      const connBefore = await ctx.env.DB.prepare(
+        `SELECT id, encrypted_access_token, encrypted_refresh_token, granted_scopes_json FROM cloudflare_oauth_connections WHERE organization_id = ?`
+      )
+        .bind(owner.user.organizationId)
+        .first<{ id: string; encrypted_access_token: string; encrypted_refresh_token: string; granted_scopes_json: string }>();
+      const connId = connBefore!.id;
+      expect(JSON.parse(connBefore!.granted_scopes_json)).toEqual(initialScopes);
+
+      // Helper to start additive grant_additional_scopes and invoke callback
+      const runAdditiveCallback = async (opts: { includeScope: boolean; scope?: unknown }) => {
+        const upConnect = await ctx.app.fetch(
+          new Request(
+            `https://test.worker-manager.local/api/integrations/cloudflare/connect?mode=json&connectionId=${encodeURIComponent(connId)}&intent=grant_additional_scopes&scopes=${encodeURIComponent(extraRequestedScope)}`,
+            { headers: { Cookie: `wm_session=${owner.sessionToken}` } }
+          ),
+          ctx.env
+        );
+        expect(upConnect.status).toBe(200);
+        const tx = extractTxCookieHeader(upConnect);
+        const st = new URL(((await upConnect.json()) as { url: string }).url).searchParams.get('state')!;
+        state.includeExchangeScope = opts.includeScope;
+        state.nextExchangeScope = opts.scope;
+        return ctx.app.fetch(
+          new Request(
+            `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=c_up&state=${encodeURIComponent(st)}`,
+            { headers: { Cookie: tx } }
+          ),
+          ctx.env
+        );
+      };
+
+      // (a) Explicit empty -> HTTP 409, previous credentials & scopes intact
+      const emptyCb = await runAdditiveCallback({ includeScope: true, scope: '' });
+      expect(emptyCb.status).toBe(409);
+
+      // (b) Invalid provider scope -> HTTP 409, previous credentials & scopes intact
+      const invalidCb = await runAdditiveCallback({ includeScope: true, scope: 'openid profile invalid_scope' });
+      expect(invalidCb.status).toBe(409);
+
+      // (c) Partial grant omitting previous scope -> HTTP 409, previous credentials & scopes intact
+      const partialCb = await runAdditiveCallback({
+        includeScope: true,
+        scope: 'account-settings.read memberships.read user-details.read dns.read',
+      });
+      expect(partialCb.status).toBe(409);
+
+      const connAfterBlocked = await ctx.env.DB.prepare(
+        `SELECT status, encrypted_access_token, encrypted_refresh_token, granted_scopes_json FROM cloudflare_oauth_connections WHERE id = ?`
+      )
+        .bind(connId)
+        .first<{ status: string; encrypted_access_token: string; encrypted_refresh_token: string; granted_scopes_json: string }>();
+      expect(connAfterBlocked?.status).toBe('connected');
+      expect(connAfterBlocked?.encrypted_access_token).toBe(connBefore!.encrypted_access_token);
+      expect(connAfterBlocked?.encrypted_refresh_token).toBe(connBefore!.encrypted_refresh_token);
+      expect(JSON.parse(connAfterBlocked!.granted_scopes_json)).toEqual(initialScopes);
+
+      // (d) Omitted `scope` -> preserves previously confirmed 4 scopes as omitted_identical_inferred (does NOT silently add dns.read!)
+      const omittedCb = await runAdditiveCallback({ includeScope: false });
+      expect(omittedCb.status).toBe(200);
+
+      const connAfterOmitted = await ctx.env.DB.prepare(
+        `SELECT granted_scopes_json, requested_scopes_json FROM cloudflare_oauth_connections WHERE id = ?`
+      )
+        .bind(connId)
+        .first<{ granted_scopes_json: string; requested_scopes_json: string }>();
+      expect(JSON.parse(connAfterOmitted!.granted_scopes_json)).toEqual(initialScopes);
+      expect(JSON.parse(connAfterOmitted!.granted_scopes_json)).not.toContain(extraRequestedScope);
+      expect(JSON.parse(connAfterOmitted!.requested_scopes_json)).toContain(extraRequestedScope);
+
+      const acctAfterOmitted = await ctx.env.DB.prepare(
+        `SELECT granted_scopes_json, missing_scopes_json, scope_grant_status FROM cloudflare_accounts WHERE organization_id = ? AND cf_account_id = ?`
+      )
+        .bind(owner.user.organizationId, acctOne)
+        .first<{ granted_scopes_json: string; missing_scopes_json: string; scope_grant_status: string }>();
+      expect(JSON.parse(acctAfterOmitted!.granted_scopes_json)).toEqual(initialScopes);
+      expect(JSON.parse(acctAfterOmitted!.missing_scopes_json)).toEqual([extraRequestedScope]);
+      expect(acctAfterOmitted!.scope_grant_status).toBe('omitted_identical_inferred');
+
+      // (e) Full provider-confirmed upgrade succeeds and expands scopes
+      const fullScopes = [...initialScopes, extraRequestedScope];
+      const fullCb = await runAdditiveCallback({ includeScope: true, scope: fullScopes.join(' ') });
+      expect(fullCb.status).toBe(200);
+      const acctAfterFull = await ctx.env.DB.prepare(
+        `SELECT granted_scopes_json, missing_scopes_json, scope_grant_status FROM cloudflare_accounts WHERE organization_id = ? AND cf_account_id = ?`
+      )
+        .bind(owner.user.organizationId, acctOne)
+        .first<{ granted_scopes_json: string; missing_scopes_json: string; scope_grant_status: string }>();
+      expect(JSON.parse(acctAfterFull!.granted_scopes_json)).toEqual(fullScopes);
+      expect(JSON.parse(acctAfterFull!.missing_scopes_json)).toEqual([]);
+      expect(acctAfterFull!.scope_grant_status).toBe('provider_confirmed_full');
+
+      // (f) Intentional config-driven reauthorization reduction continues working
+      await ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/integrations/cloudflare/permissions/config', {
+          method: 'PUT',
+          headers: {
+            Cookie: `wm_session=${owner.sessionToken}`,
+            'X-CSRF-Token': owner.csrfToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            activeProfileIds: [],
+            customProfileIds: [],
+            selectedGroups: [],
+            includedScopes: ['account-settings.read', 'memberships.read', 'user-details.read'],
+            excludedScopes: [],
+          }),
+        }),
+        ctx.env
+      );
+      const reauthStart = await ctx.app.fetch(
+        new Request(
+          `https://test.worker-manager.local/api/integrations/cloudflare/connect?mode=json&connectionId=${encodeURIComponent(connId)}&intent=reauthorize`,
+          { headers: { Cookie: `wm_session=${owner.sessionToken}` } }
+        ),
+        ctx.env
+      );
+      const reauthTx = extractTxCookieHeader(reauthStart);
+      const reauthState = new URL(((await reauthStart.json()) as { url: string }).url).searchParams.get('state')!;
+      state.includeExchangeScope = true;
+      state.nextExchangeScope = 'account-settings.read memberships.read user-details.read';
+      const reauthCb = await ctx.app.fetch(
+        new Request(
+          `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=c_reauth&state=${encodeURIComponent(reauthState)}`,
+          { headers: { Cookie: reauthTx } }
+        ),
+        ctx.env
+      );
+      expect(reauthCb.status).toBe(200);
+      const connAfterReauth = await ctx.env.DB.prepare(
+        `SELECT granted_scopes_json FROM cloudflare_oauth_connections WHERE id = ?`
+      )
+        .bind(connId)
+        .first<{ granted_scopes_json: string }>();
+      expect(JSON.parse(connAfterReauth!.granted_scopes_json)).toEqual([
+        'account-settings.read',
+        'memberships.read',
+        'user-details.read',
+      ]);
+    }
+
+    // 2. /api/accounts/oauth/callback additive upgrade omitted scope (both selectAccounts=0 and selectAccounts=1 + /confirm)
+    {
+      const { ctx, state } = createPhase5MockEnv({
+        accounts: [{ id: acctOne, name: 'Direct Upgrade Edge' }],
+        initialScope: initialScopes.join(' '),
+      });
+      const owner = await registerTestUser(ctx.app, ctx.env, { email: 'a5-acct-omit@example.com' });
+
+      const startInit = await ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/accounts/oauth/start', {
+          method: 'POST',
+          headers: {
+            Cookie: `wm_session=${owner.sessionToken}`,
+            'X-CSRF-Token': owner.csrfToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ selectAccounts: false, scopes: initialScopes }),
+        }),
+        ctx.env
+      );
+      const stInit = new URL(((await startInit.json()) as { url: string }).url).searchParams.get('state')!;
+      const cbInit = await ctx.app.fetch(
+        new Request(
+          `https://test.worker-manager.local/api/accounts/oauth/callback?code=d1&state=${encodeURIComponent(stInit)}`,
+          { headers: { Cookie: `wm_session=${owner.sessionToken}` } }
+        ),
+        ctx.env
+      );
+      expect(cbInit.status).toBe(200);
+
+      const acctRow = await ctx.env.DB.prepare(
+        `SELECT id, granted_scopes_json FROM cloudflare_accounts WHERE organization_id = ?`
+      )
+        .bind(owner.user.organizationId)
+        .first<{ id: string; granted_scopes_json: string }>();
+      expect(JSON.parse(acctRow!.granted_scopes_json)).toEqual(initialScopes);
+
+      // (a) selectAccounts=0: request additive upgrade with dns.read, provider omits `scope`
+      const startUp = await ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/accounts/oauth/start', {
+          method: 'POST',
+          headers: {
+            Cookie: `wm_session=${owner.sessionToken}`,
+            'X-CSRF-Token': owner.csrfToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            selectAccounts: false,
+            targetAccountId: acctRow!.id,
+            scopes: [...initialScopes, extraRequestedScope],
+          }),
+        }),
+        ctx.env
+      );
+      const stUp = new URL(((await startUp.json()) as { url: string }).url).searchParams.get('state')!;
+      state.includeExchangeScope = false;
+      state.nextExchangeScope = undefined;
+      const cbUp = await ctx.app.fetch(
+        new Request(
+          `https://test.worker-manager.local/api/accounts/oauth/callback?code=d_omit&state=${encodeURIComponent(stUp)}`,
+          { headers: { Cookie: `wm_session=${owner.sessionToken}` } }
+        ),
+        ctx.env
+      );
+      expect(cbUp.status).toBe(200);
+
+      const acctAfter = await ctx.env.DB.prepare(
+        `SELECT granted_scopes_json, missing_scopes_json, scope_grant_status FROM cloudflare_accounts WHERE id = ?`
+      )
+        .bind(acctRow!.id)
+        .first<{ granted_scopes_json: string; missing_scopes_json: string; scope_grant_status: string }>();
+      expect(JSON.parse(acctAfter!.granted_scopes_json)).toEqual(initialScopes);
+      expect(JSON.parse(acctAfter!.granted_scopes_json)).not.toContain(extraRequestedScope);
+      expect(JSON.parse(acctAfter!.missing_scopes_json)).toContain(extraRequestedScope);
+      expect(acctAfter!.scope_grant_status).toBe('omitted_identical_inferred');
+
+      // (b) selectAccounts=1 + /confirm (without targetAccountId at start): additive upgrade omitted scope also preserves initialScopes without silent expansion
+      const startUpSel = await ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/accounts/oauth/start', {
+          method: 'POST',
+          headers: {
+            Cookie: `wm_session=${owner.sessionToken}`,
+            'X-CSRF-Token': owner.csrfToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            selectAccounts: true,
+            scopes: [...initialScopes, extraRequestedScope],
+          }),
+        }),
+        ctx.env
+      );
+      const stUpSel = new URL(((await startUpSel.json()) as { url: string }).url).searchParams.get('state')!;
+      state.includeExchangeScope = false;
+      state.nextExchangeScope = undefined;
+      const cbUpSel = await ctx.app.fetch(
+        new Request(
+          `https://test.worker-manager.local/api/accounts/oauth/callback?code=d_omit_sel&state=${encodeURIComponent(stUpSel)}`,
+          { headers: { Cookie: `wm_session=${owner.sessionToken}` } }
+        ),
+        ctx.env
+      );
+      expect(cbUpSel.status).toBe(200);
+      const pendingToken = (await cbUpSel.text()).match(/"pendingToken":"([^"]+)"/)![1];
+      const confirmSel = await ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/accounts/oauth/confirm', {
+          method: 'POST',
+          headers: {
+            Cookie: `wm_session=${owner.sessionToken}`,
+            'X-CSRF-Token': owner.csrfToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            pendingToken,
+            selectedCfAccountIds: [acctOne],
+            targetAccountId: acctRow!.id,
+          }),
+        }),
+        ctx.env
+      );
+      expect(confirmSel.status).toBe(201);
+      const acctAfterSel = await ctx.env.DB.prepare(
+        `SELECT granted_scopes_json, missing_scopes_json, scope_grant_status FROM cloudflare_accounts WHERE id = ?`
+      )
+        .bind(acctRow!.id)
+        .first<{ granted_scopes_json: string; missing_scopes_json: string; scope_grant_status: string }>();
+      expect(JSON.parse(acctAfterSel!.granted_scopes_json)).toEqual(initialScopes);
+      expect(JSON.parse(acctAfterSel!.granted_scopes_json)).not.toContain(extraRequestedScope);
+      expect(JSON.parse(acctAfterSel!.missing_scopes_json)).toContain(extraRequestedScope);
+      expect(acctAfterSel!.scope_grant_status).toBe('omitted_identical_inferred');
+    }
+  });
+
+  it('selectAccounts=0 rejects entire multi-account callback with HTTP 409 when any account would be downgraded, without partial persistence or retaining rejected credentials', async () => {
+    const acctA = 'a'.repeat(32);
+    const acctB = 'b'.repeat(32);
+    const { ctx, state } = createPhase5MockEnv({
+      accounts: [{ id: acctB, name: 'Broader Connected' }],
+      initialScope: 'account-settings.read memberships.read user-details.read dns.read d1.read',
+    });
+    const owner = await registerTestUser(ctx.app, ctx.env, { email: 'a5-multi0@example.com' });
+
+    // Connect acctB first with 5 scopes including d1.read
+    const start1 = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/accounts/oauth/start', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${owner.sessionToken}`,
+          'X-CSRF-Token': owner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          selectAccounts: false,
+          scopes: ['account-settings.read', 'memberships.read', 'user-details.read', 'dns.read', 'd1.read'],
+        }),
+      }),
+      ctx.env
+    );
+    const st1 = new URL(((await start1.json()) as { url: string }).url).searchParams.get('state')!;
+    const cb1 = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/accounts/oauth/callback?code=m1&state=${encodeURIComponent(st1)}`,
+        { headers: { Cookie: `wm_session=${owner.sessionToken}` } }
+      ),
+      ctx.env
+    );
+    expect(cb1.status).toBe(200);
+
+    const beforeAcctB = await ctx.env.DB.prepare(
+      `SELECT id, encrypted_access_token, encrypted_refresh_token, granted_scopes_json FROM cloudflare_accounts WHERE organization_id = ? AND cf_account_id = ?`
+    )
+      .bind(owner.user.organizationId, acctB)
+      .first<{ id: string; encrypted_access_token: string; encrypted_refresh_token: string; granted_scopes_json: string }>();
+
+    // Now provider returns BOTH acctA (new) and acctB (existing connected), requesting additive upgrade + workers-scripts.edit,
+    // while dropping d1.read.
+    state.accounts = [
+      { id: acctA, name: 'New Account A', type: 'standard' },
+      { id: acctB, name: 'Broader Connected', type: 'standard' },
+    ];
+    state.includeExchangeScope = true;
+    state.nextExchangeScope =
+      'account-settings.read memberships.read user-details.read dns.read workers-scripts.edit';
+
+    const start2 = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/accounts/oauth/start', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${owner.sessionToken}`,
+          'X-CSRF-Token': owner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          selectAccounts: false,
+          scopes: [
+            'account-settings.read',
+            'memberships.read',
+            'user-details.read',
+            'dns.read',
+            'd1.read',
+            'workers-scripts.edit',
+          ],
+        }),
+      }),
+      ctx.env
+    );
+    const st2 = new URL(((await start2.json()) as { url: string }).url).searchParams.get('state')!;
+    const cb2 = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/accounts/oauth/callback?code=m2&state=${encodeURIComponent(st2)}`,
+        { headers: { Cookie: `wm_session=${owner.sessionToken}` } }
+      ),
+      ctx.env
+    );
+    expect(cb2.status).toBe(409);
+    const html2 = await cb2.text();
+    expect(html2).toContain('OAUTH_AUTH_ERROR');
+    expect(html2).not.toContain(state.lastAccessToken);
+    expect(html2).not.toContain(state.lastRefreshToken);
+
+    // Acct A must NOT have been created, and Acct B must retain exact original credentials and scopes
+    const allAccts = await ctx.env.DB.prepare(
+      `SELECT id, cf_account_id, encrypted_access_token, encrypted_refresh_token, granted_scopes_json FROM cloudflare_accounts WHERE organization_id = ?`
+    )
+      .bind(owner.user.organizationId)
+      .all<{ id: string; cf_account_id: string; encrypted_access_token: string; encrypted_refresh_token: string; granted_scopes_json: string }>();
+    expect(allAccts.results).toHaveLength(1);
+    expect(allAccts.results[0].cf_account_id).toBe(acctB);
+    expect(allAccts.results[0].encrypted_access_token).toBe(beforeAcctB!.encrypted_access_token);
+    expect(allAccts.results[0].encrypted_refresh_token).toBe(beforeAcctB!.encrypted_refresh_token);
+    expect(allAccts.results[0].granted_scopes_json).toBe(beforeAcctB!.granted_scopes_json);
+  });
+
+  it('selectAccounts=1 and /confirm preserve pending authorization on 409 downgrade, allow retry, isolate across users/orgs, and consume pending once', async () => {
+    const acctA = 'a'.repeat(32);
+    const acctB = 'b'.repeat(32);
+    const { ctx, state } = createPhase5MockEnv({
+      accounts: [{ id: acctA, name: 'Connected Acct A' }],
+      initialScope: 'account-settings.read memberships.read user-details.read dns.read d1.read',
+    });
+    const owner = await registerTestUser(ctx.app, ctx.env, { email: 'a5-pend-owner@example.com' });
+    const sameOrgColleague = await addOrgMember(
+      ctx,
+      owner.user.organizationId,
+      'a5-pend-colleague@example.com',
+      'org_admin'
+    );
+    const otherOrgUser = await registerTestUser(ctx.app, ctx.env, { email: 'a5-pend-otherorg@example.com' });
+
+    // 1. Seed connected Acct A with d1.read
+    const sInit = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/accounts/oauth/start', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${owner.sessionToken}`,
+          'X-CSRF-Token': owner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          selectAccounts: false,
+          scopes: ['account-settings.read', 'memberships.read', 'user-details.read', 'dns.read', 'd1.read'],
+        }),
+      }),
+      ctx.env
+    );
+    const stInit = new URL(((await sInit.json()) as { url: string }).url).searchParams.get('state')!;
+    const cbInit = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/accounts/oauth/callback?code=pi1&state=${encodeURIComponent(stInit)}`,
+        { headers: { Cookie: `wm_session=${owner.sessionToken}` } }
+      ),
+      ctx.env
+    );
+    expect(cbInit.status).toBe(200);
+
+    const acctARow = await ctx.env.DB.prepare(
+      `SELECT id, encrypted_access_token, granted_scopes_json FROM cloudflare_accounts WHERE organization_id = ? AND cf_account_id = ?`
+    )
+      .bind(owner.user.organizationId, acctA)
+      .first<{ id: string; encrypted_access_token: string; granted_scopes_json: string }>();
+
+    // 2. selectAccounts=1 WITH targetAccountId + partial downgrade -> HTTP 409 BEFORE inserting cloudflare_oauth_pending
+    state.nextExchangeScope = 'account-settings.read memberships.read user-details.read dns.read'; // omits d1.read
+    const sTargetDown = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/accounts/oauth/start', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${owner.sessionToken}`,
+          'X-CSRF-Token': owner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          selectAccounts: true,
+          targetAccountId: acctARow!.id,
+          scopes: ['account-settings.read', 'memberships.read', 'user-details.read', 'dns.read', 'd1.read', 'workers-scripts.edit'],
+        }),
+      }),
+      ctx.env
+    );
+    const stTargetDown = new URL(((await sTargetDown.json()) as { url: string }).url).searchParams.get('state')!;
+    const cbTargetDown = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/accounts/oauth/callback?code=pt_down&state=${encodeURIComponent(stTargetDown)}`,
+        { headers: { Cookie: `wm_session=${owner.sessionToken}` } }
+      ),
+      ctx.env
+    );
+    expect(cbTargetDown.status).toBe(409);
+    const pendingZeroCount = await ctx.env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM cloudflare_oauth_pending WHERE organization_id = ?`
+    )
+      .bind(owner.user.organizationId)
+      .first<{ cnt: number }>();
+    expect(pendingZeroCount?.cnt).toBe(0);
+
+    // 3. selectAccounts=1 WITHOUT targetAccountId covering Acct A (connected) and Acct B (new) with partial scope (drops d1.read)
+    state.accounts = [
+      { id: acctA, name: 'Connected Acct A', type: 'standard' },
+      { id: acctB, name: 'New Acct B', type: 'standard' },
+    ];
+    state.nextExchangeScope = 'account-settings.read memberships.read user-details.read dns.read';
+    const sMulti = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/accounts/oauth/start', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${owner.sessionToken}`,
+          'X-CSRF-Token': owner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          selectAccounts: true,
+          scopes: ['account-settings.read', 'memberships.read', 'user-details.read', 'dns.read', 'd1.read'],
+        }),
+      }),
+      ctx.env
+    );
+    const stMulti = new URL(((await sMulti.json()) as { url: string }).url).searchParams.get('state')!;
+    const cbMulti = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/accounts/oauth/callback?code=pm_multi&state=${encodeURIComponent(stMulti)}`,
+        { headers: { Cookie: `wm_session=${owner.sessionToken}` } }
+      ),
+      ctx.env
+    );
+    expect(cbMulti.status).toBe(200);
+    const pendingToken = (await cbMulti.text()).match(/"pendingToken":"([^"]+)"/)![1];
+
+    // Cross-user (same org) & cross-org isolation on /pending/:token and /confirm
+    for (const outsider of [sameOrgColleague, otherOrgUser]) {
+      const pRes = await ctx.app.fetch(
+        new Request(`https://test.worker-manager.local/api/accounts/oauth/pending/${encodeURIComponent(pendingToken)}`, {
+          headers: { Cookie: `wm_session=${outsider.sessionToken}` },
+        }),
+        ctx.env
+      );
+      expect(pRes.status).toBe(404);
+
+      const cRes = await ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/accounts/oauth/confirm', {
+          method: 'POST',
+          headers: {
+            Cookie: `wm_session=${outsider.sessionToken}`,
+            'X-CSRF-Token': outsider.csrfToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ pendingToken, selectedCfAccountIds: [acctB] }),
+        }),
+        ctx.env
+      );
+      expect(cRes.status).toBe(404);
+    }
+
+    // Confirming [acctA, acctB] triggers HTTP 409 (acctA protected), does NOT write acctB, and leaves pendingToken unconsumed & unscrubbed
+    const confirm409 = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/accounts/oauth/confirm', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${owner.sessionToken}`,
+          'X-CSRF-Token': owner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ pendingToken, selectedCfAccountIds: [acctA, acctB] }),
+      }),
+      ctx.env
+    );
+    expect(confirm409.status).toBe(409);
+    expect(((await confirm409.json()) as { code: string }).code).toBe('OAUTH_DOWNGRADE_BLOCKED');
+
+    const pendingAfter409 = await ctx.env.DB.prepare(
+      `SELECT consumed_at, encrypted_access_token FROM cloudflare_oauth_pending WHERE organization_id = ?`
+    )
+      .bind(owner.user.organizationId)
+      .first<{ consumed_at: string | null; encrypted_access_token: string }>();
+    expect(pendingAfter409?.consumed_at).toBeNull();
+    expect(pendingAfter409?.encrypted_access_token).not.toBe('[CONSUMED]');
+
+    const acctBAfter409 = await ctx.env.DB.prepare(
+      `SELECT id FROM cloudflare_accounts WHERE organization_id = ? AND cf_account_id = ?`
+    )
+      .bind(owner.user.organizationId, acctB)
+      .first();
+    expect(acctBAfter409).toBeNull();
+
+    // Retry with SAME pendingToken selecting [acctB] succeeds (201) and consumes & scrubs pending row exactly once
+    const retryConfirm = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/accounts/oauth/confirm', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${owner.sessionToken}`,
+          'X-CSRF-Token': owner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ pendingToken, selectedCfAccountIds: [acctB] }),
+      }),
+      ctx.env
+    );
+    expect(retryConfirm.status).toBe(201);
+
+    const pendingAfter201 = await ctx.env.DB.prepare(
+      `SELECT consumed_at, encrypted_access_token, encrypted_refresh_token FROM cloudflare_oauth_pending WHERE organization_id = ?`
+    )
+      .bind(owner.user.organizationId)
+      .first<{ consumed_at: string | null; encrypted_access_token: string; encrypted_refresh_token: string | null }>();
+    expect(pendingAfter201?.consumed_at).toBeTruthy();
+    expect(pendingAfter201?.encrypted_access_token).toBe('[CONSUMED]');
+    expect(pendingAfter201?.encrypted_refresh_token).toBeNull();
+
+    // Replay returns 404
+    const replayConfirm = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/accounts/oauth/confirm', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${owner.sessionToken}`,
+          'X-CSRF-Token': owner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ pendingToken, selectedCfAccountIds: [acctB] }),
+      }),
+      ctx.env
+    );
+    expect(replayConfirm.status).toBe(404);
+  });
+
+  it('rolls back atomic D1 batch on failure in selectAccounts=0 and /confirm without partial accounts or burned pending tokens', async () => {
+    const acctA = 'a'.repeat(32);
+    const acctB = 'b'.repeat(32);
+    const { ctx } = createPhase5MockEnv({
+      accounts: [
+        { id: acctA, name: 'Batch Acct A' },
+        { id: acctB, name: 'Batch Acct B' },
+      ],
+      initialScope: 'account-settings.read memberships.read user-details.read dns.read',
+    });
+    const owner = await registerTestUser(ctx.app, ctx.env, { email: 'a5-batch@example.com' });
+
+    const realBatch = ctx.env.DB.batch.bind(ctx.env.DB);
+    let failNextBatch = false;
+    ctx.env.DB.batch = (async (stmts) => {
+      if (failNextBatch) {
+        failNextBatch = false;
+        throw new Error('Simulated D1 batch failure midway');
+      }
+      return realBatch(stmts);
+    }) as typeof ctx.env.DB.batch;
+
+    // 1. selectAccounts=0 DB.batch failure -> HTTP 500, zero accounts committed
+    const s0 = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/accounts/oauth/start', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${owner.sessionToken}`,
+          'X-CSRF-Token': owner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ selectAccounts: false }),
+      }),
+      ctx.env
+    );
+    const st0 = new URL(((await s0.json()) as { url: string }).url).searchParams.get('state')!;
+    failNextBatch = true;
+    const cb0 = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/accounts/oauth/callback?code=b0&state=${encodeURIComponent(st0)}`,
+        { headers: { Cookie: `wm_session=${owner.sessionToken}` } }
+      ),
+      ctx.env
+    );
+    expect(cb0.status).toBe(500);
+    const acctsAfter0 = await ctx.env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM cloudflare_accounts WHERE organization_id = ?`
+    )
+      .bind(owner.user.organizationId)
+      .first<{ cnt: number }>();
+    expect(acctsAfter0?.cnt).toBe(0);
+
+    // 2. selectAccounts=1 + /confirm DB.batch failure -> HTTP 500, zero accounts committed, pending row NOT burned, retry succeeds
+    const s1 = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/accounts/oauth/start', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${owner.sessionToken}`,
+          'X-CSRF-Token': owner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ selectAccounts: true }),
+      }),
+      ctx.env
+    );
+    const st1 = new URL(((await s1.json()) as { url: string }).url).searchParams.get('state')!;
+    const cb1 = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/accounts/oauth/callback?code=b1&state=${encodeURIComponent(st1)}`,
+        { headers: { Cookie: `wm_session=${owner.sessionToken}` } }
+      ),
+      ctx.env
+    );
+    expect(cb1.status).toBe(200);
+    const pendingToken = (await cb1.text()).match(/"pendingToken":"([^"]+)"/)![1];
+
+    failNextBatch = true;
+    const failedConfirm = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/accounts/oauth/confirm', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${owner.sessionToken}`,
+          'X-CSRF-Token': owner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ pendingToken, selectedCfAccountIds: [acctA, acctB] }),
+      }),
+      ctx.env
+    );
+    expect(failedConfirm.status).toBe(500);
+
+    const acctsAfterFailConfirm = await ctx.env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM cloudflare_accounts WHERE organization_id = ?`
+    )
+      .bind(owner.user.organizationId)
+      .first<{ cnt: number }>();
+    expect(acctsAfterFailConfirm?.cnt).toBe(0);
+
+    const pendingPreserved = await ctx.env.DB.prepare(
+      `SELECT consumed_at, encrypted_access_token FROM cloudflare_oauth_pending WHERE organization_id = ?`
+    )
+      .bind(owner.user.organizationId)
+      .first<{ consumed_at: string | null; encrypted_access_token: string }>();
+    expect(pendingPreserved?.consumed_at).toBeNull();
+    expect(pendingPreserved?.encrypted_access_token).not.toBe('[CONSUMED]');
+
+    // Retry succeeds cleanly with same pendingToken
+    const retryOk = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/accounts/oauth/confirm', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${owner.sessionToken}`,
+          'X-CSRF-Token': owner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ pendingToken, selectedCfAccountIds: [acctA, acctB] }),
+      }),
+      ctx.env
+    );
+    expect(retryOk.status).toBe(201);
+    const acctsAfterRetry = await ctx.env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM cloudflare_accounts WHERE organization_id = ?`
+    )
+      .bind(owner.user.organizationId)
+      .first<{ cnt: number }>();
+    expect(acctsAfterRetry?.cnt).toBe(2);
+  });
+
+  it('scrubs PKCE verifier in finally even when decryption or client configuration fails after state consumption, without scrubbing unconsumed states', async () => {
+    const { ctx } = createPhase5MockEnv();
+    const owner = await registerTestUser(ctx.app, ctx.env, { email: 'a5-pkce@example.com' });
+    const otherUser = await registerTestUser(ctx.app, ctx.env, { email: 'a5-pkce-other@example.com' });
+
+    const startNewState = async () => {
+      const res = await ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/accounts/oauth/start', {
+          method: 'POST',
+          headers: {
+            Cookie: `wm_session=${owner.sessionToken}`,
+            'X-CSRF-Token': owner.csrfToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({}),
+        }),
+        ctx.env
+      );
+      return new URL(((await res.json()) as { url: string }).url).searchParams.get('state')!;
+    };
+
+    // 1. Unconsumed cross-user state must NOT be scrubbed
+    const state1 = await startNewState();
+    const hash1 = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(state1))))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    const crossUserCb = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/accounts/oauth/callback?code=c1&state=${encodeURIComponent(state1)}`,
+        { headers: { Cookie: `wm_session=${otherUser.sessionToken}` } }
+      ),
+      ctx.env
+    );
+    expect(crossUserCb.status).toBe(403);
+    const row1 = await ctx.env.DB.prepare(
+      `SELECT consumed_at, code_verifier_encrypted, code_verifier_iv FROM oauth_states WHERE state_hash = ?`
+    )
+      .bind(hash1)
+      .first<{ consumed_at: string | null; code_verifier_encrypted: string; code_verifier_iv: string }>();
+    expect(row1?.consumed_at).toBeNull();
+    expect(row1?.code_verifier_encrypted).not.toBe('[CONSUMED]');
+    expect(row1?.code_verifier_iv).not.toBe('');
+
+    // 2. Consumed state whose verifier decryption throws (corrupted ciphertext) still scrubs verifier & IV in finally
+    await ctx.env.DB.prepare(
+      `UPDATE oauth_states SET code_verifier_encrypted = 'corrupted_base64_value', code_verifier_iv = 'bad_iv' WHERE state_hash = ?`
+    )
+      .bind(hash1)
+      .run();
+    const decryptFailCb = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/accounts/oauth/callback?code=c1&state=${encodeURIComponent(state1)}`,
+        { headers: { Cookie: `wm_session=${owner.sessionToken}` } }
+      ),
+      ctx.env
+    );
+    expect(decryptFailCb.status).toBe(500);
+    const decryptFailHtml = await decryptFailCb.text();
+    expect(decryptFailHtml).not.toContain('corrupted_base64_value');
+    expect(decryptFailHtml).not.toContain('bad_iv');
+    const scrubbedAfterDecryptErr = await ctx.env.DB.prepare(
+      `SELECT consumed_at, code_verifier_encrypted, code_verifier_iv FROM oauth_states WHERE state_hash = ?`
+    )
+      .bind(hash1)
+      .first<{ consumed_at: string | null; code_verifier_encrypted: string; code_verifier_iv: string }>();
+    expect(scrubbedAfterDecryptErr?.consumed_at).toBeTruthy();
+    expect(scrubbedAfterDecryptErr?.code_verifier_encrypted).toBe('[CONSUMED]');
+    expect(scrubbedAfterDecryptErr?.code_verifier_iv).toBe('');
+
+    // 3. Consumed state when CLOUDFLARE_OAUTH_CLIENT_ID is missing still scrubs verifier & IV
+    const state2 = await startNewState();
+    const hash2 = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(state2))))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    const envMissingClient = { ...ctx.env, CLOUDFLARE_OAUTH_CLIENT_ID: undefined };
+    const missingClientCb = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/accounts/oauth/callback?code=c2&state=${encodeURIComponent(state2)}`,
+        { headers: { Cookie: `wm_session=${owner.sessionToken}` } }
+      ),
+      envMissingClient
+    );
+    expect(missingClientCb.status).toBe(400);
+    const scrubbedAfterMissingClient = await ctx.env.DB.prepare(
+      `SELECT consumed_at, code_verifier_encrypted, code_verifier_iv FROM oauth_states WHERE state_hash = ?`
+    )
+      .bind(hash2)
+      .first<{ consumed_at: string | null; code_verifier_encrypted: string; code_verifier_iv: string }>();
+    expect(scrubbedAfterMissingClient?.consumed_at).toBeTruthy();
+    expect(scrubbedAfterMissingClient?.code_verifier_encrypted).toBe('[CONSUMED]');
+    expect(scrubbedAfterMissingClient?.code_verifier_iv).toBe('');
+  });
+});
+

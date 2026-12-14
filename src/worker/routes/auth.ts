@@ -29,6 +29,7 @@ import {
   getClientIp,
   getEncryptionKey,
   getOrgSelectCookie,
+  isProductionRuntime,
   parseCustomPermissions,
   recordAuditLog,
   requirePermission,
@@ -41,7 +42,10 @@ import {
 import { setNoncedHtmlSecurityHeaders } from '../security-headers';
 import { logWorkerEvent } from '../logger';
 import {
+  getAllowedHosts,
+  isHostAllowed,
   isTrustedAppOrigin,
+  isValidHostHeaderValue,
   parseStrictHttpOrigin,
   resolveCanonicalAppBaseUrl,
   resolveOAuthAppDestination,
@@ -2588,6 +2592,7 @@ function getSsoProviderCredentials(env: WorkerEnv, provider: 'google' | 'github'
     return {
       clientId: env.AUTH_GOOGLE_CLIENT_ID || proc?.AUTH_GOOGLE_CLIENT_ID,
       clientSecret: env.AUTH_GOOGLE_CLIENT_SECRET || proc?.AUTH_GOOGLE_CLIENT_SECRET,
+      redirectUriEnv: env.AUTH_GOOGLE_REDIRECT_URI || proc?.AUTH_GOOGLE_REDIRECT_URI,
       authUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
       tokenUrl: 'https://oauth2.googleapis.com/token',
       scopes: 'openid email profile',
@@ -2597,6 +2602,7 @@ function getSsoProviderCredentials(env: WorkerEnv, provider: 'google' | 'github'
     return {
       clientId: env.AUTH_GITHUB_CLIENT_ID || proc?.AUTH_GITHUB_CLIENT_ID,
       clientSecret: env.AUTH_GITHUB_CLIENT_SECRET || proc?.AUTH_GITHUB_CLIENT_SECRET,
+      redirectUriEnv: env.AUTH_GITHUB_REDIRECT_URI || proc?.AUTH_GITHUB_REDIRECT_URI,
       authUrl: 'https://github.com/login/oauth/authorize',
       tokenUrl: 'https://github.com/login/oauth/access_token',
       scopes: 'read:user user:email',
@@ -2605,9 +2611,108 @@ function getSsoProviderCredentials(env: WorkerEnv, provider: 'google' | 'github'
   return {
     clientId: env.AUTH_MICROSOFT_CLIENT_ID || proc?.AUTH_MICROSOFT_CLIENT_ID,
     clientSecret: env.AUTH_MICROSOFT_CLIENT_SECRET || proc?.AUTH_MICROSOFT_CLIENT_SECRET,
+    redirectUriEnv: env.AUTH_MICROSOFT_REDIRECT_URI || proc?.AUTH_MICROSOFT_REDIRECT_URI,
     authUrl: 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize',
     tokenUrl: 'https://login.microsoftonline.com/common/oauth2/v2.0/token',
     scopes: 'openid email profile User.Read',
+  };
+}
+
+function parseStrictCallbackUrl(raw: string, requireHttps: boolean, label: string): URL {
+  const trimmed = raw.trim();
+  if (!trimmed || /[\s\\\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new Error(`Invalid ${label}`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid ${label}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`${label} must use HTTP or HTTPS`);
+  }
+  if (parsed.username || parsed.password || !isValidHostHeaderValue(parsed.host)) {
+    throw new Error(`Invalid ${label}`);
+  }
+  if (requireHttps && parsed.protocol !== 'https:') {
+    throw new Error(`${label} must use HTTPS in production`);
+  }
+  return parsed;
+}
+
+function resolveSsoRedirectUri(
+  c: { env: WorkerEnv; req: { url: string; raw?: Request; header: (name: string) => string | undefined } },
+  provider: 'google' | 'github' | 'microsoft',
+  explicitRedirectUri?: string
+): {
+  redirectUri: string | null;
+  source: 'explicit' | 'env' | 'dynamic' | 'unconfigured';
+  baseResolution: { ok: true; origin: string } | { ok: false; error: string };
+} {
+  const creds = getSsoProviderCredentials(c.env, provider);
+  const prod = isProductionRuntime(c.env);
+  const envVarName = `AUTH_${provider.toUpperCase()}_REDIRECT_URI`;
+  const envRedirectRaw = (creds.redirectUriEnv || '').trim();
+  const parsedEnv = envRedirectRaw ? parseStrictCallbackUrl(envRedirectRaw, prod, envVarName) : null;
+  const baseResolution = tryResolveCanonicalAppBaseUrl(c, { requireInProduction: true });
+
+  if (explicitRedirectUri) {
+    const parsedExplicit = parseStrictCallbackUrl(explicitRedirectUri, prod, 'OAuth redirectUri');
+    const defaultPath = `/api/auth/oauth/${provider}/callback`;
+    const validPath =
+      parsedExplicit.pathname === defaultPath ||
+      parsedExplicit.pathname === `${defaultPath}/` ||
+      Boolean(parsedEnv && parsedExplicit.pathname === parsedEnv.pathname);
+    if (!validPath) {
+      throw new Error('Untrusted OAuth redirectUri');
+    }
+
+    const matchesEnvOrigin = Boolean(parsedEnv && parsedExplicit.origin === parsedEnv.origin);
+    const trustedOrigin = isTrustedAppOrigin(parsedExplicit.origin, c);
+    let devRequestOriginMatch = false;
+    if (!prod) {
+      try {
+        const reqOrigin = new URL(c.req.url).origin;
+        devRequestOriginMatch =
+          parsedExplicit.origin === reqOrigin &&
+          (getAllowedHosts(c.env).length === 0 || isHostAllowed(parsedExplicit.host, c.env));
+      } catch {
+        devRequestOriginMatch = false;
+      }
+    }
+
+    if (!matchesEnvOrigin && !trustedOrigin && !devRequestOriginMatch) {
+      throw new Error('Untrusted OAuth redirectUri');
+    }
+
+    return {
+      redirectUri: parsedExplicit.toString(),
+      source: 'explicit',
+      baseResolution,
+    };
+  }
+
+  if (parsedEnv) {
+    return {
+      redirectUri: parsedEnv.toString(),
+      source: 'env',
+      baseResolution,
+    };
+  }
+
+  if (baseResolution.ok) {
+    return {
+      redirectUri: `${baseResolution.origin}/api/auth/oauth/${provider}/callback`,
+      source: 'dynamic',
+      baseResolution,
+    };
+  }
+
+  return {
+    redirectUri: null,
+    source: 'unconfigured',
+    baseResolution,
   };
 }
 
@@ -2615,10 +2720,20 @@ authRoutes.get('/api/auth/oauth/providers', (c) => {
   const baseResolution = tryResolveCanonicalAppBaseUrl(c, { requireInProduction: true });
   const providers = (['google', 'github', 'microsoft'] as const).map((p) => {
     const cfg = getSsoProviderCredentials(c.env, p);
+    let redirectUri: string | null = null;
+    let redirectUriOverridden = false;
+    try {
+      const resolved = resolveSsoRedirectUri(c, p);
+      redirectUri = resolved.redirectUri;
+      redirectUriOverridden = resolved.source === 'env';
+    } catch {
+      redirectUri = baseResolution.ok ? `${baseResolution.origin}/api/auth/oauth/${p}/callback` : null;
+    }
     return {
       provider: p,
       configured: Boolean(cfg.clientId && cfg.clientSecret),
-      redirectUri: baseResolution.ok ? `${baseResolution.origin}/api/auth/oauth/${p}/callback` : null,
+      redirectUri,
+      redirectUriOverridden,
     };
   });
   return c.json({
@@ -2722,6 +2837,7 @@ const oauthStartSchema = z
   .object({
     returnTo: z.string().max(1024).optional(),
     appOrigin: z.string().max(512).optional(),
+    redirectUri: z.string().max(1024).optional(),
     responseMode: z.enum(['popup', 'redirect']).optional(),
   })
   .optional();
@@ -2741,8 +2857,21 @@ authRoutes.post('/api/auth/oauth/:provider/start', async (c) => {
   }
   const provider = parsedProv.data;
   const creds = getSsoProviderCredentials(c.env, provider);
-  const baseResolution = tryResolveCanonicalAppBaseUrl(c, { requireInProduction: true });
-  const redirectUri = baseResolution.ok ? `${baseResolution.origin}/api/auth/oauth/${provider}/callback` : null;
+
+  const rawBody = await c.req.json().catch(() => undefined);
+  const parsedBody = oauthStartSchema.safeParse(rawBody);
+  if (!parsedBody.success) {
+    return c.json({ error: 'Invalid OAuth initiation parameters' }, 400);
+  }
+
+  let resolvedRedirect: ReturnType<typeof resolveSsoRedirectUri>;
+  try {
+    resolvedRedirect = resolveSsoRedirectUri(c, provider, parsedBody.data?.redirectUri);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Invalid OAuth redirectUri' }, 400);
+  }
+
+  const { redirectUri, baseResolution } = resolvedRedirect;
 
   if (!creds.clientId || !creds.clientSecret) {
     const envPrefix = `AUTH_${provider.toUpperCase()}`;
@@ -2756,7 +2885,7 @@ authRoutes.post('/api/auth/oauth/:provider/start', async (c) => {
     );
   }
 
-  if (!redirectUri || !baseResolution.ok) {
+  if (!redirectUri) {
     return c.json(
       {
         error: 'Canonical APP_URL or ALLOWED_HOSTS must be configured before starting OAuth single sign-on.',
@@ -2766,18 +2895,15 @@ authRoutes.post('/api/auth/oauth/:provider/start', async (c) => {
     );
   }
 
-  const rawBody = await c.req.json().catch(() => undefined);
-  const parsedBody = oauthStartSchema.safeParse(rawBody);
-  if (!parsedBody.success) {
-    return c.json({ error: 'Invalid OAuth initiation parameters' }, 400);
-  }
+  const callbackOrigin = new URL(redirectUri).origin;
 
   let validatedAppOrigin: string | null = null;
   if (parsedBody.data?.appOrigin) {
-    if (!isTrustedAppOrigin(parsedBody.data.appOrigin, c)) {
+    const parsedAppOrigin = parseStrictHttpOrigin(parsedBody.data.appOrigin);
+    if (!isTrustedAppOrigin(parsedBody.data.appOrigin, c) && parsedAppOrigin !== callbackOrigin) {
       return c.json({ error: 'Untrusted application origin for OAuth redirect' }, 400);
     }
-    validatedAppOrigin = parseStrictHttpOrigin(parsedBody.data.appOrigin);
+    validatedAppOrigin = parsedAppOrigin;
   } else {
     const originHeader = c.req.header('Origin');
     if (originHeader && isTrustedAppOrigin(originHeader, c)) {
@@ -2793,7 +2919,7 @@ authRoutes.post('/api/auth/oauth/:provider/start', async (c) => {
     }
   }
 
-  const resolvedAppOrigin = validatedAppOrigin ?? baseResolution.origin;
+  const resolvedAppOrigin = validatedAppOrigin ?? (baseResolution.ok ? baseResolution.origin : callbackOrigin);
   const safeReturnTo = sanitizeOAuthReturnTo(parsedBody.data?.returnTo, resolvedAppOrigin);
 
   const state = generateSecureToken(24);
@@ -2854,7 +2980,7 @@ authRoutes.post('/api/auth/oauth/:provider/start', async (c) => {
     url: `${creds.authUrl}?${params.toString()}`,
     redirectUri,
     appOrigin: resolvedAppOrigin,
-    callbackOrigin: baseResolution.origin,
+    callbackOrigin,
     returnTo: safeReturnTo,
     pollToken,
   });

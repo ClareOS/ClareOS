@@ -55,11 +55,14 @@ export function CloudflareOAuthPanel({
     message: string;
   } | null>(null);
   const [fallbackAuthUrl, setFallbackAuthUrl] = useState<string | null>(null);
+  const [editingRedirectUri, setEditingRedirectUri] = useState(false);
+  const [customRedirectUri, setCustomRedirectUri] = useState('');
   const [confirmAction, setConfirmAction] = useState<{
     kind: 'disconnect' | 'revoke';
     connection: CloudflareOAuthConnection;
   } | null>(null);
   const pollTimerRef = useRef<number | null>(null);
+  const expectedCallbackOriginRef = useRef<string | null>(null);
 
   const loadStatus = useCallback(async () => {
     try {
@@ -89,7 +92,10 @@ export function CloudflareOAuthPanel({
 
   useEffect(() => {
     const onMessage = async (event: MessageEvent) => {
-      if (event.origin !== window.location.origin) return;
+      const allowedOrigin =
+        event.origin === window.location.origin ||
+        (expectedCallbackOriginRef.current !== null && event.origin === expectedCallbackOriginRef.current);
+      if (!allowedOrigin) return;
       const data = event.data as
         | {
             type?: string;
@@ -194,6 +200,10 @@ export function CloudflareOAuthPanel({
     if (options?.connectionId) {
       params.set('connectionId', options.connectionId);
     }
+    const trimmedCustomRedirect = customRedirectUri.trim();
+    if (trimmedCustomRedirect && trimmedCustomRedirect !== (status?.redirectUri || '')) {
+      params.set('redirectUri', trimmedCustomRedirect);
+    }
 
     try {
       const res = await apiFetch<{
@@ -201,6 +211,12 @@ export function CloudflareOAuthPanel({
         redirectUri: string;
         scopes: string;
       }>(`/api/integrations/cloudflare/connect?${params.toString()}`);
+
+      try {
+        expectedCallbackOriginRef.current = new URL(res.redirectUri).origin;
+      } catch {
+        expectedCallbackOriginRef.current = null;
+      }
 
       const popup = window.open(
         res.url,
@@ -606,52 +622,117 @@ export function CloudflareOAuthPanel({
       )}
 
       {/* Redirect URI & PKCE Security Metadata */}
-      {status && (
-        <Card variant="compact" padding="sm" className="space-y-2">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-            <span className="inline-flex items-center gap-1.5 font-medium text-zinc-800 dark:text-zinc-200">
-              <Lock className="w-3.5 h-3.5 text-orange-600 dark:text-orange-400 shrink-0" aria-hidden="true" />
-              <span>
-                Authorization Code + PKCE (S256 ·{' '}
-                {status.tokenEndpointAuthMethod === 'none'
-                  ? 'Public Client, no client secret required'
-                  : 'Confidential Client'}
-                )
+      {status && (() => {
+        const effectiveRedirectUri = customRedirectUri.trim() || status.redirectUri || '';
+        const isCustomOverride = Boolean(
+          (customRedirectUri.trim() && customRedirectUri.trim() !== (status.redirectUri || '')) ||
+            status.redirectUriOverridden
+        );
+        return (
+          <Card variant="compact" padding="sm" className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <span className="inline-flex items-center gap-1.5 font-medium text-zinc-800 dark:text-zinc-200">
+                <Lock className="w-3.5 h-3.5 text-orange-600 dark:text-orange-400 shrink-0" aria-hidden="true" />
+                <span>
+                  Authorization Code + PKCE (S256 ·{' '}
+                  {status.tokenEndpointAuthMethod === 'none'
+                    ? 'Public Client, no client secret required'
+                    : 'Confidential Client'}
+                  )
+                </span>
               </span>
-            </span>
-          </div>
+              <span className="px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 font-mono text-[10px] text-zinc-600 dark:text-zinc-300">
+                {isCustomOverride ? 'Custom Override' : effectiveRedirectUri ? 'Dynamic Origin' : 'Not Resolved'}
+              </span>
+            </div>
 
-          <div>
-            <div className="text-[11px] text-zinc-500 dark:text-zinc-400 mb-1">
-              Authorized Redirect URI (register in Cloudflare Dashboard)
-            </div>
-            <div className="flex items-center gap-2">
-              <code className="flex-1 p-2 rounded-lg bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 font-mono text-[11px] break-all">
-                {status.redirectUri}
-              </code>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => {
-                  navigator.clipboard?.writeText(status.redirectUri);
-                  toast.info('Copied Authorized Redirect URI.');
-                }}
-                aria-label="Copy Authorized Redirect URI"
-              >
-                <Copy className="w-3.5 h-3.5" />
-              </Button>
-            </div>
-          </div>
+            <div>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                  Authorized Redirect URI (register in Cloudflare Dashboard)
+                </div>
+                {canManage && (
+                  <div className="flex items-center gap-2">
+                    {customRedirectUri.trim() && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCustomRedirectUri('');
+                          setEditingRedirectUri(false);
+                        }}
+                        className="text-[11px] font-medium text-zinc-600 dark:text-zinc-300 hover:text-zinc-950 dark:hover:text-zinc-50 underline"
+                      >
+                        Reset to Default
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setEditingRedirectUri((prev) => !prev)}
+                      className="text-[11px] font-medium text-orange-600 dark:text-orange-400 hover:underline"
+                    >
+                      {editingRedirectUri ? 'Hide Custom URL' : 'Customize Callback URL'}
+                    </button>
+                  </div>
+                )}
+              </div>
 
-          {!status.configured && (
-            <div className="text-[11px] text-amber-700 dark:text-amber-300">
-              Set <code className="font-mono">CLOUDFLARE_OAUTH_CLIENT_ID</code> in your server configuration to enable
-              one-click Cloudflare OAuth authorization. No client secret is required for PKCE public clients.
+              {effectiveRedirectUri ? (
+                <div className="flex items-center gap-2">
+                  <code className="flex-1 p-2 rounded-lg bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 font-mono text-[11px] break-all">
+                    {effectiveRedirectUri}
+                  </code>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(effectiveRedirectUri);
+                      toast.info('Copied Authorized Redirect URI.');
+                    }}
+                    aria-label="Copy Authorized Redirect URI"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                  </Button>
+                </div>
+              ) : (
+                <div className="p-2 rounded-lg bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-800 dark:text-amber-300">
+                  No canonical callback URL resolved yet. Set <code className="font-mono">APP_URL</code>,{' '}
+                  <code className="font-mono">ALLOWED_HOSTS</code>, or{' '}
+                  <code className="font-mono">CLOUDFLARE_OAUTH_REDIRECT_URI</code> on the server, or enter a custom
+                  callback URL below.
+                </div>
+              )}
+
+              {editingRedirectUri && canManage && (
+                <div className="mt-2 space-y-1.5">
+                  <input
+                    type="url"
+                    aria-label="Custom Cloudflare OAuth Callback URL"
+                    value={customRedirectUri}
+                    onChange={(e) => setCustomRedirectUri(e.target.value)}
+                    placeholder={
+                      status.redirectUri ||
+                      `${typeof window !== 'undefined' ? window.location.origin : 'https://your-domain.example'}${status.callbackPath}`
+                    }
+                    className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-700 font-mono text-[11px] text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-orange-500/40"
+                  />
+                  <div className="text-[10px] text-zinc-500 dark:text-zinc-400">
+                    Self-hosted instances can specify a custom callback URL on a trusted origin (or set{' '}
+                    <code className="font-mono">CLOUDFLARE_OAUTH_REDIRECT_URI</code> server-side).
+                  </div>
+                </div>
+              )}
             </div>
-          )}
-        </Card>
-      )}
+
+            {!status.configured && (
+              <div className="text-[11px] text-amber-700 dark:text-amber-300">
+                Set <code className="font-mono">CLOUDFLARE_OAUTH_CLIENT_ID</code> in your server configuration to enable
+                one-click Cloudflare OAuth authorization. No client secret is required for PKCE public clients.
+              </div>
+            )}
+          </Card>
+        );
+      })()}
 
       {/* Primary CTA */}
       <div className="flex flex-wrap items-center justify-between gap-2 pt-1">

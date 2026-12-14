@@ -385,7 +385,8 @@ export interface CloudflareIntegrationStatus {
   clientIdConfigured: boolean;
   authMethod: 'pkce_public' | 'pkce_confidential' | string;
   tokenEndpointAuthMethod: 'none' | 'client_secret_post' | string;
-  redirectUri: string;
+  redirectUri: string | null;
+  redirectUriOverridden?: boolean;
   callbackPath: string;
   description: string;
   endpoints: {

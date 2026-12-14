@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -130,9 +130,11 @@ export function AccountsView({
   // OAuth config state
   const [oauthConfig, setOauthConfig] = useState<{
     configured: boolean;
-    redirectUri: string;
+    redirectUri: string | null;
+    redirectUriOverridden?: boolean;
     scopes: string;
   } | null>(null);
+  const expectedOAuthOriginRef = useRef<string | null>(null);
 
   const [busyAccountId, setBusyAccountId] = useState<string | null>(null);
   const [bulkSyncing, setBulkSyncing] = useState(false);
@@ -153,14 +155,22 @@ export function AccountsView({
   const canDelete = userRole === 'org_admin' || userRole === 'super_admin';
 
   useEffect(() => {
-    apiFetch<{ configured: boolean; redirectUri: string; scopes: string }>('/api/accounts/oauth/config')
+    apiFetch<{
+      configured: boolean;
+      redirectUri: string | null;
+      redirectUriOverridden?: boolean;
+      scopes: string;
+    }>('/api/accounts/oauth/config')
       .then(setOauthConfig)
       .catch(() => setOauthConfig(null));
   }, []);
 
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
-      if (event.origin !== window.location.origin) {
+      const allowedOrigin =
+        event.origin === window.location.origin ||
+        (expectedOAuthOriginRef.current !== null && event.origin === expectedOAuthOriginRef.current);
+      if (!allowedOrigin) {
         return;
       }
       if (
@@ -425,10 +435,30 @@ export function AccountsView({
     message?: string;
     error?: string;
     url?: string;
+    redirectUri?: string;
     oauthConfigured?: boolean;
     permissions?: string[];
     account?: CloudflareAccount | null;
   }
+
+  const getAccountsOAuthRedirectUri = () => {
+    if (oauthConfig?.redirectUriOverridden && oauthConfig.redirectUri) {
+      return oauthConfig.redirectUri;
+    }
+    return `${window.location.origin}/api/accounts/oauth/callback`;
+  };
+
+  const recordExpectedOAuthOrigin = (redirectUri?: string | null) => {
+    if (!redirectUri) {
+      expectedOAuthOriginRef.current = null;
+      return;
+    }
+    try {
+      expectedOAuthOriginRef.current = new URL(redirectUri).origin;
+    } catch {
+      expectedOAuthOriginRef.current = null;
+    }
+  };
 
   const handleQuickConnect = async (acct: CloudflareAccount) => {
     setBusyAccountId(acct.id);
@@ -436,7 +466,7 @@ export function AccountsView({
     setQuickConnectToken('');
     setQuickConnectStatus(null);
     try {
-      const redirectUri = `${window.location.origin}/api/accounts/oauth/callback`;
+      const redirectUri = getAccountsOAuthRedirectUri();
       const res = await apiFetch<QuickConnectResponse>(`/api/accounts/${acct.id}/quick-connect`, {
         method: 'POST',
         body: JSON.stringify({ mode: 'auto', redirectUri }),
@@ -451,6 +481,7 @@ export function AccountsView({
       }
 
       if (res.mode === 'reauth_oauth' && res.url) {
+        recordExpectedOAuthOrigin(res.redirectUri || redirectUri);
         const popup = window.open(res.url, 'cloudflare_oauth', 'width=640,height=740');
         if (!popup) {
           setQuickConnectAccount(res.account || acct);
@@ -499,7 +530,7 @@ export function AccountsView({
     if (!quickConnectAccount) return;
     setQuickConnectLoading(true);
     try {
-      const redirectUri = `${window.location.origin}/api/accounts/oauth/callback`;
+      const redirectUri = getAccountsOAuthRedirectUri();
       const res = await apiFetch<QuickConnectResponse>(
         `/api/accounts/${quickConnectAccount.id}/quick-connect`,
         {
@@ -508,6 +539,7 @@ export function AccountsView({
         }
       );
       if (res.mode === 'reauth_oauth' && res.url) {
+        recordExpectedOAuthOrigin(res.redirectUri || redirectUri);
         const popup = window.open(res.url, 'cloudflare_oauth', 'width=640,height=740');
         if (!popup) {
           setQuickConnectStatus({
@@ -583,7 +615,7 @@ export function AccountsView({
     if (!quickConnectAccount) return;
     setQuickConnectLoading(true);
     try {
-      const redirectUri = `${window.location.origin}/api/accounts/oauth/callback`;
+      const redirectUri = getAccountsOAuthRedirectUri();
       const res = await apiFetch<QuickConnectResponse>(
         `/api/accounts/${quickConnectAccount.id}/quick-connect`,
         {
@@ -592,6 +624,7 @@ export function AccountsView({
         }
       );
       if (res.url) {
+        recordExpectedOAuthOrigin(res.redirectUri || redirectUri);
         const popup = window.open(res.url, 'cloudflare_oauth', 'width=640,height=740');
         if (!popup) {
           setQuickConnectStatus({

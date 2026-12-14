@@ -256,13 +256,13 @@ async function performOAuthTokenRefresh(
     const nowIso = new Date().toISOString();
     const errStmts: D1PreparedStatementLike[] = [
       env.DB.prepare(
-        `UPDATE cloudflare_accounts SET status = 'expired', status_message = ?, updated_at = ? WHERE id = ? AND organization_id = ?`
+        `UPDATE cloudflare_accounts SET status = 'expired', status_message = ?, updated_at = ? WHERE id = ? AND organization_id = ? AND status != 'disconnected'`
       ).bind(msg, nowIso, account.id, account.organization_id),
     ];
     if (account.oauth_connection_id) {
       errStmts.push(
         env.DB.prepare(
-          `UPDATE cloudflare_oauth_connections SET status = 'expired', status_message = ?, updated_at = ? WHERE id = ? AND organization_id = ?`
+          `UPDATE cloudflare_oauth_connections SET status = 'expired', status_message = ?, updated_at = ? WHERE id = ? AND organization_id = ? AND status NOT IN ('revoked', 'disconnected')`
         ).bind(msg, nowIso, account.oauth_connection_id, account.organization_id)
       );
     }
@@ -287,17 +287,13 @@ async function performOAuthTokenRefresh(
 
   if (scopeResolution.failClosed) {
     const errorMessage = formatCloudflareScopeStatusMessage(scopeResolution, 1, { isRefresh: true });
+    // Preserve previously stored encrypted credentials & expiry; never persist rejected replacement tokens.
     const failStmts: D1PreparedStatementLike[] = [
       account.oauth_connection_id
         ? env.DB.prepare(
             `UPDATE cloudflare_accounts SET
               status = 'error',
               status_message = ?,
-              encrypted_access_token = NULL,
-              access_token_iv = NULL,
-              encrypted_refresh_token = NULL,
-              refresh_token_iv = NULL,
-              token_expires_at = NULL,
               oauth_scopes = '',
               requested_scopes_json = ?,
               granted_scopes_json = '[]',
@@ -320,11 +316,6 @@ async function performOAuthTokenRefresh(
             `UPDATE cloudflare_accounts SET
               status = 'error',
               status_message = ?,
-              encrypted_access_token = NULL,
-              access_token_iv = NULL,
-              encrypted_refresh_token = NULL,
-              refresh_token_iv = NULL,
-              token_expires_at = NULL,
               oauth_scopes = '',
               requested_scopes_json = ?,
               granted_scopes_json = '[]',
@@ -353,13 +344,8 @@ async function performOAuthTokenRefresh(
             status_message = ?,
             requested_scopes_json = ?,
             granted_scopes_json = '[]',
-            encrypted_access_token = NULL,
-            access_token_iv = NULL,
-            encrypted_refresh_token = NULL,
-            refresh_token_iv = NULL,
-            token_expires_at = NULL,
             updated_at = ?
-          WHERE id = ? AND organization_id = ?`
+          WHERE id = ? AND organization_id = ? AND status NOT IN ('revoked', 'disconnected')`
         ).bind(
           errorMessage,
           JSON.stringify(scopeResolution.requestedScopes),
@@ -572,11 +558,9 @@ export async function resolveAccountToken(
     throw new Error('OAuth account has been disconnected. Reauthorization required.');
   }
   if (
-    account.status === 'error' &&
-    (account.scope_grant_status === 'explicit_empty_unconfirmed' ||
-      account.scope_grant_status === 'invalid_provider_scope' ||
-      !account.encrypted_access_token ||
-      !account.access_token_iv)
+    account.status === 'error' ||
+    account.scope_grant_status === 'explicit_empty_unconfirmed' ||
+    account.scope_grant_status === 'invalid_provider_scope'
   ) {
     throw new Error(
       account.status_message || 'OAuth account scopes are unconfirmed or invalid. Reauthorization required.'

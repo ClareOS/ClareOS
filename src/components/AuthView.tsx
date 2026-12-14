@@ -75,7 +75,12 @@ export function AuthView({
   const [orgSelectionToken, setOrgSelectionToken] = useState('');
   const [pendingOrgs, setPendingOrgs] = useState<OrganizationMembership[]>([]);
   const [ssoProviders, setSsoProviders] = useState<
-    Array<{ provider: 'google' | 'github' | 'microsoft'; configured: boolean; redirectUri: string | null }>
+    Array<{
+      provider: 'google' | 'github' | 'microsoft';
+      configured: boolean;
+      redirectUri: string | null;
+      redirectUriOverridden?: boolean;
+    }>
   >([]);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(
@@ -177,7 +182,12 @@ export function AuthView({
     }
 
     apiFetch<{
-      providers: Array<{ provider: 'google' | 'github' | 'microsoft'; configured: boolean; redirectUri: string | null }>;
+      providers: Array<{
+        provider: 'google' | 'github' | 'microsoft';
+        configured: boolean;
+        redirectUri: string | null;
+        redirectUriOverridden?: boolean;
+      }>;
     }>('/api/auth/oauth/providers')
       .then((res) => setSsoProviders(res.providers))
       .catch(() => setSsoProviders([]));
@@ -1109,14 +1119,6 @@ export function AuthView({
                       </button>
                     </div>
                   </FormField>
-                )}
-
-                {mode === 'forgot' && (
-                  <div className="p-3 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-950/60 text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
-                    Enter your registered email to receive a password reset link. Requires server email delivery (
-                    <code className="font-mono text-zinc-800 dark:text-zinc-200">RESEND_API_KEY</code> or <code className="font-mono text-zinc-800 dark:text-zinc-200">EMAIL_WEBHOOK_URL</code>
-                    ).
-                  </div>
                 )}
 
                 <Button

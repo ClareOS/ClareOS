@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useState } from 'react';
-import { Shield, Sparkles } from 'lucide-react';
+import { Copy, Globe, Shield, Sparkles } from 'lucide-react';
 import { apiFetch } from '../../lib/api';
 import type { ThemePreference } from '../../lib/theme';
 import type { AuthUser } from '../../types/api';
@@ -36,6 +36,20 @@ interface AiQuotaStatus {
   };
 }
 
+interface SsoProviderCallbackInfo {
+  provider: 'google' | 'github' | 'microsoft';
+  configured: boolean;
+  appUrlConfigured?: boolean;
+  redirectUri: string | null;
+  redirectUriOverridden?: boolean;
+}
+
+interface AccountsOAuthConfigInfo {
+  configured: boolean;
+  redirectUri: string | null;
+  redirectUriOverridden?: boolean;
+}
+
 export function SettingsView({
   currentUser,
   theme,
@@ -49,6 +63,8 @@ export function SettingsView({
   const toast = useToast();
   const baseId = useId();
   const [aiQuota, setAiQuota] = useState<AiQuotaStatus | null>(null);
+  const [ssoCallbacks, setSsoCallbacks] = useState<SsoProviderCallbackInfo[]>([]);
+  const [accountsOAuthConfig, setAccountsOAuthConfig] = useState<AccountsOAuthConfigInfo | null>(null);
   const [syncInterval, setSyncInterval] = useState(currentUser.syncIntervalMinutes || 15);
   const [orgName, setOrgName] = useState(currentUser.organizationName);
   const [aiEnabled, setAiEnabled] = useState(currentUser.aiEnabled ?? true);
@@ -74,6 +90,12 @@ export function SettingsView({
     apiFetch<AiQuotaStatus>('/api/ai/quota')
       .then(setAiQuota)
       .catch(() => null);
+    apiFetch<{ providers: SsoProviderCallbackInfo[] }>('/api/auth/oauth/providers')
+      .then((res) => setSsoCallbacks(res.providers || []))
+      .catch(() => setSsoCallbacks([]));
+    apiFetch<AccountsOAuthConfigInfo>('/api/accounts/oauth/config')
+      .then(setAccountsOAuthConfig)
+      .catch(() => setAccountsOAuthConfig(null));
   }, [currentUser.organizationId]);
 
   const handleSaveOrg = async (e: React.FormEvent) => {
@@ -213,6 +235,90 @@ export function SettingsView({
             </Button>
           )}
         </form>
+      </SectionCard>
+
+      {/* Universal & Self-Hosted OAuth / SSO Callback URLs */}
+      <SectionCard
+        title="OAuth & SSO Callback URLs"
+        description="Universal callback endpoints resolve automatically from your deployment origin or can be overridden per provider for self-hosted instances and reverse proxies."
+        icon={Globe}
+        variant="neutral"
+      >
+        <div className="space-y-3 text-xs">
+          {[
+            ...(['google', 'github'] as const).map((provider) => {
+              const info = ssoCallbacks.find((p) => p.provider === provider);
+              const label = provider === 'google' ? 'Google SSO Callback' : 'GitHub SSO Callback';
+              const envVar = provider === 'google' ? 'AUTH_GOOGLE_REDIRECT_URI' : 'AUTH_GITHUB_REDIRECT_URI';
+              return {
+                key: provider,
+                label,
+                envVar,
+                uri: info?.redirectUri ?? null,
+                overridden: Boolean(info?.redirectUriOverridden),
+                configured: Boolean(info?.configured),
+              };
+            }),
+            {
+              key: 'cloudflare-accounts',
+              label: 'Cloudflare Account OAuth Callback',
+              envVar: 'CLOUDFLARE_OAUTH_REDIRECT_URI',
+              uri: accountsOAuthConfig?.redirectUri ?? null,
+              overridden: Boolean(accountsOAuthConfig?.redirectUriOverridden),
+              configured: Boolean(accountsOAuthConfig?.configured),
+            },
+          ].map((row) => (
+            <div
+              key={row.key}
+              className="p-2.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 space-y-1.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-medium text-zinc-950 dark:text-zinc-50">
+                  <span>{row.label}</span>
+                  <span className="px-1.5 py-0.5 rounded bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 font-mono text-[10px] text-zinc-600 dark:text-zinc-300">
+                    {row.overridden ? 'Custom Override' : row.uri ? 'Dynamic Origin' : 'Origin Required'}
+                  </span>
+                </div>
+                <span className="font-mono text-[10px] text-zinc-500 dark:text-zinc-400">
+                  {row.configured ? 'Provider Active' : 'Not Configured'}
+                </span>
+              </div>
+
+              {row.uri ? (
+                <div className="flex items-center gap-2">
+                  <code className="flex-1 px-2.5 py-1.5 rounded-md bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 font-mono text-[11px] text-zinc-800 dark:text-zinc-200 break-all">
+                    {row.uri}
+                  </code>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(row.uri!);
+                      toast.info(`Copied ${row.label}.`);
+                    }}
+                    aria-label={`Copy ${row.label}`}
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                  </Button>
+                </div>
+              ) : (
+                <div className="text-[11px] text-amber-700 dark:text-amber-300">
+                  Set <code className="font-mono">APP_URL</code>, <code className="font-mono">ALLOWED_HOSTS</code>, or{' '}
+                  <code className="font-mono">{row.envVar}</code> to resolve this callback URL.
+                </div>
+              )}
+            </div>
+          ))}
+
+          <div className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed pt-1">
+            Self-hosted resolution order: explicit server override (<code className="font-mono">AUTH_GOOGLE_REDIRECT_URI</code>,{' '}
+            <code className="font-mono">AUTH_GITHUB_REDIRECT_URI</code>,{' '}
+            <code className="font-mono">CLOUDFLARE_OAUTH_REDIRECT_URI</code>), followed by canonical{' '}
+            <code className="font-mono">APP_URL</code> or trusted <code className="font-mono">ALLOWED_HOSTS</code> /{' '}
+            <code className="font-mono">ALLOWED_CORS_ORIGINS</code>.
+          </div>
+        </div>
       </SectionCard>
 
       {/* Cloudflare OAuth 2.0 + PKCE Integration */}

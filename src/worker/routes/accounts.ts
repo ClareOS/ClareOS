@@ -11,6 +11,7 @@ import {
   generatePkcePair,
   generateSecureToken,
   generateUuid,
+  redactKnownSecrets,
   redactSecrets,
   sha256Hex,
 } from '../crypto';
@@ -61,7 +62,13 @@ import {
   type CloudflareAccountRow,
 } from '../services/credentials';
 import { syncAccountInventory } from '../services/inventory';
-import { hasPermission, type AppVariables, type D1PreparedStatementLike, type WorkerEnv } from '../types';
+import {
+  hasPermission,
+  type AppVariables,
+  type D1DatabaseLike,
+  type D1PreparedStatementLike,
+  type WorkerEnv,
+} from '../types';
 
 const accountRoutes = new Hono<{ Bindings: WorkerEnv; Variables: AppVariables }>();
 
@@ -846,27 +853,44 @@ function parseStoredScopesList(jsonRaw?: string | null, spaceRaw?: string | null
   return parseScopeString(spaceRaw);
 }
 
-async function upsertOAuthCloudflareAccount(params: {
-  env: WorkerEnv;
+interface OAuthPendingGuard {
+  pendingId: string;
   organizationId: string;
   userId: string;
+  nowIso: string;
+}
+
+interface EvaluatedOAuthAccountScope {
+  acctId: string;
+  cfAccountId: string;
   acct: { id: string; name?: string | null; type?: string | null };
-  accessToken: string;
-  encAccess: { ciphertext: string; iv: string; keyVersion: string };
-  encRefresh: { ciphertext: string; iv: string } | null;
-  expiresAt: string | null;
-  providerScope: unknown;
-  requestedScopes: string[];
-  redirectUri: string | null;
-  subjectEmail: string | null;
-  targetAccountRowId?: string;
-}): Promise<{
-  row: CloudflareAccountRow;
+  existingRow: CloudflareAccountRow | null;
+  downgradeBlocked: boolean;
+  isAdditiveUpgrade: boolean;
+  scopeResolution: CloudflareTokenScopeResponseResolution;
+}
+
+interface PreparedOAuthAccountMutation {
+  acctId: string;
+  cfAccountId: string;
   hasWorkersRead: boolean;
   downgradeBlocked: boolean;
   scopeResolution: CloudflareTokenScopeResponseResolution;
-}> {
-  const cf = new CloudflareApiClient({ fetchFn: params.env.fetchImpl });
+  buildStatement: (
+    db: D1DatabaseLike,
+    nowIso: string,
+    pendingGuard?: OAuthPendingGuard
+  ) => D1PreparedStatementLike;
+}
+
+async function evaluateOAuthCloudflareAccountScope(params: {
+  env: WorkerEnv;
+  organizationId: string;
+  acct: { id: string; name?: string | null; type?: string | null };
+  providerScope: unknown;
+  requestedScopes: string[];
+  targetAccountRowId?: string;
+}): Promise<EvaluatedOAuthAccountScope> {
   const cfAccountId = params.acct.id.toLowerCase();
 
   let existingRow: CloudflareAccountRow | null = null;
@@ -902,119 +926,198 @@ async function upsertOAuthCloudflareAccount(params: {
     providerScope: params.providerScope,
     requestedScopes: params.requestedScopes,
     previousGrantedScopes: isAdditiveUpgrade ? previousGrantedScopes : [],
+    omittedFallbackScopes: isAdditiveUpgrade ? previousGrantedScopes : undefined,
   });
 
-  if (
+  const downgradeBlocked = Boolean(
     existingRow &&
-    existingRow.status === 'connected' &&
-    (scopeResolution.failClosed ||
-      (isAdditiveUpgrade && scopeResolution.lostPreviouslyGrantedScopes.length > 0))
-  ) {
+      existingRow.status === 'connected' &&
+      (scopeResolution.failClosed ||
+        (isAdditiveUpgrade && scopeResolution.lostPreviouslyGrantedScopes.length > 0))
+  );
+
+  return {
+    acctId: existingRow?.id ?? generateUuid(),
+    cfAccountId,
+    acct: params.acct,
+    existingRow,
+    downgradeBlocked,
+    isAdditiveUpgrade,
+    scopeResolution,
+  };
+}
+
+async function prepareOAuthCloudflareAccountMutation(params: {
+  env: WorkerEnv;
+  organizationId: string;
+  userId: string;
+  evaluated: EvaluatedOAuthAccountScope;
+  accessToken: string;
+  encAccess: { ciphertext: string; iv: string; keyVersion: string };
+  encRefresh: { ciphertext: string; iv: string } | null;
+  expiresAt: string | null;
+  redirectUri: string | null;
+  subjectEmail: string | null;
+}): Promise<PreparedOAuthAccountMutation> {
+  const { acctId, cfAccountId, acct, existingRow, downgradeBlocked, scopeResolution } = params.evaluated;
+
+  if (downgradeBlocked) {
     return {
-      row: existingRow,
+      acctId,
+      cfAccountId,
       hasWorkersRead: true,
       downgradeBlocked: true,
       scopeResolution,
+      buildStatement: () => {
+        throw new Error('Attempted to build DB statement for a downgrade-blocked OAuth account');
+      },
     };
   }
-
-  const now = new Date().toISOString();
 
   // Fail closed when provider returned explicit empty scope or zero canonical scopes
   // and there is no active working connection to protect.
   if (scopeResolution.failClosed) {
     const errorMessage = formatCloudflareScopeStatusMessage(scopeResolution, 1);
-    const acctId = existingRow?.id ?? generateUuid();
-    if (existingRow) {
-      await params.env.DB.prepare(
-        `UPDATE cloudflare_accounts SET
-          account_name = ?,
-          cf_account_type = ?,
-          auth_type = 'oauth',
-          connection_origin = 'direct',
-          status = 'error',
-          status_message = ?,
-          encrypted_access_token = NULL,
-          access_token_iv = NULL,
-          encrypted_refresh_token = NULL,
-          refresh_token_iv = NULL,
-          token_expires_at = NULL,
-          oauth_scopes = '',
-          oauth_redirect_uri = ?,
-          requested_scopes_json = ?,
-          granted_scopes_json = '[]',
-          missing_scopes_json = ?,
-          scope_grant_status = ?,
-          authorized_features_json = '[]',
-          permissions_json = '[]',
-          oauth_subject_email = ?,
-          updated_at = ?
-        WHERE id = ? AND organization_id = ?`
-      )
-        .bind(
-          params.acct.name || params.acct.id,
-          params.acct.type ?? null,
-          errorMessage,
-          params.redirectUri,
-          JSON.stringify(scopeResolution.requestedScopes),
-          JSON.stringify(scopeResolution.missingRequestedScopes),
-          scopeResolution.scopeGrantStatus,
-          params.subjectEmail,
-          now,
-          acctId,
-          params.organizationId
-        )
-        .run();
-    } else {
-      await params.env.DB.prepare(
-        `INSERT INTO cloudflare_accounts (
-          id, organization_id, account_name, cf_account_id, cf_account_type,
-          auth_type, connection_origin, status, status_message,
-          encrypted_access_token, access_token_iv,
-          encrypted_refresh_token, refresh_token_iv,
-          key_version, token_expires_at, oauth_scopes, oauth_redirect_uri,
-          requested_scopes_json, granted_scopes_json, missing_scopes_json, scope_grant_status,
-          authorized_features_json, oauth_subject_email, permissions_json,
-          created_by, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 'oauth', 'direct', 'error', ?, NULL, NULL, NULL, NULL, ?, NULL, '', ?, ?, '[]', ?, ?, '[]', ?, '[]', ?, ?, ?)`
-      )
-        .bind(
-          acctId,
-          params.organizationId,
-          params.acct.name || params.acct.id,
-          cfAccountId,
-          params.acct.type ?? null,
-          errorMessage,
-          params.encAccess.keyVersion,
-          params.redirectUri,
-          JSON.stringify(scopeResolution.requestedScopes),
-          JSON.stringify(scopeResolution.missingRequestedScopes),
-          scopeResolution.scopeGrantStatus,
-          params.subjectEmail,
-          params.userId,
-          now,
-          now
-        )
-        .run();
-    }
-
-    const row = await params.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
-      .bind(acctId)
-      .first<CloudflareAccountRow>();
     return {
-      row: row!,
+      acctId,
+      cfAccountId,
       hasWorkersRead: false,
       downgradeBlocked: false,
       scopeResolution,
+      buildStatement: (db, now, pendingGuard) => {
+        const pendingWhereClause = pendingGuard
+          ? ` AND EXISTS (
+              SELECT 1 FROM cloudflare_oauth_pending
+              WHERE id = ? AND organization_id = ? AND user_id = ? AND consumed_at IS NULL AND expires_at > ?
+            )`
+          : '';
+        const pendingBind = pendingGuard
+          ? [pendingGuard.pendingId, pendingGuard.organizationId, pendingGuard.userId, pendingGuard.nowIso]
+          : [];
+
+        if (existingRow) {
+          return db
+            .prepare(
+              `UPDATE cloudflare_accounts SET
+                account_name = ?,
+                cf_account_type = ?,
+                auth_type = 'oauth',
+                connection_origin = 'direct',
+                status = 'error',
+                status_message = ?,
+                encrypted_access_token = NULL,
+                access_token_iv = NULL,
+                encrypted_refresh_token = NULL,
+                refresh_token_iv = NULL,
+                token_expires_at = NULL,
+                oauth_scopes = '',
+                oauth_redirect_uri = ?,
+                requested_scopes_json = ?,
+                granted_scopes_json = '[]',
+                missing_scopes_json = ?,
+                scope_grant_status = ?,
+                authorized_features_json = '[]',
+                permissions_json = '[]',
+                oauth_subject_email = ?,
+                updated_at = ?
+              WHERE id = ? AND organization_id = ?${pendingWhereClause}`
+            )
+            .bind(
+              acct.name || acct.id,
+              acct.type ?? null,
+              errorMessage,
+              params.redirectUri,
+              JSON.stringify(scopeResolution.requestedScopes),
+              JSON.stringify(scopeResolution.missingRequestedScopes),
+              scopeResolution.scopeGrantStatus,
+              params.subjectEmail,
+              now,
+              acctId,
+              params.organizationId,
+              ...pendingBind
+            );
+        }
+
+        if (pendingGuard) {
+          return db
+            .prepare(
+              `INSERT INTO cloudflare_accounts (
+                id, organization_id, account_name, cf_account_id, cf_account_type,
+                auth_type, connection_origin, status, status_message,
+                encrypted_access_token, access_token_iv,
+                encrypted_refresh_token, refresh_token_iv,
+                key_version, token_expires_at, oauth_scopes, oauth_redirect_uri,
+                requested_scopes_json, granted_scopes_json, missing_scopes_json, scope_grant_status,
+                authorized_features_json, oauth_subject_email, permissions_json,
+                created_by, created_at, updated_at
+              )
+              SELECT ?, ?, ?, ?, ?, 'oauth', 'direct', 'error', ?, NULL, NULL, NULL, NULL, ?, NULL, '', ?, ?, '[]', ?, ?, '[]', ?, '[]', ?, ?, ?
+              WHERE EXISTS (
+                SELECT 1 FROM cloudflare_oauth_pending
+                WHERE id = ? AND organization_id = ? AND user_id = ? AND consumed_at IS NULL AND expires_at > ?
+              )`
+            )
+            .bind(
+              acctId,
+              params.organizationId,
+              acct.name || acct.id,
+              cfAccountId,
+              acct.type ?? null,
+              errorMessage,
+              params.encAccess.keyVersion,
+              params.redirectUri,
+              JSON.stringify(scopeResolution.requestedScopes),
+              JSON.stringify(scopeResolution.missingRequestedScopes),
+              scopeResolution.scopeGrantStatus,
+              params.subjectEmail,
+              params.userId,
+              now,
+              now,
+              ...pendingBind
+            );
+        }
+
+        return db
+          .prepare(
+            `INSERT INTO cloudflare_accounts (
+              id, organization_id, account_name, cf_account_id, cf_account_type,
+              auth_type, connection_origin, status, status_message,
+              encrypted_access_token, access_token_iv,
+              encrypted_refresh_token, refresh_token_iv,
+              key_version, token_expires_at, oauth_scopes, oauth_redirect_uri,
+              requested_scopes_json, granted_scopes_json, missing_scopes_json, scope_grant_status,
+              authorized_features_json, oauth_subject_email, permissions_json,
+              created_by, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'oauth', 'direct', 'error', ?, NULL, NULL, NULL, NULL, ?, NULL, '', ?, ?, '[]', ?, ?, '[]', ?, '[]', ?, ?, ?)`
+          )
+          .bind(
+            acctId,
+            params.organizationId,
+            acct.name || acct.id,
+            cfAccountId,
+            acct.type ?? null,
+            errorMessage,
+            params.encAccess.keyVersion,
+            params.redirectUri,
+            JSON.stringify(scopeResolution.requestedScopes),
+            JSON.stringify(scopeResolution.missingRequestedScopes),
+            scopeResolution.scopeGrantStatus,
+            params.subjectEmail,
+            params.userId,
+            now,
+            now
+          );
+      },
     };
   }
 
+  const cf = new CloudflareApiClient({ fetchFn: params.env.fetchImpl });
   const grantedScopesList = scopeResolution.effectiveGrantedScopes;
   const featureEval = evaluateGrantedFeatureAccess(grantedScopesList);
 
   let hasWorkersRead = false;
   try {
-    await cf.listWorkerScripts(params.accessToken, params.acct.id);
+    await cf.listWorkerScripts(params.accessToken, acct.id);
     hasWorkersRead = true;
   } catch {
     hasWorkersRead = false;
@@ -1023,7 +1126,7 @@ async function upsertOAuthCloudflareAccount(params: {
   const probe = await probeAccountPermissions(
     params.env,
     params.accessToken,
-    params.acct.id,
+    acct.id,
     grantedScopesList
   ).catch(() => null);
 
@@ -1036,116 +1139,181 @@ async function upsertOAuthCloudflareAccount(params: {
     ? formatCloudflareScopeStatusMessage(scopeResolution, 1)
     : 'Account visible in OAuth grant, but Workers Scripts access was not granted for this account.';
 
-  const acctId = existingRow?.id ?? generateUuid();
-  if (existingRow) {
-    await params.env.DB.prepare(
-      `UPDATE cloudflare_accounts SET
-        account_name = ?,
-        cf_account_type = ?,
-        auth_type = 'oauth',
-        connection_origin = 'direct',
-        status = ?,
-        status_message = ?,
-        encrypted_access_token = ?,
-        access_token_iv = ?,
-        encrypted_refresh_token = COALESCE(?, encrypted_refresh_token),
-        refresh_token_iv = COALESCE(?, refresh_token_iv),
-        key_version = ?,
-        token_expires_at = ?,
-        oauth_scopes = ?,
-        oauth_redirect_uri = ?,
-        requested_scopes_json = ?,
-        granted_scopes_json = ?,
-        missing_scopes_json = ?,
-        scope_grant_status = ?,
-        authorized_features_json = ?,
-        permissions_json = ?,
-        permission_probe_json = ?,
-        last_permission_check_at = ?,
-        oauth_subject_email = ?,
-        last_verified_at = ?,
-        updated_at = ?
-      WHERE id = ? AND organization_id = ?`
-    )
-      .bind(
-        params.acct.name || params.acct.id,
-        params.acct.type ?? null,
-        status,
-        statusMessage,
-        params.encAccess.ciphertext,
-        params.encAccess.iv,
-        params.encRefresh?.ciphertext ?? null,
-        params.encRefresh?.iv ?? null,
-        params.encAccess.keyVersion,
-        params.expiresAt,
-        scopeResolution.grantedScopeString,
-        params.redirectUri,
-        JSON.stringify(scopeResolution.requestedScopes),
-        JSON.stringify(grantedScopesList),
-        JSON.stringify(scopeResolution.missingRequestedScopes),
-        scopeResolution.scopeGrantStatus,
-        JSON.stringify(featureEval.grantedFeatures),
-        JSON.stringify(grantedScopesList),
-        probe ? JSON.stringify(probe) : null,
-        probe ? now : null,
-        params.subjectEmail,
-        now,
-        now,
-        acctId,
-        params.organizationId
-      )
-      .run();
-  } else {
-    await params.env.DB.prepare(
-      `INSERT INTO cloudflare_accounts (
-        id, organization_id, account_name, cf_account_id, cf_account_type,
-        auth_type, connection_origin, status, status_message,
-        encrypted_access_token, access_token_iv,
-        encrypted_refresh_token, refresh_token_iv,
-        key_version, token_expires_at, oauth_scopes, oauth_redirect_uri,
-        requested_scopes_json, granted_scopes_json, missing_scopes_json, scope_grant_status,
-        authorized_features_json, permission_probe_json, last_permission_check_at,
-        oauth_subject_email, permissions_json, last_verified_at, created_by, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, 'oauth', 'direct', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-      .bind(
-        acctId,
-        params.organizationId,
-        params.acct.name || params.acct.id,
-        cfAccountId,
-        params.acct.type ?? null,
-        status,
-        statusMessage,
-        params.encAccess.ciphertext,
-        params.encAccess.iv,
-        params.encRefresh?.ciphertext ?? null,
-        params.encRefresh?.iv ?? null,
-        params.encAccess.keyVersion,
-        params.expiresAt,
-        scopeResolution.grantedScopeString,
-        params.redirectUri,
-        JSON.stringify(scopeResolution.requestedScopes),
-        JSON.stringify(grantedScopesList),
-        JSON.stringify(scopeResolution.missingRequestedScopes),
-        scopeResolution.scopeGrantStatus,
-        JSON.stringify(featureEval.grantedFeatures),
-        probe ? JSON.stringify(probe) : null,
-        probe ? now : null,
-        params.subjectEmail,
-        JSON.stringify(grantedScopesList),
-        now,
-        params.userId,
-        now,
-        now
-      )
-      .run();
-  }
+  return {
+    acctId,
+    cfAccountId,
+    hasWorkersRead,
+    downgradeBlocked: false,
+    scopeResolution,
+    buildStatement: (db, now, pendingGuard) => {
+      const pendingWhereClause = pendingGuard
+        ? ` AND EXISTS (
+            SELECT 1 FROM cloudflare_oauth_pending
+            WHERE id = ? AND organization_id = ? AND user_id = ? AND consumed_at IS NULL AND expires_at > ?
+          )`
+        : '';
+      const pendingBind = pendingGuard
+        ? [pendingGuard.pendingId, pendingGuard.organizationId, pendingGuard.userId, pendingGuard.nowIso]
+        : [];
 
-  const row = await params.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
-    .bind(acctId)
-    .first<CloudflareAccountRow>();
+      if (existingRow) {
+        return db
+          .prepare(
+            `UPDATE cloudflare_accounts SET
+              account_name = ?,
+              cf_account_type = ?,
+              auth_type = 'oauth',
+              connection_origin = 'direct',
+              status = ?,
+              status_message = ?,
+              encrypted_access_token = ?,
+              access_token_iv = ?,
+              encrypted_refresh_token = COALESCE(?, encrypted_refresh_token),
+              refresh_token_iv = COALESCE(?, refresh_token_iv),
+              key_version = ?,
+              token_expires_at = ?,
+              oauth_scopes = ?,
+              oauth_redirect_uri = ?,
+              requested_scopes_json = ?,
+              granted_scopes_json = ?,
+              missing_scopes_json = ?,
+              scope_grant_status = ?,
+              authorized_features_json = ?,
+              permissions_json = ?,
+              permission_probe_json = ?,
+              last_permission_check_at = ?,
+              oauth_subject_email = ?,
+              last_verified_at = ?,
+              updated_at = ?
+            WHERE id = ? AND organization_id = ?${pendingWhereClause}`
+          )
+          .bind(
+            acct.name || acct.id,
+            acct.type ?? null,
+            status,
+            statusMessage,
+            params.encAccess.ciphertext,
+            params.encAccess.iv,
+            params.encRefresh?.ciphertext ?? null,
+            params.encRefresh?.iv ?? null,
+            params.encAccess.keyVersion,
+            params.expiresAt,
+            scopeResolution.grantedScopeString,
+            params.redirectUri,
+            JSON.stringify(scopeResolution.requestedScopes),
+            JSON.stringify(grantedScopesList),
+            JSON.stringify(scopeResolution.missingRequestedScopes),
+            scopeResolution.scopeGrantStatus,
+            JSON.stringify(featureEval.grantedFeatures),
+            JSON.stringify(grantedScopesList),
+            probe ? JSON.stringify(probe) : null,
+            probe ? now : null,
+            params.subjectEmail,
+            now,
+            now,
+            acctId,
+            params.organizationId,
+            ...pendingBind
+          );
+      }
 
-  return { row: row!, hasWorkersRead, downgradeBlocked: false, scopeResolution };
+      if (pendingGuard) {
+        return db
+          .prepare(
+            `INSERT INTO cloudflare_accounts (
+              id, organization_id, account_name, cf_account_id, cf_account_type,
+              auth_type, connection_origin, status, status_message,
+              encrypted_access_token, access_token_iv,
+              encrypted_refresh_token, refresh_token_iv,
+              key_version, token_expires_at, oauth_scopes, oauth_redirect_uri,
+              requested_scopes_json, granted_scopes_json, missing_scopes_json, scope_grant_status,
+              authorized_features_json, permission_probe_json, last_permission_check_at,
+              oauth_subject_email, permissions_json, last_verified_at, created_by, created_at, updated_at
+            )
+            SELECT ?, ?, ?, ?, ?, 'oauth', 'direct', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            WHERE EXISTS (
+              SELECT 1 FROM cloudflare_oauth_pending
+              WHERE id = ? AND organization_id = ? AND user_id = ? AND consumed_at IS NULL AND expires_at > ?
+            )`
+          )
+          .bind(
+            acctId,
+            params.organizationId,
+            acct.name || acct.id,
+            cfAccountId,
+            acct.type ?? null,
+            status,
+            statusMessage,
+            params.encAccess.ciphertext,
+            params.encAccess.iv,
+            params.encRefresh?.ciphertext ?? null,
+            params.encRefresh?.iv ?? null,
+            params.encAccess.keyVersion,
+            params.expiresAt,
+            scopeResolution.grantedScopeString,
+            params.redirectUri,
+            JSON.stringify(scopeResolution.requestedScopes),
+            JSON.stringify(grantedScopesList),
+            JSON.stringify(scopeResolution.missingRequestedScopes),
+            scopeResolution.scopeGrantStatus,
+            JSON.stringify(featureEval.grantedFeatures),
+            probe ? JSON.stringify(probe) : null,
+            probe ? now : null,
+            params.subjectEmail,
+            JSON.stringify(grantedScopesList),
+            now,
+            params.userId,
+            now,
+            now,
+            ...pendingBind
+          );
+      }
+
+      return db
+        .prepare(
+          `INSERT INTO cloudflare_accounts (
+            id, organization_id, account_name, cf_account_id, cf_account_type,
+            auth_type, connection_origin, status, status_message,
+            encrypted_access_token, access_token_iv,
+            encrypted_refresh_token, refresh_token_iv,
+            key_version, token_expires_at, oauth_scopes, oauth_redirect_uri,
+            requested_scopes_json, granted_scopes_json, missing_scopes_json, scope_grant_status,
+            authorized_features_json, permission_probe_json, last_permission_check_at,
+            oauth_subject_email, permissions_json, last_verified_at, created_by, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, 'oauth', 'direct', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          acctId,
+          params.organizationId,
+          acct.name || acct.id,
+          cfAccountId,
+          acct.type ?? null,
+          status,
+          statusMessage,
+          params.encAccess.ciphertext,
+          params.encAccess.iv,
+          params.encRefresh?.ciphertext ?? null,
+          params.encRefresh?.iv ?? null,
+          params.encAccess.keyVersion,
+          params.expiresAt,
+          scopeResolution.grantedScopeString,
+          params.redirectUri,
+          JSON.stringify(scopeResolution.requestedScopes),
+          JSON.stringify(grantedScopesList),
+          JSON.stringify(scopeResolution.missingRequestedScopes),
+          scopeResolution.scopeGrantStatus,
+          JSON.stringify(featureEval.grantedFeatures),
+          probe ? JSON.stringify(probe) : null,
+          probe ? now : null,
+          params.subjectEmail,
+          JSON.stringify(grantedScopesList),
+          now,
+          params.userId,
+          now,
+          now
+        );
+    },
+  };
 }
 
 async function handleOAuthCallback(c: Context<{ Bindings: WorkerEnv; Variables: AppVariables }>) {
@@ -1162,7 +1330,7 @@ async function handleOAuthCallback(c: Context<{ Bindings: WorkerEnv; Variables: 
     title: string,
     heading: string,
     message: string,
-    status: 200 | 400 | 401 | 403 | 409 = 200
+    status: 200 | 400 | 401 | 403 | 409 | 500 = 200
   ) => {
     const safeMsg = escapeText(message);
     const safeTitle = escapeText(title);
@@ -1218,7 +1386,7 @@ async function handleOAuthCallback(c: Context<{ Bindings: WorkerEnv; Variables: 
     success: boolean,
     message: string,
     count = 0,
-    status: 200 | 400 | 401 | 403 | 409 = success ? 200 : 400,
+    status: 200 | 400 | 401 | 403 | 409 | 500 = success ? 200 : 400,
     extraPayload?: {
       downgradeBlocked?: boolean;
       scopeDiscrepancy?: CloudflareScopeDiscrepancySummary | null;
@@ -1380,6 +1548,79 @@ async function handleOAuthCallback(c: Context<{ Bindings: WorkerEnv; Variables: 
     return renderPopupResult(false, 'OAuth state is invalid, expired, or already consumed.', 0, 400);
   }
 
+  // Immediately scrub encrypted PKCE verifier and IV in finally so even decryption/config errors
+  // cannot leave consumed verifier ciphertext or IV stored in oauth_states.
+  let codeVerifier = '';
+  let decryptFailed = false;
+  let decryptErrorSafe: string | null = null;
+  let scrubErrorSafe: string | null = null;
+  const knownStateSecrets = [
+    oauthState.code_verifier_encrypted,
+    oauthState.code_verifier_iv,
+    code,
+    state,
+  ].filter(Boolean);
+
+  try {
+    codeVerifier = await decryptSecretWithEnv(
+      oauthState.code_verifier_encrypted,
+      oauthState.code_verifier_iv,
+      c.env
+    );
+  } catch (err) {
+    decryptFailed = true;
+    decryptErrorSafe = redactKnownSecrets(
+      err instanceof Error ? err.message : 'Failed to decrypt OAuth PKCE verifier.',
+      knownStateSecrets
+    );
+  } finally {
+    try {
+      await c.env.DB.prepare(
+        `UPDATE oauth_states SET code_verifier_encrypted = '[CONSUMED]', code_verifier_iv = '' WHERE id = ?`
+      )
+        .bind(oauthState.id)
+        .run();
+    } catch (scrubErr) {
+      scrubErrorSafe = redactKnownSecrets(
+        scrubErr instanceof Error ? scrubErr.message : 'Failed to scrub consumed OAuth PKCE verifier.',
+        knownStateSecrets
+      );
+    }
+  }
+
+  if (decryptFailed || scrubErrorSafe !== null || !codeVerifier) {
+    const cleanupAuditSecrets = codeVerifier ? [...knownStateSecrets, codeVerifier] : knownStateSecrets;
+    const reasonCode = decryptFailed
+      ? 'pkce_verifier_decryption_failed'
+      : scrubErrorSafe !== null
+        ? 'pkce_verifier_cleanup_failed'
+        : 'pkce_verifier_missing';
+    const combinedSafeError = redactKnownSecrets(
+      [decryptErrorSafe, scrubErrorSafe].filter(Boolean).join(' | ') ||
+        'OAuth PKCE verifier cleanup failed.',
+      cleanupAuditSecrets
+    );
+    await recordAuditLog(c.env, {
+      organizationId: oauthState.organization_id,
+      actorUserId: oauthState.user_id,
+      action: 'account.connect_oauth',
+      resourceType: 'cloudflare_account',
+      status: 'failure',
+      ipAddress: getClientIp(c),
+      details: {
+        reason: reasonCode,
+        error: combinedSafeError,
+      },
+      knownSecrets: cleanupAuditSecrets,
+    });
+    return renderPopupResult(
+      false,
+      'OAuth verification could not be completed safely. Please restart the Cloudflare connection flow.',
+      0,
+      500
+    );
+  }
+
   const clientId = c.env.CLOUDFLARE_OAUTH_CLIENT_ID || process.env.CLOUDFLARE_OAUTH_CLIENT_ID;
   const clientSecret = c.env.CLOUDFLARE_OAUTH_CLIENT_SECRET || process.env.CLOUDFLARE_OAUTH_CLIENT_SECRET || undefined;
   if (!clientId) {
@@ -1387,17 +1628,6 @@ async function handleOAuthCallback(c: Context<{ Bindings: WorkerEnv; Variables: 
   }
 
   const encKey = getEncryptionKey(c.env);
-  const codeVerifier = await decryptSecretWithEnv(
-    oauthState.code_verifier_encrypted,
-    oauthState.code_verifier_iv,
-    c.env
-  );
-  await c.env.DB.prepare(
-    `UPDATE oauth_states SET code_verifier_encrypted = '[CONSUMED]', code_verifier_iv = '' WHERE id = ?`
-  )
-    .bind(oauthState.id)
-    .run();
-
   const cf = new CloudflareApiClient({ fetchFn: c.env.fetchImpl });
 
   try {
@@ -1446,46 +1676,76 @@ async function handleOAuthCallback(c: Context<{ Bindings: WorkerEnv; Variables: 
       accountsToProcess = [matchedTarget];
     }
 
+    const dedupedAccountsToProcess = Array.from(
+      new Map(accountsToProcess.map((a) => [a.id.toLowerCase(), a])).values()
+    );
+
+    const targetPreviousScopes = targetAccountRow
+      ? parseStoredScopesList(targetAccountRow.granted_scopes_json, targetAccountRow.oauth_scopes)
+      : [];
+    const targetPreviousCanonical =
+      partitionExistingCloudflareScopes(targetPreviousScopes).validCanonicalScopes;
+    const requestedCanonical = partitionExistingCloudflareScopes(requestedScopes).validCanonicalScopes;
+    const requestedScopeSet = new Set(
+      requestedCanonical.length > 0 ? requestedCanonical : requestedScopes
+    );
+    const targetIsAdditiveUpgrade = Boolean(
+      targetAccountRow &&
+        targetAccountRow.status === 'connected' &&
+        targetPreviousCanonical.length > 0 &&
+        targetPreviousCanonical.every((s) => requestedScopeSet.has(s))
+    );
+
     const baseResolution = resolveCloudflareTokenScopeResponse({
       providerScope: tokenRes.scope,
       requestedScopes,
-      previousGrantedScopes: targetAccountRow
-        ? parseStoredScopesList(targetAccountRow.granted_scopes_json, targetAccountRow.oauth_scopes)
-        : [],
+      previousGrantedScopes: targetIsAdditiveUpgrade ? targetPreviousScopes : [],
+      omittedFallbackScopes: targetIsAdditiveUpgrade ? targetPreviousScopes : undefined,
     });
     const baseDiscrepancy = buildScopeDiscrepancySummary(baseResolution);
 
     // If selectAccounts is enabled, reject fail-closed grants or protected downgrade before parking pending tokens.
     if (oauthState.select_accounts === 1) {
-      if (baseResolution.failClosed) {
-        if (targetAccountRow && targetAccountRow.status === 'connected') {
-          await recordAuditLog(c.env, {
-            organizationId: oauthState.organization_id,
-            actorUserId: oauthState.user_id,
-            action: 'account.oauth_upgrade_downgrade_blocked',
-            resourceType: 'cloudflare_account',
-            resourceId: targetAccountRow.id,
-            status: 'failure',
-            ipAddress: getClientIp(c),
-            details: {
-              scopeGrantStatus: baseResolution.scopeGrantStatus,
-              provenance: baseResolution.provenance,
-              downgradeBlocked: true,
-              requestedScopes: baseResolution.requestedScopes,
-              missingRequestedScopes: baseResolution.missingRequestedScopes,
-              rejectedProviderScopes: baseResolution.rejectedProviderScopes,
-            },
-            knownSecrets: [tokenRes.access_token, tokenRes.refresh_token || '', codeVerifier].filter(Boolean),
-          });
-          return renderPopupResult(
-            false,
-            formatCloudflareScopeStatusMessage(baseResolution, accounts.length),
-            0,
-            409,
-            { downgradeBlocked: true, scopeDiscrepancy: baseDiscrepancy }
-          );
-        }
+      const targetDowngradeBlocked = Boolean(
+        targetAccountRow &&
+          targetAccountRow.status === 'connected' &&
+          (baseResolution.failClosed ||
+            (targetIsAdditiveUpgrade && baseResolution.lostPreviouslyGrantedScopes.length > 0))
+      );
 
+      if (targetDowngradeBlocked && targetAccountRow) {
+        await recordAuditLog(c.env, {
+          organizationId: oauthState.organization_id,
+          actorUserId: oauthState.user_id,
+          action: 'account.oauth_upgrade_downgrade_blocked',
+          resourceType: 'cloudflare_account',
+          resourceId: targetAccountRow.id,
+          status: 'failure',
+          ipAddress: getClientIp(c),
+          details: {
+            scopeGrantStatus: baseResolution.scopeGrantStatus,
+            provenance: baseResolution.provenance,
+            downgradeBlocked: true,
+            requestedScopes: baseResolution.requestedScopes,
+            effectiveGrantedScopes: baseResolution.effectiveGrantedScopes,
+            missingRequestedScopes: baseResolution.missingRequestedScopes,
+            lostPreviouslyGrantedScopes: baseResolution.lostPreviouslyGrantedScopes,
+            rejectedProviderScopes: baseResolution.rejectedProviderScopes,
+          },
+          knownSecrets: [tokenRes.access_token, tokenRes.refresh_token || '', codeVerifier].filter(Boolean),
+        });
+        return renderPopupResult(
+          false,
+          baseResolution.failClosed
+            ? formatCloudflareScopeStatusMessage(baseResolution, accounts.length)
+            : `Cloudflare omitted ${baseResolution.lostPreviouslyGrantedScopes.length} previously granted scope(s). Preserved your existing working account authorization without downgrading permissions.`,
+          0,
+          409,
+          { downgradeBlocked: true, scopeDiscrepancy: baseDiscrepancy }
+        );
+      }
+
+      if (baseResolution.failClosed) {
         await recordAuditLog(c.env, {
           organizationId: oauthState.organization_id,
           actorUserId: oauthState.user_id,
@@ -1590,6 +1850,60 @@ async function handleOAuthCallback(c: Context<{ Bindings: WorkerEnv; Variables: 
       );
     }
 
+    // selectAccounts=0: evaluate downgrade eligibility across EVERY account BEFORE mutating any account.
+    const evaluations = await Promise.all(
+      dedupedAccountsToProcess.map((acct) =>
+        evaluateOAuthCloudflareAccountScope({
+          env: c.env,
+          organizationId: oauthState.organization_id,
+          acct,
+          providerScope: tokenRes.scope,
+          requestedScopes,
+          targetAccountRowId: targetAccountRow?.id,
+        })
+      )
+    );
+
+    const blockedEvaluations = evaluations.filter((e) => e.downgradeBlocked);
+    if (blockedEvaluations.length > 0) {
+      const blockedRes = blockedEvaluations[0].scopeResolution;
+      const blockedDiscrepancy = buildScopeDiscrepancySummary(blockedRes);
+
+      await recordAuditLog(c.env, {
+        organizationId: oauthState.organization_id,
+        actorUserId: oauthState.user_id,
+        action: 'account.oauth_upgrade_downgrade_blocked',
+        resourceType: 'cloudflare_account',
+        resourceId: blockedEvaluations[0].acctId,
+        status: 'failure',
+        ipAddress: getClientIp(c),
+        details: {
+          blockedAccountIds: blockedEvaluations.map((e) => e.acctId),
+          totalAccountsInGrant: evaluations.length,
+          scopeGrantStatus: blockedRes.scopeGrantStatus,
+          provenance: blockedRes.provenance,
+          downgradeBlocked: true,
+          requestedScopes: blockedRes.requestedScopes,
+          effectiveGrantedScopes: blockedRes.effectiveGrantedScopes,
+          missingRequestedScopes: blockedRes.missingRequestedScopes,
+          lostPreviouslyGrantedScopes: blockedRes.lostPreviouslyGrantedScopes,
+          extraGrantedScopes: blockedRes.extraGrantedScopes,
+          rejectedProviderScopes: blockedRes.rejectedProviderScopes,
+        },
+        knownSecrets: [tokenRes.access_token, tokenRes.refresh_token || '', codeVerifier].filter(Boolean),
+      });
+
+      return renderPopupResult(
+        false,
+        blockedRes.failClosed
+          ? formatCloudflareScopeStatusMessage(blockedRes, dedupedAccountsToProcess.length)
+          : `Cloudflare omitted ${blockedRes.lostPreviouslyGrantedScopes.length} previously granted scope(s) for ${blockedEvaluations.length} connected account(s). Preserved existing working account authorizations without downgrading permissions.`,
+        0,
+        409,
+        { downgradeBlocked: true, scopeDiscrepancy: blockedDiscrepancy }
+      );
+    }
+
     const keyVersion = c.env.ENCRYPTION_KEY_VERSION || 'v1';
     const encAccess = await encryptSecret(tokenRes.access_token, encKey, keyVersion);
     const encRefresh = tokenRes.refresh_token
@@ -1599,74 +1913,68 @@ async function handleOAuthCallback(c: Context<{ Bindings: WorkerEnv; Variables: 
       ? new Date(Date.now() + tokenRes.expires_in * 1000).toISOString()
       : null;
 
-    let connectedCount = 0;
-    let downgradeBlockedCount = 0;
-    let lastResolution = baseResolution;
-    const processedAccountIds: string[] = [];
-
-    for (const acct of accountsToProcess) {
-      const result = await upsertOAuthCloudflareAccount({
-        env: c.env,
-        organizationId: oauthState.organization_id,
-        userId: oauthState.user_id,
-        acct,
-        accessToken: tokenRes.access_token,
-        encAccess: { ...encAccess, keyVersion },
-        encRefresh,
-        expiresAt,
-        providerScope: tokenRes.scope,
-        requestedScopes,
-        redirectUri: oauthState.redirect_uri,
-        subjectEmail: userInfo.email ?? null,
-        targetAccountRowId: targetAccountRow?.id,
-      });
-
-      lastResolution = result.scopeResolution;
-      processedAccountIds.push(result.row.id);
-      if (result.downgradeBlocked) {
-        downgradeBlockedCount++;
-      } else if (result.hasWorkersRead) {
-        connectedCount++;
-      }
-    }
-
-    const finalDiscrepancy = buildScopeDiscrepancySummary(lastResolution);
-
-    if (downgradeBlockedCount > 0 && downgradeBlockedCount === accountsToProcess.length) {
-      await recordAuditLog(c.env, {
-        organizationId: oauthState.organization_id,
-        actorUserId: oauthState.user_id,
-        action: 'account.oauth_upgrade_downgrade_blocked',
-        resourceType: 'cloudflare_account',
-        resourceId: processedAccountIds[0],
-        status: 'failure',
-        ipAddress: getClientIp(c),
-        details: {
-          scopeGrantStatus: lastResolution.scopeGrantStatus,
-          provenance: lastResolution.provenance,
-          downgradeBlocked: true,
-          requestedScopes: lastResolution.requestedScopes,
-          effectiveGrantedScopes: lastResolution.effectiveGrantedScopes,
-          missingRequestedScopes: lastResolution.missingRequestedScopes,
-          lostPreviouslyGrantedScopes: lastResolution.lostPreviouslyGrantedScopes,
-          extraGrantedScopes: lastResolution.extraGrantedScopes,
-          rejectedProviderScopes: lastResolution.rejectedProviderScopes,
-        },
-        knownSecrets: [tokenRes.access_token, tokenRes.refresh_token || '', codeVerifier].filter(Boolean),
-      });
-
-      return renderPopupResult(
-        false,
-        lastResolution.failClosed
-          ? formatCloudflareScopeStatusMessage(lastResolution, accountsToProcess.length)
-          : `Cloudflare omitted ${lastResolution.lostPreviouslyGrantedScopes.length} previously granted scope(s). Preserved your existing working account authorization without downgrading permissions.`,
-        0,
-        409,
-        { downgradeBlocked: true, scopeDiscrepancy: finalDiscrepancy }
+    const preparedMutations: PreparedOAuthAccountMutation[] = [];
+    for (const evaluated of evaluations) {
+      preparedMutations.push(
+        await prepareOAuthCloudflareAccountMutation({
+          env: c.env,
+          organizationId: oauthState.organization_id,
+          userId: oauthState.user_id,
+          evaluated,
+          accessToken: tokenRes.access_token,
+          encAccess: { ...encAccess, keyVersion },
+          encRefresh,
+          expiresAt,
+          redirectUri: oauthState.redirect_uri,
+          subjectEmail: userInfo.email ?? null,
+        })
       );
     }
 
-    if (lastResolution.failClosed) {
+    const batchTimestamp = new Date().toISOString();
+    const batchStatements = preparedMutations.map((m) => m.buildStatement(c.env.DB, batchTimestamp));
+
+    try {
+      await c.env.DB.batch(batchStatements);
+    } catch (dbErr) {
+      const safeDbErr = redactSecrets(
+        redactKnownSecrets(
+          dbErr instanceof Error ? dbErr.message : 'Database error persisting Cloudflare accounts.',
+          [tokenRes.access_token, tokenRes.refresh_token || '', codeVerifier].filter(Boolean)
+        )
+      );
+      await recordAuditLog(c.env, {
+        organizationId: oauthState.organization_id,
+        actorUserId: oauthState.user_id,
+        action: 'account.connect_oauth',
+        resourceType: 'cloudflare_account',
+        status: 'failure',
+        ipAddress: getClientIp(c),
+        details: {
+          reason: 'oauth_account_batch_persistence_failed',
+          error: safeDbErr,
+        },
+        knownSecrets: [tokenRes.access_token, tokenRes.refresh_token || '', codeVerifier].filter(Boolean),
+      }).catch(() => undefined);
+
+      return renderPopupResult(
+        false,
+        'Failed to save authorized Cloudflare accounts due to a database error. No partial account changes were committed.',
+        0,
+        500
+      );
+    }
+
+    const lastResolution =
+      preparedMutations.find((m) => m.scopeResolution.failClosed)?.scopeResolution ??
+      preparedMutations.find((m) => m.scopeResolution.needsUserAttention)?.scopeResolution ??
+      preparedMutations[preparedMutations.length - 1]?.scopeResolution ??
+      baseResolution;
+    const finalDiscrepancy = buildScopeDiscrepancySummary(lastResolution);
+    const processedAccountIds = preparedMutations.map((m) => m.acctId);
+    const connectedCount = preparedMutations.filter((m) => !m.scopeResolution.failClosed && m.hasWorkersRead).length;
+
+    if (preparedMutations.some((m) => m.scopeResolution.failClosed)) {
       await recordAuditLog(c.env, {
         organizationId: oauthState.organization_id,
         actorUserId: oauthState.user_id,
@@ -1688,7 +1996,7 @@ async function handleOAuthCallback(c: Context<{ Bindings: WorkerEnv; Variables: 
 
       return renderPopupResult(
         false,
-        formatCloudflareScopeStatusMessage(lastResolution, accountsToProcess.length),
+        formatCloudflareScopeStatusMessage(lastResolution, dedupedAccountsToProcess.length),
         0,
         400,
         { scopeDiscrepancy: finalDiscrepancy }
@@ -1704,7 +2012,7 @@ async function handleOAuthCallback(c: Context<{ Bindings: WorkerEnv; Variables: 
       status: 'success',
       ipAddress: getClientIp(c),
       details: {
-        accountsCount: accountsToProcess.length,
+        accountsCount: dedupedAccountsToProcess.length,
         connectedCount,
         scopeGrantStatus: lastResolution.scopeGrantStatus,
         provenance: lastResolution.provenance,
@@ -1723,8 +2031,8 @@ async function handleOAuthCallback(c: Context<{ Bindings: WorkerEnv; Variables: 
     return renderPopupResult(
       true,
       lastResolution.needsUserAttention
-        ? formatCloudflareScopeStatusMessage(lastResolution, accountsToProcess.length)
-        : `Authorized ${connectedCount} of ${accountsToProcess.length} Cloudflare account(s). You may close this window.`,
+        ? formatCloudflareScopeStatusMessage(lastResolution, dedupedAccountsToProcess.length)
+        : `Authorized ${connectedCount} of ${dedupedAccountsToProcess.length} Cloudflare account(s). You may close this window.`,
       connectedCount,
       200,
       {
@@ -1748,9 +2056,9 @@ accountRoutes.get('/api/accounts/oauth/pending/:token', authMiddleware(), requir
   }
 
   const row = await c.env.DB.prepare(
-    `SELECT * FROM cloudflare_oauth_pending WHERE token_hash = ? AND organization_id = ?`
+    `SELECT * FROM cloudflare_oauth_pending WHERE token_hash = ? AND organization_id = ? AND user_id = ?`
   )
-    .bind(sha256Hex(token), auth.organizationId)
+    .bind(sha256Hex(token), auth.organizationId, auth.userId)
     .first<{
       id: string;
       accounts_json: string;
@@ -1821,9 +2129,9 @@ accountRoutes.post('/api/accounts/oauth/confirm', authMiddleware(), requireVerif
   const nowIso = new Date().toISOString();
   const pendingPreview = await c.env.DB.prepare(
     `SELECT * FROM cloudflare_oauth_pending
-     WHERE token_hash = ? AND organization_id = ? AND consumed_at IS NULL AND expires_at > ?`
+     WHERE token_hash = ? AND organization_id = ? AND user_id = ? AND consumed_at IS NULL AND expires_at > ?`
   )
-    .bind(tokenHash, auth.organizationId, nowIso)
+    .bind(tokenHash, auth.organizationId, auth.userId, nowIso)
     .first<{
       id: string;
       organization_id: string;
@@ -1851,7 +2159,13 @@ accountRoutes.post('/api/accounts/oauth/confirm', authMiddleware(), requireVerif
   const scopeMeta = parsedPending.scopeMetadata;
 
   const wantedIds = new Set(parsed.data.selectedCfAccountIds.map((x) => x.toLowerCase()));
-  const chosenAccounts = authorizedAccounts.filter((a) => wantedIds.has(a.id.toLowerCase()));
+  const chosenAccounts = Array.from(
+    new Map(
+      authorizedAccounts
+        .filter((a) => wantedIds.has(a.id.toLowerCase()))
+        .map((a) => [a.id.toLowerCase(), a])
+    ).values()
+  );
   if (chosenAccounts.length === 0) {
     return c.json({ error: 'None of the selected Cloudflare accounts were authorized by this OAuth grant' }, 400);
   }
@@ -1882,105 +2196,203 @@ accountRoutes.post('/api/accounts/oauth/confirm', authMiddleware(), requireVerif
     }
   }
 
-  const consumed = await c.env.DB.prepare(
-    `UPDATE cloudflare_oauth_pending
-     SET consumed_at = ?
-     WHERE id = ? AND organization_id = ? AND consumed_at IS NULL AND expires_at > ?
-     RETURNING *`
-  )
-    .bind(nowIso, pendingPreview.id, auth.organizationId, nowIso)
-    .first<typeof pendingPreview>();
-
-  if (!consumed) {
-    return c.json({ error: 'Pending Cloudflare OAuth selection was already consumed or expired' }, 404);
-  }
-
-  const accessToken = await decryptSecretWithEnv(
-    consumed.encrypted_access_token,
-    consumed.access_token_iv,
-    c.env
-  );
-
-  await c.env.DB.prepare(
-    `UPDATE cloudflare_oauth_pending
-     SET encrypted_access_token = '[CONSUMED]', encrypted_refresh_token = NULL
-     WHERE id = ?`
-  )
-    .bind(consumed.id)
-    .run();
-
-  const encAccess = {
-    ciphertext: consumed.encrypted_access_token,
-    iv: consumed.access_token_iv,
-    keyVersion: consumed.key_version || (c.env.ENCRYPTION_KEY_VERSION || 'v1'),
-  };
-  const encRefresh =
-    consumed.encrypted_refresh_token && consumed.refresh_token_iv
-      ? { ciphertext: consumed.encrypted_refresh_token, iv: consumed.refresh_token_iv }
-      : null;
-
   const providerScopeForConfirm =
-    scopeMeta?.provenance === 'omitted_inferred' ? undefined : consumed.scopes;
+    scopeMeta?.provenance === 'omitted_inferred' ? undefined : pendingPreview.scopes;
   const requestedScopesForConfirm =
     scopeMeta?.requestedScopes && scopeMeta.requestedScopes.length > 0
       ? scopeMeta.requestedScopes
-      : parseScopeString(consumed.scopes);
+      : parseScopeString(pendingPreview.scopes);
 
-  const upsertedRows: CloudflareAccountRow[] = [];
-  let downgradeBlockedCount = 0;
-  let lastScopeResolution: CloudflareTokenScopeResponseResolution | null = null;
+  // Evaluate downgrade eligibility across all chosen accounts BEFORE consuming or scrubbing pending tokens.
+  const evaluations = await Promise.all(
+    chosenAccounts.map((acct) =>
+      evaluateOAuthCloudflareAccountScope({
+        env: c.env,
+        organizationId: auth.organizationId,
+        acct,
+        providerScope: providerScopeForConfirm,
+        requestedScopes: requestedScopesForConfirm,
+        targetAccountRowId: targetRow?.id,
+      })
+    )
+  );
 
-  for (const acct of chosenAccounts) {
-    const res = await upsertOAuthCloudflareAccount({
-      env: c.env,
-      organizationId: auth.organizationId,
-      userId: auth.userId,
-      acct,
-      accessToken,
-      encAccess,
-      encRefresh,
-      expiresAt: consumed.token_expires_at,
-      providerScope: providerScopeForConfirm,
-      requestedScopes: requestedScopesForConfirm,
-      redirectUri: consumed.oauth_redirect_uri,
-      subjectEmail: consumed.subject_email,
-      targetAccountRowId: targetRow?.id,
-    });
-    lastScopeResolution = res.scopeResolution;
-    if (res.downgradeBlocked) {
-      downgradeBlockedCount++;
-    } else {
-      upsertedRows.push(res.row);
-    }
-  }
-
-  if (downgradeBlockedCount > 0 && upsertedRows.length === 0 && lastScopeResolution) {
+  const blockedEvaluations = evaluations.filter((e) => e.downgradeBlocked);
+  if (blockedEvaluations.length > 0) {
+    const blockedRes = blockedEvaluations[0].scopeResolution;
     await recordAuditLog(c.env, {
       organizationId: auth.organizationId,
       actorUserId: auth.userId,
       action: 'account.oauth_upgrade_downgrade_blocked',
       resourceType: 'cloudflare_account',
-      resourceId: targetRow?.id,
+      resourceId: targetRow?.id ?? blockedEvaluations[0].acctId,
       status: 'failure',
       ipAddress: getClientIp(c),
       details: {
-        scopeGrantStatus: lastScopeResolution.scopeGrantStatus,
-        provenance: lastScopeResolution.provenance,
+        blockedAccountIds: blockedEvaluations.map((e) => e.acctId),
+        scopeGrantStatus: blockedRes.scopeGrantStatus,
+        provenance: blockedRes.provenance,
         downgradeBlocked: true,
-        requestedScopes: lastScopeResolution.requestedScopes,
-        missingRequestedScopes: lastScopeResolution.missingRequestedScopes,
-        lostPreviouslyGrantedScopes: lastScopeResolution.lostPreviouslyGrantedScopes,
+        requestedScopes: blockedRes.requestedScopes,
+        missingRequestedScopes: blockedRes.missingRequestedScopes,
+        lostPreviouslyGrantedScopes: blockedRes.lostPreviouslyGrantedScopes,
       },
-      knownSecrets: [accessToken].filter(Boolean),
     });
     return c.json(
       {
         error: 'Cloudflare OAuth upgrade omitted previously granted scopes; existing working authorization was preserved.',
         code: 'OAUTH_DOWNGRADE_BLOCKED',
         downgradeBlocked: true,
-        scopeDiscrepancy: buildScopeDiscrepancySummary(lastScopeResolution),
+        scopeDiscrepancy: buildScopeDiscrepancySummary(blockedRes),
       },
       409
+    );
+  }
+
+  let accessToken = '';
+  try {
+    accessToken = await decryptSecretWithEnv(
+      pendingPreview.encrypted_access_token,
+      pendingPreview.access_token_iv,
+      c.env
+    );
+  } catch (decryptErr) {
+    const safeErr = redactSecrets(
+      redactKnownSecrets(
+        decryptErr instanceof Error ? decryptErr.message : 'Failed to decrypt pending OAuth token',
+        [pendingPreview.encrypted_access_token, pendingPreview.access_token_iv].filter(Boolean)
+      )
+    );
+    return c.json({ error: safeErr, code: 'PENDING_OAUTH_DECRYPT_FAILED' }, 500);
+  }
+
+  const encAccess = {
+    ciphertext: pendingPreview.encrypted_access_token,
+    iv: pendingPreview.access_token_iv,
+    keyVersion: pendingPreview.key_version || (c.env.ENCRYPTION_KEY_VERSION || 'v1'),
+  };
+  const encRefresh =
+    pendingPreview.encrypted_refresh_token && pendingPreview.refresh_token_iv
+      ? { ciphertext: pendingPreview.encrypted_refresh_token, iv: pendingPreview.refresh_token_iv }
+      : null;
+
+  const preparedMutations: PreparedOAuthAccountMutation[] = [];
+  for (const evaluated of evaluations) {
+    preparedMutations.push(
+      await prepareOAuthCloudflareAccountMutation({
+        env: c.env,
+        organizationId: auth.organizationId,
+        userId: auth.userId,
+        evaluated,
+        accessToken,
+        encAccess,
+        encRefresh,
+        expiresAt: pendingPreview.token_expires_at,
+        redirectUri: pendingPreview.oauth_redirect_uri,
+        subjectEmail: pendingPreview.subject_email,
+      })
+    );
+  }
+
+  const pendingGuard: OAuthPendingGuard = {
+    pendingId: pendingPreview.id,
+    organizationId: auth.organizationId,
+    userId: auth.userId,
+    nowIso,
+  };
+  const batchNowIso = new Date().toISOString();
+  const batchStatements: D1PreparedStatementLike[] = [
+    ...preparedMutations.map((m) => m.buildStatement(c.env.DB, batchNowIso, pendingGuard)),
+    c.env.DB.prepare(
+      `UPDATE cloudflare_oauth_pending
+       SET consumed_at = ?, encrypted_access_token = '[CONSUMED]', encrypted_refresh_token = NULL
+       WHERE id = ? AND organization_id = ? AND user_id = ? AND consumed_at IS NULL AND expires_at > ?`
+    ).bind(batchNowIso, pendingPreview.id, auth.organizationId, auth.userId, nowIso),
+  ];
+
+  let batchResults: Array<{ meta?: { changes?: number } }> = [];
+  try {
+    batchResults = (await c.env.DB.batch(batchStatements)) as Array<{ meta?: { changes?: number } }>;
+  } catch (dbErr) {
+    const safeDbErr = redactSecrets(
+      redactKnownSecrets(
+        dbErr instanceof Error ? dbErr.message : 'Database error confirming Cloudflare accounts',
+        [accessToken, pendingPreview.encrypted_access_token].filter(Boolean)
+      )
+    );
+    await recordAuditLog(c.env, {
+      organizationId: auth.organizationId,
+      actorUserId: auth.userId,
+      action: 'account.connect_oauth_confirm',
+      resourceType: 'cloudflare_account',
+      status: 'failure',
+      ipAddress: getClientIp(c),
+      details: {
+        reason: 'oauth_confirm_batch_persistence_failed',
+        error: safeDbErr,
+      },
+      knownSecrets: [accessToken].filter(Boolean),
+    }).catch(() => undefined);
+
+    return c.json(
+      {
+        error: 'Failed to persist confirmed Cloudflare accounts due to a database error. Your pending authorization was preserved so you can retry.',
+        code: 'OAUTH_CONFIRM_PERSISTENCE_FAILED',
+      },
+      500
+    );
+  }
+
+  const consumeChanges = batchResults?.[batchStatements.length - 1]?.meta?.changes ?? 0;
+  if (consumeChanges !== 1) {
+    return c.json({ error: 'Pending Cloudflare OAuth selection was already consumed or expired' }, 404);
+  }
+
+  const accountIds = preparedMutations.map((m) => m.acctId);
+  const placeholders = accountIds.map(() => '?').join(', ');
+  const fetchedRowsRes = await c.env.DB.prepare(
+    `SELECT * FROM cloudflare_accounts WHERE organization_id = ? AND id IN (${placeholders})`
+  )
+    .bind(auth.organizationId, ...accountIds)
+    .all<CloudflareAccountRow>();
+
+  const rowsById = new Map(fetchedRowsRes.results.map((r) => [r.id, r]));
+  const upsertedRows = accountIds
+    .map((id) => rowsById.get(id))
+    .filter((r): r is CloudflareAccountRow => Boolean(r));
+
+  const lastScopeResolution =
+    preparedMutations.find((m) => m.scopeResolution.failClosed)?.scopeResolution ??
+    preparedMutations.find((m) => m.scopeResolution.needsUserAttention)?.scopeResolution ??
+    preparedMutations[preparedMutations.length - 1]?.scopeResolution ??
+    null;
+
+  if (preparedMutations.some((m) => m.scopeResolution.failClosed) && lastScopeResolution) {
+    await recordAuditLog(c.env, {
+      organizationId: auth.organizationId,
+      actorUserId: auth.userId,
+      action: 'account.oauth_scope_rejected',
+      resourceType: 'cloudflare_account',
+      resourceId: accountIds[0],
+      status: 'failure',
+      ipAddress: getClientIp(c),
+      details: {
+        scopeGrantStatus: lastScopeResolution.scopeGrantStatus,
+        provenance: lastScopeResolution.provenance,
+        requestedScopes: lastScopeResolution.requestedScopes,
+        missingRequestedScopes: lastScopeResolution.missingRequestedScopes,
+        rejectedProviderScopes: lastScopeResolution.rejectedProviderScopes,
+      },
+      knownSecrets: [accessToken].filter(Boolean),
+    });
+
+    return c.json(
+      {
+        error: formatCloudflareScopeStatusMessage(lastScopeResolution, chosenAccounts.length),
+        code: 'OAUTH_SCOPE_REJECTED',
+        scopeDiscrepancy: buildScopeDiscrepancySummary(lastScopeResolution),
+      },
+      400
     );
   }
 
@@ -2251,11 +2663,72 @@ accountRoutes.post('/api/accounts/:id/quick-connect', authMiddleware(), requireV
 
   // OAuth account: attempt silent refresh token exchange first, then fall back to PKCE re-authorization URL
   if (row.auth_type === 'oauth') {
-    if (oauthConfigured && clientId && row.encrypted_refresh_token && row.refresh_token_iv) {
-      try {
-        const refreshToken = await decryptSecretWithEnv(row.encrypted_refresh_token, row.refresh_token_iv, c.env);
-        const refreshed = await cf.refreshOAuthToken({ clientId, clientSecret, refreshToken });
+    let linkedConnectionStatus: string | null = null;
+    if (row.oauth_connection_id) {
+      const linkedConn = await c.env.DB.prepare(
+        `SELECT status FROM cloudflare_oauth_connections WHERE id = ? AND organization_id = ?`
+      )
+        .bind(row.oauth_connection_id, auth.organizationId)
+        .first<{ status: string }>();
+      linkedConnectionStatus = linkedConn?.status ?? null;
+    }
 
+    const isRevokedOrDisconnected =
+      row.status === 'disconnected' ||
+      linkedConnectionStatus === 'disconnected' ||
+      linkedConnectionStatus === 'revoked';
+
+    if (mode === 'refresh' && isRevokedOrDisconnected) {
+      return c.json(
+        {
+          success: false,
+          error: `Cannot refresh a ${linkedConnectionStatus === 'revoked' ? 'revoked' : 'disconnected'} Cloudflare OAuth connection. Re-authorize with Cloudflare.`,
+        },
+        400
+      );
+    }
+
+    if (
+      !isRevokedOrDisconnected &&
+      oauthConfigured &&
+      clientId &&
+      row.encrypted_refresh_token &&
+      row.refresh_token_iv
+    ) {
+      let refreshToken = '';
+      let refreshed: Awaited<ReturnType<typeof cf.refreshOAuthToken>> | null = null;
+      let upstreamRefreshFailed = false;
+
+      try {
+        refreshToken = await decryptSecretWithEnv(row.encrypted_refresh_token, row.refresh_token_iv, c.env);
+        refreshed = await cf.refreshOAuthToken({ clientId, clientSecret, refreshToken });
+      } catch (err) {
+        upstreamRefreshFailed = true;
+        const msg = redactSecrets(err instanceof Error ? err.message : 'OAuth refresh failed');
+        const errBatch: D1PreparedStatementLike[] = [
+          c.env.DB.prepare(
+            `UPDATE cloudflare_accounts
+             SET status = CASE WHEN status = 'error' THEN 'error' ELSE 'expired' END,
+                 status_message = ?,
+                 updated_at = ?
+             WHERE id = ? AND organization_id = ? AND status != 'disconnected'`
+          ).bind(msg, now, row.id, auth.organizationId),
+        ];
+        if (row.oauth_connection_id) {
+          errBatch.push(
+            c.env.DB.prepare(
+              `UPDATE cloudflare_oauth_connections
+               SET status = CASE WHEN status = 'error' THEN 'error' ELSE 'expired' END,
+                   status_message = ?,
+                   updated_at = ?
+               WHERE id = ? AND organization_id = ? AND status NOT IN ('revoked', 'disconnected')`
+            ).bind(msg, now, row.oauth_connection_id, auth.organizationId)
+          );
+        }
+        await c.env.DB.batch(errBatch).catch(() => undefined);
+      }
+
+      if (!upstreamRefreshFailed && refreshed) {
         const previousGrantedScopes = parseStoredScopesList(row.granted_scopes_json, row.oauth_scopes);
         const storedRequestedScopes = parseStoredScopesList(row.requested_scopes_json, null);
         const requestedScopes =
@@ -2272,34 +2745,53 @@ accountRoutes.post('/api/accounts/:id/quick-connect', authMiddleware(), requireV
           const errorMessage = formatCloudflareScopeStatusMessage(scopeResolution, 1, {
             isRefresh: true,
           });
+          // Preserve previously stored encrypted credentials & expiry; never persist rejected replacement tokens.
           const failBatch: D1PreparedStatementLike[] = [
-            c.env.DB.prepare(
-              `UPDATE cloudflare_accounts SET
-                status = 'error',
-                status_message = ?,
-                encrypted_access_token = NULL,
-                access_token_iv = NULL,
-                encrypted_refresh_token = NULL,
-                refresh_token_iv = NULL,
-                token_expires_at = NULL,
-                oauth_scopes = '',
-                requested_scopes_json = ?,
-                granted_scopes_json = '[]',
-                missing_scopes_json = ?,
-                scope_grant_status = ?,
-                authorized_features_json = '[]',
-                permissions_json = '[]',
-                updated_at = ?
-              WHERE id = ? AND organization_id = ?`
-            ).bind(
-              errorMessage,
-              JSON.stringify(scopeResolution.requestedScopes),
-              JSON.stringify(scopeResolution.missingRequestedScopes),
-              scopeResolution.scopeGrantStatus,
-              now,
-              row.id,
-              auth.organizationId
-            ),
+            row.oauth_connection_id
+              ? c.env.DB.prepare(
+                  `UPDATE cloudflare_accounts SET
+                    status = 'error',
+                    status_message = ?,
+                    oauth_scopes = '',
+                    requested_scopes_json = ?,
+                    granted_scopes_json = '[]',
+                    missing_scopes_json = ?,
+                    scope_grant_status = ?,
+                    authorized_features_json = '[]',
+                    permissions_json = '[]',
+                    updated_at = ?
+                  WHERE oauth_connection_id = ? AND organization_id = ? AND status != 'disconnected'`
+                ).bind(
+                  errorMessage,
+                  JSON.stringify(scopeResolution.requestedScopes),
+                  JSON.stringify(scopeResolution.missingRequestedScopes),
+                  scopeResolution.scopeGrantStatus,
+                  now,
+                  row.oauth_connection_id,
+                  auth.organizationId
+                )
+              : c.env.DB.prepare(
+                  `UPDATE cloudflare_accounts SET
+                    status = 'error',
+                    status_message = ?,
+                    oauth_scopes = '',
+                    requested_scopes_json = ?,
+                    granted_scopes_json = '[]',
+                    missing_scopes_json = ?,
+                    scope_grant_status = ?,
+                    authorized_features_json = '[]',
+                    permissions_json = '[]',
+                    updated_at = ?
+                  WHERE id = ? AND organization_id = ? AND status != 'disconnected'`
+                ).bind(
+                  errorMessage,
+                  JSON.stringify(scopeResolution.requestedScopes),
+                  JSON.stringify(scopeResolution.missingRequestedScopes),
+                  scopeResolution.scopeGrantStatus,
+                  now,
+                  row.id,
+                  auth.organizationId
+                ),
           ];
           if (row.oauth_connection_id) {
             failBatch.push(
@@ -2309,13 +2801,8 @@ accountRoutes.post('/api/accounts/:id/quick-connect', authMiddleware(), requireV
                   status_message = ?,
                   requested_scopes_json = ?,
                   granted_scopes_json = '[]',
-                  encrypted_access_token = NULL,
-                  access_token_iv = NULL,
-                  encrypted_refresh_token = NULL,
-                  refresh_token_iv = NULL,
-                  token_expires_at = NULL,
                   updated_at = ?
-                WHERE id = ? AND organization_id = ?`
+                WHERE id = ? AND organization_id = ? AND status NOT IN ('revoked', 'disconnected')`
               ).bind(
                 errorMessage,
                 JSON.stringify(scopeResolution.requestedScopes),
@@ -2325,149 +2812,252 @@ accountRoutes.post('/api/accounts/:id/quick-connect', authMiddleware(), requireV
               )
             );
           }
-          await c.env.DB.batch(failBatch);
-          throw new Error(errorMessage);
-        }
 
-        await cf.listWorkerScripts(refreshed.access_token, row.cf_account_id);
+          try {
+            await c.env.DB.batch(failBatch);
+          } catch (dbErr) {
+            const dbMsg = redactSecrets(
+              dbErr instanceof Error ? dbErr.message : 'Failed to persist OAuth refresh scope state'
+            );
+            return c.json({ success: false, error: dbMsg }, 500);
+          }
 
-        const encKey = getEncryptionKey(c.env);
-        const keyVersion = c.env.ENCRYPTION_KEY_VERSION || 'v1';
-        const encAccess = await encryptSecret(refreshed.access_token, encKey, keyVersion);
-        const encRefresh = refreshed.refresh_token
-          ? await encryptSecret(refreshed.refresh_token, encKey, keyVersion)
-          : null;
-        const newExpiresAt = refreshed.expires_in
-          ? new Date(Date.now() + refreshed.expires_in * 1000).toISOString()
-          : row.token_expires_at;
-        const featureEval = evaluateGrantedFeatureAccess(scopeResolution.effectiveGrantedScopes);
-        const refreshStatusMessage = formatCloudflareScopeStatusMessage(scopeResolution, 1, {
-          isRefresh: true,
-        });
+          const failedAccount = await c.env.DB.prepare(
+            `SELECT * FROM cloudflare_accounts WHERE id = ? AND organization_id = ?`
+          )
+            .bind(row.id, auth.organizationId)
+            .first<CloudflareAccountRow>();
 
-        const successBatch: D1PreparedStatementLike[] = [
-          c.env.DB.prepare(
-            `UPDATE cloudflare_accounts SET
-              encrypted_access_token = ?,
-              access_token_iv = ?,
-              encrypted_refresh_token = COALESCE(?, encrypted_refresh_token),
-              refresh_token_iv = COALESCE(?, refresh_token_iv),
-              key_version = ?,
-              token_expires_at = ?,
-              oauth_scopes = ?,
-              requested_scopes_json = ?,
-              granted_scopes_json = ?,
-              missing_scopes_json = ?,
-              scope_grant_status = ?,
-              authorized_features_json = ?,
-              permissions_json = ?,
-              status = 'connected',
-              status_message = ?,
-              last_verified_at = ?,
-              updated_at = ?
-            WHERE id = ? AND organization_id = ?`
-          ).bind(
-            encAccess.ciphertext,
-            encAccess.iv,
-            encRefresh?.ciphertext ?? null,
-            encRefresh?.iv ?? null,
-            keyVersion,
-            newExpiresAt,
-            scopeResolution.grantedScopeString,
-            JSON.stringify(scopeResolution.requestedScopes),
-            JSON.stringify(scopeResolution.effectiveGrantedScopes),
-            JSON.stringify(scopeResolution.missingRequestedScopes),
-            scopeResolution.scopeGrantStatus,
-            JSON.stringify(featureEval.grantedFeatures),
-            JSON.stringify(scopeResolution.effectiveGrantedScopes),
-            refreshStatusMessage,
-            now,
-            now,
-            row.id,
-            auth.organizationId
-          ),
-        ];
+          await recordAuditLog(c.env, {
+            organizationId: auth.organizationId,
+            actorUserId: auth.userId,
+            action: 'account.quick_connect_refresh_scope_failed',
+            resourceType: 'cloudflare_account',
+            resourceId: row.id,
+            status: 'failure',
+            ipAddress: ip,
+            details: {
+              cfAccountId: row.cf_account_id,
+              oauthConnectionId: row.oauth_connection_id ?? null,
+              scopeGrantStatus: scopeResolution.scopeGrantStatus,
+              provenance: scopeResolution.provenance,
+              scopeConfirmedByProvider: scopeResolution.scopeConfirmedByProvider,
+              requestedScopes: scopeResolution.requestedScopes,
+              missingRequestedScopes: scopeResolution.missingRequestedScopes,
+              rejectedProviderScopes: scopeResolution.rejectedProviderScopes,
+            },
+            knownSecrets: [refreshed.access_token, refreshed.refresh_token || '', refreshToken].filter(Boolean),
+          });
 
-        if (row.oauth_connection_id) {
-          successBatch.push(
-            c.env.DB.prepare(
-              `UPDATE cloudflare_oauth_connections SET
-                encrypted_access_token = ?,
-                access_token_iv = ?,
-                encrypted_refresh_token = COALESCE(?, encrypted_refresh_token),
-                refresh_token_iv = COALESCE(?, refresh_token_iv),
-                key_version = ?,
-                token_expires_at = ?,
-                requested_scopes_json = ?,
-                granted_scopes_json = ?,
-                status = 'connected',
-                status_message = ?,
-                last_refreshed_at = ?,
-                updated_at = ?
-              WHERE id = ? AND organization_id = ?`
-            ).bind(
-              encAccess.ciphertext,
-              encAccess.iv,
-              encRefresh?.ciphertext ?? null,
-              encRefresh?.iv ?? null,
-              keyVersion,
-              newExpiresAt,
-              JSON.stringify(scopeResolution.requestedScopes),
-              JSON.stringify(scopeResolution.effectiveGrantedScopes),
-              refreshStatusMessage,
-              now,
-              now,
-              row.oauth_connection_id,
-              auth.organizationId
-            )
+          return c.json(
+            {
+              success: false,
+              error: errorMessage,
+              code: 'INVALID_REFRESH_SCOPE',
+              reauthRequired: true,
+              scopeDiscrepancy: buildScopeDiscrepancySummary(scopeResolution),
+              message:
+                'Cloudflare returned an unconfirmed or invalid permission scope on refresh. Re-authorize your Cloudflare connection to restore access.',
+              account: failedAccount ? sanitizeAccountForClient(failedAccount) : null,
+            },
+            422
           );
         }
 
-        await c.env.DB.batch(successBatch);
+        let probeFailed = false;
+        try {
+          await cf.listWorkerScripts(refreshed.access_token, row.cf_account_id);
+        } catch (err) {
+          probeFailed = true;
+          const msg = redactSecrets(err instanceof Error ? err.message : 'OAuth refresh failed');
+          await c.env.DB.prepare(
+            `UPDATE cloudflare_accounts
+             SET status = CASE WHEN status = 'error' THEN 'error' ELSE 'expired' END,
+                 status_message = ?,
+                 updated_at = ?
+             WHERE id = ? AND organization_id = ? AND status != 'disconnected'`
+          )
+            .bind(msg, now, row.id, auth.organizationId)
+            .run()
+            .catch(() => undefined);
+        }
 
-        const updated = await c.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
-          .bind(row.id)
-          .first<CloudflareAccountRow>();
+        if (!probeFailed) {
+          const encKey = getEncryptionKey(c.env);
+          const keyVersion = c.env.ENCRYPTION_KEY_VERSION || 'v1';
+          const encAccess = await encryptSecret(refreshed.access_token, encKey, keyVersion);
+          const encRefresh = refreshed.refresh_token
+            ? await encryptSecret(refreshed.refresh_token, encKey, keyVersion)
+            : null;
+          const newExpiresAt = refreshed.expires_in
+            ? new Date(Date.now() + refreshed.expires_in * 1000).toISOString()
+            : row.token_expires_at;
+          const featureEval = evaluateGrantedFeatureAccess(scopeResolution.effectiveGrantedScopes);
+          const refreshStatusMessage = formatCloudflareScopeStatusMessage(scopeResolution, 1, {
+            isRefresh: true,
+          });
 
-        await recordAuditLog(c.env, {
-          organizationId: auth.organizationId,
-          actorUserId: auth.userId,
-          action: 'account.quick_connect_refresh',
-          resourceType: 'cloudflare_account',
-          resourceId: row.id,
-          status: 'success',
-          ipAddress: ip,
-          details: {
-            cfAccountId: row.cf_account_id,
-            scopeGrantStatus: scopeResolution.scopeGrantStatus,
-            provenance: scopeResolution.provenance,
-            scopeConfirmedByProvider: scopeResolution.scopeConfirmedByProvider,
-            missingRequestedScopes: scopeResolution.missingRequestedScopes,
-          },
-          knownSecrets: [refreshed.access_token, refreshed.refresh_token || '', refreshToken].filter(Boolean),
-        });
+          const successBatch: D1PreparedStatementLike[] = [
+            row.oauth_connection_id
+              ? c.env.DB.prepare(
+                  `UPDATE cloudflare_accounts SET
+                    encrypted_access_token = ?,
+                    access_token_iv = ?,
+                    encrypted_refresh_token = COALESCE(?, encrypted_refresh_token),
+                    refresh_token_iv = COALESCE(?, refresh_token_iv),
+                    key_version = ?,
+                    token_expires_at = ?,
+                    oauth_scopes = ?,
+                    requested_scopes_json = ?,
+                    granted_scopes_json = ?,
+                    missing_scopes_json = ?,
+                    scope_grant_status = ?,
+                    authorized_features_json = ?,
+                    permissions_json = ?,
+                    status = 'connected',
+                    status_message = ?,
+                    last_verified_at = ?,
+                    updated_at = ?
+                  WHERE oauth_connection_id = ? AND organization_id = ? AND status != 'disconnected'`
+                ).bind(
+                  encAccess.ciphertext,
+                  encAccess.iv,
+                  encRefresh?.ciphertext ?? null,
+                  encRefresh?.iv ?? null,
+                  keyVersion,
+                  newExpiresAt,
+                  scopeResolution.grantedScopeString,
+                  JSON.stringify(scopeResolution.requestedScopes),
+                  JSON.stringify(scopeResolution.effectiveGrantedScopes),
+                  JSON.stringify(scopeResolution.missingRequestedScopes),
+                  scopeResolution.scopeGrantStatus,
+                  JSON.stringify(featureEval.grantedFeatures),
+                  JSON.stringify(scopeResolution.effectiveGrantedScopes),
+                  refreshStatusMessage,
+                  now,
+                  now,
+                  row.oauth_connection_id,
+                  auth.organizationId
+                )
+              : c.env.DB.prepare(
+                  `UPDATE cloudflare_accounts SET
+                    encrypted_access_token = ?,
+                    access_token_iv = ?,
+                    encrypted_refresh_token = COALESCE(?, encrypted_refresh_token),
+                    refresh_token_iv = COALESCE(?, refresh_token_iv),
+                    key_version = ?,
+                    token_expires_at = ?,
+                    oauth_scopes = ?,
+                    requested_scopes_json = ?,
+                    granted_scopes_json = ?,
+                    missing_scopes_json = ?,
+                    scope_grant_status = ?,
+                    authorized_features_json = ?,
+                    permissions_json = ?,
+                    status = 'connected',
+                    status_message = ?,
+                    last_verified_at = ?,
+                    updated_at = ?
+                  WHERE id = ? AND organization_id = ? AND status != 'disconnected'`
+                ).bind(
+                  encAccess.ciphertext,
+                  encAccess.iv,
+                  encRefresh?.ciphertext ?? null,
+                  encRefresh?.iv ?? null,
+                  keyVersion,
+                  newExpiresAt,
+                  scopeResolution.grantedScopeString,
+                  JSON.stringify(scopeResolution.requestedScopes),
+                  JSON.stringify(scopeResolution.effectiveGrantedScopes),
+                  JSON.stringify(scopeResolution.missingRequestedScopes),
+                  scopeResolution.scopeGrantStatus,
+                  JSON.stringify(featureEval.grantedFeatures),
+                  JSON.stringify(scopeResolution.effectiveGrantedScopes),
+                  refreshStatusMessage,
+                  now,
+                  now,
+                  row.id,
+                  auth.organizationId
+                ),
+          ];
 
-        return c.json({
-          mode: 'refreshed',
-          success: true,
-          oauthConfigured: true,
-          message: refreshStatusMessage,
-          scopeDiscrepancy: scopeResolution.needsUserAttention
-            ? buildScopeDiscrepancySummary(scopeResolution)
-            : null,
-          account: updated ? sanitizeAccountForClient(updated) : null,
-        });
-      } catch (err) {
-        const msg = redactSecrets(err instanceof Error ? err.message : 'OAuth refresh failed');
-        await c.env.DB.prepare(
-          `UPDATE cloudflare_accounts
-           SET status = CASE WHEN status = 'error' THEN 'error' ELSE 'expired' END,
-               status_message = ?,
-               updated_at = ?
-           WHERE id = ? AND organization_id = ?`
-        )
-          .bind(msg, now, row.id, auth.organizationId)
-          .run();
+          if (row.oauth_connection_id) {
+            successBatch.push(
+              c.env.DB.prepare(
+                `UPDATE cloudflare_oauth_connections SET
+                  encrypted_access_token = ?,
+                  access_token_iv = ?,
+                  encrypted_refresh_token = COALESCE(?, encrypted_refresh_token),
+                  refresh_token_iv = COALESCE(?, refresh_token_iv),
+                  key_version = ?,
+                  token_expires_at = ?,
+                  requested_scopes_json = ?,
+                  granted_scopes_json = ?,
+                  status = 'connected',
+                  status_message = ?,
+                  last_refreshed_at = ?,
+                  updated_at = ?
+                WHERE id = ? AND organization_id = ? AND status NOT IN ('revoked', 'disconnected')`
+              ).bind(
+                encAccess.ciphertext,
+                encAccess.iv,
+                encRefresh?.ciphertext ?? null,
+                encRefresh?.iv ?? null,
+                keyVersion,
+                newExpiresAt,
+                JSON.stringify(scopeResolution.requestedScopes),
+                JSON.stringify(scopeResolution.effectiveGrantedScopes),
+                refreshStatusMessage,
+                now,
+                now,
+                row.oauth_connection_id,
+                auth.organizationId
+              )
+            );
+          }
+
+          try {
+            await c.env.DB.batch(successBatch);
+          } catch (dbErr) {
+            const dbMsg = redactSecrets(
+              dbErr instanceof Error ? dbErr.message : 'Failed to persist refreshed OAuth credentials'
+            );
+            return c.json({ success: false, error: dbMsg }, 500);
+          }
+
+          const updated = await c.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+            .bind(row.id)
+            .first<CloudflareAccountRow>();
+
+          await recordAuditLog(c.env, {
+            organizationId: auth.organizationId,
+            actorUserId: auth.userId,
+            action: 'account.quick_connect_refresh',
+            resourceType: 'cloudflare_account',
+            resourceId: row.id,
+            status: 'success',
+            ipAddress: ip,
+            details: {
+              cfAccountId: row.cf_account_id,
+              scopeGrantStatus: scopeResolution.scopeGrantStatus,
+              provenance: scopeResolution.provenance,
+              scopeConfirmedByProvider: scopeResolution.scopeConfirmedByProvider,
+              missingRequestedScopes: scopeResolution.missingRequestedScopes,
+            },
+            knownSecrets: [refreshed.access_token, refreshed.refresh_token || '', refreshToken].filter(Boolean),
+          });
+
+          return c.json({
+            mode: 'refreshed',
+            success: true,
+            oauthConfigured: true,
+            message: refreshStatusMessage,
+            scopeDiscrepancy: scopeResolution.needsUserAttention
+              ? buildScopeDiscrepancySummary(scopeResolution)
+              : null,
+            account: updated ? sanitizeAccountForClient(updated) : null,
+          });
+        }
       }
     }
 
