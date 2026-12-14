@@ -614,4 +614,259 @@ describe('Cloudflare OAuth, Pending Selection, 12-Service Probes & SDK Client', 
     );
     expect(replayRes.status).toBe(400);
   });
+
+  it('Phase 1F-A.9: validates custom redirect URIs consistently across account OAuth and integration OAuth without requiring APP_URL or ALLOWED_HOSTS', async () => {
+    const ctx = createTestEnv();
+    cleanups.push(ctx.cleanup);
+    const owner = await registerTestUser(ctx.app, ctx.env, { email: 'a9-redirect@example.com' });
+
+    const baseProdEnv = {
+      ...ctx.env,
+      ENVIRONMENT: 'production',
+      APP_URL: undefined,
+      ALLOWED_HOSTS: undefined,
+      ALLOWED_CORS_ORIGINS: 'https://selfhosted.custom-client.io',
+      CLOUDFLARE_OAUTH_REDIRECT_URI: 'https://api.custom-client.io/custom/cf-callback',
+    };
+
+    // 1 & 2 & 11. Explicit trusted custom redirect URI works in production without APP_URL or ALLOWED_HOSTS for BOTH Account & Integration OAuth
+    const [acctCfgRes, integStatusRes, acctStartRes, integConnectRes] = await Promise.all([
+      ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/accounts/oauth/config', {
+          headers: { Cookie: `wm_session=${owner.sessionToken}` },
+        }),
+        baseProdEnv
+      ),
+      ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/integrations/cloudflare/status', {
+          headers: { Cookie: `wm_session=${owner.sessionToken}` },
+        }),
+        baseProdEnv
+      ),
+      ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/accounts/oauth/start', {
+          method: 'POST',
+          headers: {
+            Cookie: `wm_session=${owner.sessionToken}`,
+            'X-CSRF-Token': owner.csrfToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({}),
+        }),
+        baseProdEnv
+      ),
+      ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/integrations/cloudflare/connect?mode=json', {
+          headers: { Cookie: `wm_session=${owner.sessionToken}` },
+        }),
+        baseProdEnv
+      ),
+    ]);
+
+    expect(acctCfgRes.status).toBe(200);
+    expect(integStatusRes.status).toBe(200);
+    expect(acctStartRes.status).toBe(200);
+    expect(integConnectRes.status).toBe(200);
+
+    const acctCfgJson = (await acctCfgRes.json()) as { redirectUri: string; redirectUriOverridden?: boolean };
+    const integStatusJson = (await integStatusRes.json()) as { redirectUri: string; redirectUriOverridden?: boolean };
+    const acctStartJson = (await acctStartRes.json()) as { redirectUri: string };
+    const integConnectJson = (await integConnectRes.json()) as { redirectUri: string };
+
+    expect(acctCfgJson.redirectUri).toBe('https://api.custom-client.io/custom/cf-callback');
+    expect(acctCfgJson.redirectUriOverridden).toBe(true);
+    expect(integStatusJson.redirectUri).toBe('https://api.custom-client.io/custom/cf-callback');
+    expect(integStatusJson.redirectUriOverridden).toBe(true);
+    expect(acctStartJson.redirectUri).toBe('https://api.custom-client.io/custom/cf-callback');
+    expect(integConnectJson.redirectUri).toBe('https://api.custom-client.io/custom/cf-callback');
+
+    // 3. Missing explicit redirect still fails closed when APP_URL & ALLOWED_HOSTS are absent in production (even if ALLOWED_CORS_ORIGINS is set)
+    const missingCanonicalEnv = {
+      ...baseProdEnv,
+      CLOUDFLARE_OAUTH_REDIRECT_URI: undefined,
+    };
+    const [missingAcctCfg, missingIntegStatus, missingAcctStart, missingIntegConnect] = await Promise.all([
+      ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/accounts/oauth/config', {
+          headers: { Cookie: `wm_session=${owner.sessionToken}` },
+        }),
+        missingCanonicalEnv
+      ),
+      ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/integrations/cloudflare/status', {
+          headers: { Cookie: `wm_session=${owner.sessionToken}` },
+        }),
+        missingCanonicalEnv
+      ),
+      ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/accounts/oauth/start', {
+          method: 'POST',
+          headers: {
+            Cookie: `wm_session=${owner.sessionToken}`,
+            'X-CSRF-Token': owner.csrfToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({}),
+        }),
+        missingCanonicalEnv
+      ),
+      ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/integrations/cloudflare/connect?mode=json', {
+          headers: { Cookie: `wm_session=${owner.sessionToken}` },
+        }),
+        missingCanonicalEnv
+      ),
+    ]);
+    expect(missingAcctCfg.status).toBe(500);
+    expect(missingIntegStatus.status).toBe(500);
+    expect(missingAcctStart.status).toBe(400);
+    expect(missingIntegConnect.status).toBe(400);
+
+    // 5, 6, 7, 8, 9. Malformed, HTTP in production, URL credentials, unsafe schemes, and URI fragments in CLOUDFLARE_OAUTH_REDIRECT_URI are rejected
+    const invalidConfiguredUris = [
+      'http://api.custom-client.io/custom/cf-callback', // HTTP in production
+      'not-a-valid-url', // malformed
+      'https://user:secret@api.custom-client.io/custom/cf-callback', // credentials
+      'https://user@api.custom-client.io/custom/cf-callback', // username credential
+      'javascript:alert(1)', // unsafe scheme
+      'data:text/html,<script>alert(1)</script>', // unsafe scheme
+      'https://api.custom-client.io/custom/cf-callback#fragment', // URI fragment
+      'https://api.custom-client.io/custom/cf-callback\\evil', // backslash
+    ];
+    for (const badEnvUri of invalidConfiguredUris) {
+      const badEnv = { ...baseProdEnv, CLOUDFLARE_OAUTH_REDIRECT_URI: badEnvUri };
+      const [cfgRes, statusRes, startRes, connectRes] = await Promise.all([
+        ctx.app.fetch(
+          new Request('https://test.worker-manager.local/api/accounts/oauth/config', {
+            headers: { Cookie: `wm_session=${owner.sessionToken}` },
+          }),
+          badEnv
+        ),
+        ctx.app.fetch(
+          new Request('https://test.worker-manager.local/api/integrations/cloudflare/status', {
+            headers: { Cookie: `wm_session=${owner.sessionToken}` },
+          }),
+          badEnv
+        ),
+        ctx.app.fetch(
+          new Request('https://test.worker-manager.local/api/accounts/oauth/start', {
+            method: 'POST',
+            headers: {
+              Cookie: `wm_session=${owner.sessionToken}`,
+              'X-CSRF-Token': owner.csrfToken,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({}),
+          }),
+          badEnv
+        ),
+        ctx.app.fetch(
+          new Request('https://test.worker-manager.local/api/integrations/cloudflare/connect?mode=json', {
+            headers: { Cookie: `wm_session=${owner.sessionToken}` },
+          }),
+          badEnv
+        ),
+      ]);
+      expect(cfgRes.status, badEnvUri).toBe(500);
+      expect(statusRes.status, badEnvUri).toBe(500);
+      expect(startRes.status, badEnvUri).toBe(400);
+      expect(connectRes.status, badEnvUri).toBe(400);
+    }
+
+    // 4, 5, 6, 7, 8, 9, 10. Untrusted / malformed / unsafe request-supplied redirectUri overrides are rejected on both endpoints
+    const overrideTester = await registerTestUser(ctx.app, ctx.env, { email: 'a9-overrides@example.com' });
+    const badExplicitOverrides = [
+      'https://evil.attacker.example/api/accounts/oauth/callback',
+      'https://evil.attacker.example/api/integrations/cloudflare/callback',
+      'https://sub.selfhosted.custom-client.io/api/accounts/oauth/callback', // subdomain of CORS origin not trusted
+      'https://selfhosted.custom-client.io:8443/api/accounts/oauth/callback', // port mismatch with CORS origin
+      'http://selfhosted.custom-client.io/api/accounts/oauth/callback', // HTTP in production
+      'https://selfhosted.custom-client.io/arbitrary/path', // disallowed callback path
+      'https://user:pass@selfhosted.custom-client.io/api/accounts/oauth/callback', // credentials
+      'https://selfhosted.custom-client.io/api/accounts/oauth/callback#frag', // fragment
+      'javascript:alert(1)', // unsafe scheme
+      'not-a-url', // malformed
+      '   ', // empty
+    ];
+    for (const badOverride of badExplicitOverrides) {
+      const [acctBad, integBad] = await Promise.all([
+        ctx.app.fetch(
+          new Request('https://test.worker-manager.local/api/accounts/oauth/start', {
+            method: 'POST',
+            headers: {
+              Cookie: `wm_session=${overrideTester.sessionToken}`,
+              'X-CSRF-Token': overrideTester.csrfToken,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ redirectUri: badOverride }),
+          }),
+          baseProdEnv
+        ),
+        ctx.app.fetch(
+          new Request(
+            `https://test.worker-manager.local/api/integrations/cloudflare/connect?mode=json&redirectUri=${encodeURIComponent(badOverride)}`,
+            { headers: { Cookie: `wm_session=${overrideTester.sessionToken}` } }
+          ),
+          baseProdEnv
+        ),
+      ]);
+      expect(acctBad.status, `account start: ${badOverride}`).toBe(400);
+      expect(integBad.status, `integration connect: ${badOverride}`).toBe(400);
+    }
+
+    // Bare hostname or wildcard in ALLOWED_CORS_ORIGINS does not establish redirect trust
+    const bareCorsEnv = {
+      ...baseProdEnv,
+      ALLOWED_CORS_ORIGINS: 'selfhosted.custom-client.io,*.custom-client.io',
+      CLOUDFLARE_OAUTH_REDIRECT_URI: undefined,
+      APP_URL: 'https://app.custom-client.io',
+    };
+    const bareCorsOverride = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/accounts/oauth/start', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${overrideTester.sessionToken}`,
+          'X-CSRF-Token': overrideTester.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          redirectUri: 'https://selfhosted.custom-client.io/api/accounts/oauth/callback',
+        }),
+      }),
+      bareCorsEnv
+    );
+    expect(bareCorsOverride.status).toBe(400);
+
+    // 12. Existing default redirect behavior with canonical APP_URL remains unchanged
+    const defaultProdEnv = {
+      ...ctx.env,
+      ENVIRONMENT: 'production',
+      APP_URL: 'https://console.default-tenant.io',
+      ALLOWED_HOSTS: undefined,
+      ALLOWED_CORS_ORIGINS: undefined,
+      CLOUDFLARE_OAUTH_REDIRECT_URI: undefined,
+    };
+    const [defaultAcctCfg, defaultIntegStatus] = await Promise.all([
+      ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/accounts/oauth/config', {
+          headers: { Cookie: `wm_session=${owner.sessionToken}` },
+        }),
+        defaultProdEnv
+      ),
+      ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/integrations/cloudflare/status', {
+          headers: { Cookie: `wm_session=${owner.sessionToken}` },
+        }),
+        defaultProdEnv
+      ),
+    ]);
+    expect(defaultAcctCfg.status).toBe(200);
+    expect(defaultIntegStatus.status).toBe(200);
+    const defaultAcctJson = (await defaultAcctCfg.json()) as { redirectUri: string; redirectUriOverridden?: boolean };
+    const defaultIntegJson = (await defaultIntegStatus.json()) as { redirectUri: string; redirectUriOverridden?: boolean };
+    expect(defaultAcctJson.redirectUri).toBe('https://console.default-tenant.io/api/accounts/oauth/callback');
+    expect(defaultAcctJson.redirectUriOverridden).toBe(false);
+    expect(defaultIntegJson.redirectUri).toBe('https://console.default-tenant.io/api/integrations/cloudflare/callback');
+    expect(defaultIntegJson.redirectUriOverridden).toBe(false);
+  });
 });

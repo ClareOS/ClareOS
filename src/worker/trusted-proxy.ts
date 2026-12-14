@@ -670,6 +670,150 @@ export function isTrustedAppOrigin(
   return false;
 }
 
+export interface CloudflareOAuthRedirectResolution {
+  redirectUri: string;
+  redirectUriOverridden: boolean;
+  source: 'explicit' | 'env' | 'dynamic';
+}
+
+export function parseStrictOAuthCallbackUrl(
+  raw: string,
+  requireHttps: boolean,
+  label: string
+): URL {
+  const trimmed = raw.trim();
+  if (!trimmed || /[\s\\\x00-\x1f\x7f]/.test(trimmed) || trimmed.includes('MY_APP_URL')) {
+    throw new Error(`Invalid ${label}`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid ${label}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`${label} must use HTTP or HTTPS`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`${label} must not contain credentials`);
+  }
+  if (parsed.hash) {
+    throw new Error(`${label} must not contain a fragment`);
+  }
+  if (!isValidHostHeaderValue(parsed.host)) {
+    throw new Error(`Invalid ${label}`);
+  }
+  if (requireHttps && parsed.protocol !== 'https:') {
+    throw new Error(`${label} must use HTTPS in production`);
+  }
+  return parsed;
+}
+
+export function resolveCloudflareOAuthRedirectUri(
+  c: { env: Partial<WorkerEnv>; req: { url: string; raw?: Request; header: (name: string) => string | undefined } },
+  options: {
+    defaultCallbackPath: string;
+    allowedExplicitPaths: readonly string[];
+    explicitRedirectUri?: string;
+  }
+): CloudflareOAuthRedirectResolution {
+  const prod = isProductionRuntime(c.env as WorkerEnv);
+  const envRedirectRaw = (getEnvVar(c.env, 'CLOUDFLARE_OAUTH_REDIRECT_URI') || '').trim();
+  const parsedEnv = envRedirectRaw
+    ? parseStrictOAuthCallbackUrl(envRedirectRaw, prod, 'CLOUDFLARE_OAUTH_REDIRECT_URI')
+    : null;
+
+  // Resolve canonical base lazily/non-throwing so explicit CLOUDFLARE_OAUTH_REDIRECT_URI works without APP_URL/ALLOWED_HOSTS.
+  const baseResolution = tryResolveCanonicalAppBaseUrl(c, { requireInProduction: true });
+
+  if (options.explicitRedirectUri !== undefined) {
+    const explicitRaw = options.explicitRedirectUri.trim();
+    if (!explicitRaw) {
+      throw new Error('Invalid OAuth redirectUri');
+    }
+    const parsedExplicit = parseStrictOAuthCallbackUrl(explicitRaw, prod, 'OAuth redirectUri');
+
+    const allowedPathSet = new Set<string>();
+    for (const p of options.allowedExplicitPaths) {
+      const clean = p.endsWith('/') && p.length > 1 ? p.slice(0, -1) : p;
+      allowedPathSet.add(clean);
+      allowedPathSet.add(`${clean}/`);
+    }
+    const envPathClean = parsedEnv
+      ? parsedEnv.pathname.endsWith('/') && parsedEnv.pathname.length > 1
+        ? parsedEnv.pathname.slice(0, -1)
+        : parsedEnv.pathname
+      : null;
+    const matchesConfiguredEnvPath = Boolean(
+      parsedEnv &&
+        parsedExplicit.origin === parsedEnv.origin &&
+        envPathClean !== null &&
+        (parsedExplicit.pathname === envPathClean || parsedExplicit.pathname === `${envPathClean}/`)
+    );
+    if (!allowedPathSet.has(parsedExplicit.pathname) && !matchesConfiguredEnvPath) {
+      throw new Error('Untrusted OAuth redirectUri');
+    }
+
+    const matchesEnvOrigin = Boolean(parsedEnv && parsedExplicit.origin === parsedEnv.origin);
+    const matchesCanonicalOrigin = Boolean(baseResolution.ok && parsedExplicit.origin === baseResolution.origin);
+    const matchesAllowedHost = Boolean(
+      getAllowedHosts(c.env).length > 0 &&
+        (!prod || parsedExplicit.protocol === 'https:') &&
+        isHostAllowed(parsedExplicit.host, c.env)
+    );
+    const matchesAllowedCorsOrigin = Boolean(
+      (!prod || parsedExplicit.protocol === 'https:') &&
+        parseAllowedCorsOrigins(c.env).has(parsedExplicit.origin)
+    );
+    let matchesDevRequestOrigin = false;
+    if (!prod) {
+      try {
+        const reqOrigin = new URL(c.req.url).origin;
+        matchesDevRequestOrigin =
+          parsedExplicit.origin === reqOrigin &&
+          (getAllowedHosts(c.env).length === 0 || isHostAllowed(parsedExplicit.host, c.env));
+      } catch {
+        matchesDevRequestOrigin = false;
+      }
+    }
+
+    if (
+      !matchesEnvOrigin &&
+      !matchesCanonicalOrigin &&
+      !matchesAllowedHost &&
+      !matchesAllowedCorsOrigin &&
+      !matchesDevRequestOrigin
+    ) {
+      throw new Error('Untrusted OAuth redirectUri');
+    }
+
+    const resolvedStr = parsedExplicit.toString();
+    return {
+      redirectUri: resolvedStr,
+      redirectUriOverridden: Boolean(parsedEnv && resolvedStr === parsedEnv.toString()),
+      source: 'explicit',
+    };
+  }
+
+  if (parsedEnv) {
+    return {
+      redirectUri: parsedEnv.toString(),
+      redirectUriOverridden: true,
+      source: 'env',
+    };
+  }
+
+  if (!baseResolution.ok) {
+    throw new Error(baseResolution.error);
+  }
+
+  return {
+    redirectUri: `${baseResolution.origin}${options.defaultCallbackPath}`,
+    redirectUriOverridden: false,
+    source: 'dynamic',
+  };
+}
+
 const STRIPPED_RETURN_PARAMS = new Set([
   'code',
   'state',

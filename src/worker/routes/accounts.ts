@@ -30,9 +30,7 @@ import {
 } from '../security';
 import { setNoncedHtmlSecurityHeaders } from '../security-headers';
 import {
-  getAllowedHosts,
-  isHostAllowed,
-  resolveCanonicalAppBaseUrl,
+  resolveCloudflareOAuthRedirectUri,
   resolveOAuthAppDestination,
 } from '../trusted-proxy';
 import {
@@ -266,55 +264,22 @@ async function createOAuthAuthorizationFlow(
   };
 }
 
+function getOAuthRedirectUriDetails(
+  c: { env: WorkerEnv; req: { url: string; raw?: Request; header: (name: string) => string | undefined } },
+  explicit?: string
+) {
+  return resolveCloudflareOAuthRedirectUri(c, {
+    defaultCallbackPath: '/api/accounts/oauth/callback',
+    allowedExplicitPaths: ['/api/accounts/oauth/callback', '/api/integrations/cloudflare/callback'],
+    explicitRedirectUri: explicit,
+  });
+}
+
 function getOAuthRedirectUri(
   c: { env: WorkerEnv; req: { url: string; raw?: Request; header: (name: string) => string | undefined } },
   explicit?: string
 ): string {
-  const canonicalBase = resolveCanonicalAppBaseUrl(c, { requireInProduction: true });
-  const envRedirect = (c.env.CLOUDFLARE_OAUTH_REDIRECT_URI || process.env.CLOUDFLARE_OAUTH_REDIRECT_URI || '').trim();
-
-  if (explicit) {
-    const parsedExplicit = new URL(explicit);
-    const expectedOrigin = new URL(canonicalBase).origin;
-    const envRedirectOrigin = envRedirect ? new URL(envRedirect).origin : null;
-    const validPath =
-      parsedExplicit.pathname === '/api/accounts/oauth/callback' ||
-      parsedExplicit.pathname === '/api/accounts/oauth/callback/' ||
-      parsedExplicit.pathname === '/api/integrations/cloudflare/callback' ||
-      parsedExplicit.pathname === '/api/integrations/cloudflare/callback/';
-    if (!validPath) {
-      throw new Error('Untrusted OAuth redirectUri');
-    }
-    const prod = isProductionRuntime(c.env);
-    const explicitlyAllowedHost =
-      getAllowedHosts(c.env).length > 0 &&
-      parsedExplicit.protocol === 'https:' &&
-      isHostAllowed(parsedExplicit.host, c.env);
-    if (prod) {
-      if (parsedExplicit.origin !== expectedOrigin && parsedExplicit.origin !== envRedirectOrigin && !explicitlyAllowedHost) {
-        throw new Error('Untrusted OAuth redirectUri');
-      }
-    } else {
-      const reqOrigin = new URL(c.req.url).origin;
-      if (
-        parsedExplicit.origin !== expectedOrigin &&
-        parsedExplicit.origin !== reqOrigin &&
-        parsedExplicit.origin !== envRedirectOrigin &&
-        !explicitlyAllowedHost
-      ) {
-        throw new Error('Untrusted OAuth redirectUri');
-      }
-    }
-    return parsedExplicit.toString();
-  }
-  if (envRedirect) {
-    const parsedEnv = new URL(envRedirect);
-    if (isProductionRuntime(c.env) && parsedEnv.protocol !== 'https:') {
-      throw new Error('CLOUDFLARE_OAUTH_REDIRECT_URI must use HTTPS in production');
-    }
-    return parsedEnv.toString();
-  }
-  return `${canonicalBase}/api/accounts/oauth/callback`;
+  return getOAuthRedirectUriDetails(c, explicit).redirectUri;
 }
 
 accountRoutes.get('/api/accounts', authMiddleware(), requirePermission('accounts.read'), async (c) => {
@@ -742,7 +707,8 @@ accountRoutes.get('/api/accounts/oauth/config', authMiddleware(), requirePermiss
   const auth = c.get('auth');
   const clientId = c.env.CLOUDFLARE_OAUTH_CLIENT_ID || process.env.CLOUDFLARE_OAUTH_CLIENT_ID;
   const clientSecret = c.env.CLOUDFLARE_OAUTH_CLIENT_SECRET || process.env.CLOUDFLARE_OAUTH_CLIENT_SECRET;
-  const redirectUri = getOAuthRedirectUri(c);
+  const redirectMeta = getOAuthRedirectUriDetails(c);
+  const redirectUri = redirectMeta.redirectUri;
   const effective = await resolveEffectiveCloudflareOAuthScopes({
     env: c.env,
     organizationId: auth.organizationId,
@@ -755,6 +721,7 @@ accountRoutes.get('/api/accounts/oauth/config', authMiddleware(), requirePermiss
     configured: Boolean(clientId),
     authMethod: clientSecret ? 'pkce_confidential' : 'pkce_public',
     redirectUri,
+    redirectUriOverridden: redirectMeta.redirectUriOverridden,
     scopes: effective.resolved.scopeString,
     scopeList: effective.resolved.scopes,
     scopeCount: effective.resolved.scopeCount,
@@ -775,10 +742,13 @@ accountRoutes.get('/api/accounts/oauth/config', authMiddleware(), requirePermiss
 accountRoutes.post('/api/accounts/oauth/start', authMiddleware(), requireVerifiedEmail('sensitive'), requirePermission('accounts.write'), async (c) => {
   const auth = c.get('auth');
   const body = await c.req.json().catch(() => ({}));
-  const parsed = oauthStartSchema.safeParse(body);
+  const parsed = oauthStartSchema.safeParse(body ?? {});
+  if (!parsed.success) {
+    return c.json({ error: 'Invalid OAuth start parameters', issues: parsed.error.flatten() }, 400);
+  }
 
   let targetAccountId: string | undefined;
-  if (parsed.success && parsed.data.targetAccountId) {
+  if (parsed.data.targetAccountId) {
     const existingTarget = await c.env.DB.prepare(
       `SELECT id FROM cloudflare_accounts WHERE id = ? AND organization_id = ?`
     )
@@ -795,15 +765,15 @@ accountRoutes.post('/api/accounts/oauth/start', authMiddleware(), requireVerifie
     flow = await createOAuthAuthorizationFlow(
       c,
       auth,
-      parsed.success ? parsed.data.redirectUri : undefined,
+      parsed.data.redirectUri,
       {
-        selectAccounts: parsed.success ? parsed.data.selectAccounts : undefined,
+        selectAccounts: parsed.data.selectAccounts,
         targetAccountId,
-        profiles: parsed.success ? parsed.data.profiles : undefined,
-        customProfileIds: parsed.success ? parsed.data.customProfileIds : undefined,
-        groups: parsed.success ? parsed.data.groups : undefined,
-        scopes: parsed.success ? parsed.data.scopes : undefined,
-        excludedScopes: parsed.success ? parsed.data.excludedScopes : undefined,
+        profiles: parsed.data.profiles,
+        customProfileIds: parsed.data.customProfileIds,
+        groups: parsed.data.groups,
+        scopes: parsed.data.scopes,
+        excludedScopes: parsed.data.excludedScopes,
       }
     );
   } catch (err) {

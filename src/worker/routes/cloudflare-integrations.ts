@@ -64,7 +64,7 @@ import {
   resolveSessionAuthContext,
 } from '../security';
 import { setNoncedHtmlSecurityHeaders } from '../security-headers';
-import { getAllowedHosts, isHostAllowed, resolveCanonicalAppBaseUrl, resolveRequestTransport } from '../trusted-proxy';
+import { resolveCloudflareOAuthRedirectUri, resolveRequestTransport } from '../trusted-proxy';
 import { hasPermission, type AppVariables, type D1PreparedStatementLike, type WorkerEnv } from '../types';
 
 const cloudflareIntegrationsRoutes = new Hono<{ Bindings: WorkerEnv; Variables: AppVariables }>();
@@ -280,71 +280,22 @@ function getOAuthClientCredentials(env: WorkerEnv) {
   } as const;
 }
 
+function resolveIntegrationRedirectUriDetails(
+  c: { env: WorkerEnv; req: { url: string; raw?: Request; header: (name: string) => string | undefined } },
+  explicit?: string
+) {
+  return resolveCloudflareOAuthRedirectUri(c, {
+    defaultCallbackPath: CLOUDFLARE_INTEGRATIONS_CALLBACK_PATH,
+    allowedExplicitPaths: [CLOUDFLARE_INTEGRATIONS_CALLBACK_PATH],
+    explicitRedirectUri: explicit,
+  });
+}
+
 function resolveIntegrationRedirectUri(
   c: { env: WorkerEnv; req: { url: string; raw?: Request; header: (name: string) => string | undefined } },
   explicit?: string
 ): string {
-  const canonicalBase = resolveCanonicalAppBaseUrl(c, { requireInProduction: true });
-  const envRedirectRaw = (
-    c.env.CLOUDFLARE_OAUTH_REDIRECT_URI ||
-    process.env.CLOUDFLARE_OAUTH_REDIRECT_URI ||
-    ''
-  ).trim();
-
-  let envRedirectOrigin: string | null = null;
-  if (envRedirectRaw) {
-    const parsedEnv = new URL(envRedirectRaw);
-    if (isProductionRuntime(c.env) && parsedEnv.protocol !== 'https:') {
-      throw new Error('CLOUDFLARE_OAUTH_REDIRECT_URI must use HTTPS in production');
-    }
-    envRedirectOrigin = parsedEnv.origin;
-  }
-
-  if (explicit) {
-    const parsedExplicit = new URL(explicit);
-    const validPath =
-      parsedExplicit.pathname === CLOUDFLARE_INTEGRATIONS_CALLBACK_PATH ||
-      parsedExplicit.pathname === `${CLOUDFLARE_INTEGRATIONS_CALLBACK_PATH}/`;
-    if (!validPath) {
-      throw new Error('Untrusted OAuth redirectUri path');
-    }
-    const expectedOrigin = new URL(canonicalBase).origin;
-    const prod = isProductionRuntime(c.env);
-    const explicitlyAllowedHost =
-      getAllowedHosts(c.env).length > 0 &&
-      parsedExplicit.protocol === 'https:' &&
-      isHostAllowed(parsedExplicit.host, c.env);
-
-    if (prod) {
-      if (parsedExplicit.protocol !== 'https:') {
-        throw new Error('OAuth redirectUri must use HTTPS in production');
-      }
-      if (
-        parsedExplicit.origin !== expectedOrigin &&
-        parsedExplicit.origin !== envRedirectOrigin &&
-        !explicitlyAllowedHost
-      ) {
-        throw new Error('Untrusted OAuth redirectUri');
-      }
-    } else {
-      const reqOrigin = new URL(c.req.url).origin;
-      if (
-        parsedExplicit.origin !== expectedOrigin &&
-        parsedExplicit.origin !== reqOrigin &&
-        parsedExplicit.origin !== envRedirectOrigin &&
-        !explicitlyAllowedHost
-      ) {
-        throw new Error('Untrusted OAuth redirectUri');
-      }
-    }
-    return parsedExplicit.toString();
-  }
-
-  if (envRedirectRaw) {
-    return new URL(envRedirectRaw).toString();
-  }
-
-  return `${canonicalBase}${CLOUDFLARE_INTEGRATIONS_CALLBACK_PATH}`;
+  return resolveIntegrationRedirectUriDetails(c, explicit).redirectUri;
 }
 
 function safeJsonParseArray<T>(raw: string | null | undefined, fallback: T[] = []): T[] {
@@ -727,7 +678,8 @@ async function handleStatusRequest(c: Context<{ Bindings: WorkerEnv; Variables: 
   await ensureCloudflareIntegrationTables(c.env);
   const auth = c.get('auth');
   const creds = getOAuthClientCredentials(c.env);
-  const redirectUri = resolveIntegrationRedirectUri(c);
+  const redirectMeta = resolveIntegrationRedirectUriDetails(c);
+  const redirectUri = redirectMeta.redirectUri;
   const effective = await resolveEffectiveCloudflareOAuthScopes({
     env: c.env,
     organizationId: auth.organizationId,
@@ -774,6 +726,7 @@ async function handleStatusRequest(c: Context<{ Bindings: WorkerEnv; Variables: 
     authMethod: creds.authMethod,
     tokenEndpointAuthMethod: creds.tokenEndpointAuthMethod,
     redirectUri,
+    redirectUriOverridden: redirectMeta.redirectUriOverridden,
     callbackPath: CLOUDFLARE_INTEGRATIONS_CALLBACK_PATH,
     description:
       'Authorize ClareOS via Cloudflare OAuth 2.0 (Authorization Code + PKCE). Only accounts explicitly granted during consent will be connected.',
@@ -1000,7 +953,7 @@ async function handleConnectRequest(c: Context<{ Bindings: WorkerEnv; Variables:
       groups: groupsQuery.length > 0 ? groupsQuery : undefined,
       scopes: scopesQuery.length > 0 ? scopesQuery : undefined,
       excludedScopes: excludedQuery.length > 0 ? excludedQuery : undefined,
-      redirectUri: redirectUriParam || undefined,
+      redirectUri: redirectUriParam !== undefined ? redirectUriParam : undefined,
       mode: modeParam === 'json' || modeParam === 'redirect' ? modeParam : undefined,
       responseMode: responseModeParam === 'popup' || responseModeParam === 'redirect' ? responseModeParam : undefined,
       connectionId: connectionIdParam || undefined,
