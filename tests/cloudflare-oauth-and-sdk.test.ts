@@ -71,7 +71,8 @@ describe('Cloudflare OAuth, Pending Selection, 12-Service Probes & SDK Client', 
             access_token: 'cfat_oauth_access_token_abcdef123456',
             refresh_token: 'cfrt_oauth_refresh_token_abcdef123456',
             expires_in: 3600,
-            scope: 'openid profile email offline_access workers-platform.read workers-platform.write account:read',
+            scope:
+              'account-settings.read memberships.read user-details.read workers-scripts.metadata_read workers-scripts.content_read workers-scripts.edit',
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );

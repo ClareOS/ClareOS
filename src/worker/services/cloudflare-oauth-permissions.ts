@@ -2,16 +2,49 @@ import {
   CLOUDFLARE_BUILT_IN_PROFILES,
   CLOUDFLARE_CANONICAL_SCOPES,
   CLOUDFLARE_PERMISSION_GROUPS,
+  CloudflareScopeAggregationError,
   DEFAULT_CLOUDFLARE_PERMISSION_PROFILE_ID,
   DEFAULT_MAX_AUTHORIZE_URL_LENGTH,
   aggregateCloudflareOAuthScopes,
   isBuiltInPermissionProfileId,
+  partitionExistingCloudflareScopes,
   type AggregateCloudflareScopesResult,
+  type CloudflarePermissionGroupId,
   type CloudflarePermissionProfileId,
   type CustomPermissionProfileInput,
 } from '../../integrations/cloudflare/oauth';
 import { generateUuid } from '../crypto';
 import type { D1DatabaseLike, WorkerEnv } from '../types';
+
+/**
+ * Legacy `/api/accounts/oauth/*` onboarding calls `upsertOAuthCloudflareAccount`, which probes
+ * Workers Scripts endpoints directly after OAuth callback. When no explicit D1 permission
+ * configuration exists (`isDefault === true`), the legacy `/api/accounts/oauth/*` endpoints append
+ * these 3 Workers Scripts scopes to `basic_account_management` (8 + 3 = 11 scopes).
+ * Integration flows (`/api/integrations/cloudflare/*`) resolve strictly to the default profile (8 scopes).
+ * Once an explicit D1 permission configuration is saved, both endpoint families use the saved D1 config.
+ */
+export const ACCOUNTS_CONNECT_DEFAULT_EXTRA_SCOPES = [
+  'workers-scripts.metadata_read',
+  'workers-scripts.content_read',
+  'workers-scripts.edit',
+] as const;
+
+export type CloudflareScopeResolutionMode =
+  | 'default_configuration'
+  | 'saved_configuration'
+  | 'additional_scopes'
+  | 'explicit_override';
+
+export interface CloudflareScopeSelectionInput {
+  profileIds?: string[];
+  customProfileIds?: string[];
+  groupIds?: string[];
+  featureIds?: string[];
+  includedScopes?: string[];
+  excludedScopes?: string[];
+  maxAuthorizeUrlLength?: number;
+}
 
 export interface CloudflarePermissionProfileRow {
   id: string;
@@ -232,7 +265,11 @@ export function buildSelectedCustomProfileInputs(
   for (const id of selectedCustomProfileIds) {
     const found = byId.get(id);
     if (!found) {
-      throw new Error(`Custom permission profile "${id}" not found in this organization.`);
+      throw new CloudflareScopeAggregationError(
+        'UNKNOWN_CUSTOM_PROFILE',
+        `Custom permission profile "${id}" not found in this organization.`,
+        { customProfileId: id }
+      );
     }
     matched.push({
       id: found.id,
@@ -472,34 +509,8 @@ export async function updateCustomPermissionProfile(params: {
   return updated ? hydrateCustomProfileDto(updated) : null;
 }
 
-export async function resolveEffectiveCloudflareOAuthScopes(params: {
-  env: WorkerEnv;
-  organizationId: string;
-  userId: string;
-  override?: {
-    profileIds?: string[];
-    customProfileIds?: string[];
-    groupIds?: string[];
-    featureIds?: string[];
-    includedScopes?: string[];
-    excludedScopes?: string[];
-    maxAuthorizeUrlLength?: number;
-  };
-  redirectUri?: string;
-  fallbackStrategy?: 'default_profile' | 'accounts_connect_default';
-}): Promise<{
-  config: ActivePermissionConfigDto;
-  customProfiles: CustomPermissionProfileDto[];
-  resolved: AggregateCloudflareScopesResult;
-  source: 'request_override' | 'd1_config' | 'default_profile';
-}> {
-  const [customProfiles, savedConfig] = await Promise.all([
-    listCustomPermissionProfiles(params.env.DB, params.organizationId),
-    getActivePermissionConfig(params.env.DB, params.organizationId, params.userId, params.env),
-  ]);
-
-  const ov = params.override;
-  const hasOverride = Boolean(
+function hasNonEmptySelection(ov?: CloudflareScopeSelectionInput): boolean {
+  return Boolean(
     ov &&
       ((ov.profileIds && ov.profileIds.length > 0) ||
         (ov.customProfileIds && ov.customProfileIds.length > 0) ||
@@ -508,71 +519,218 @@ export async function resolveEffectiveCloudflareOAuthScopes(params: {
         (ov.includedScopes && ov.includedScopes.length > 0) ||
         (ov.excludedScopes && ov.excludedScopes.length > 0))
   );
+}
 
-  if (hasOverride && ov) {
+export async function resolveEffectiveCloudflareOAuthScopes(params: {
+  env: WorkerEnv;
+  organizationId: string;
+  userId: string;
+  mode?: 'auto' | CloudflareScopeResolutionMode;
+  override?: CloudflareScopeSelectionInput;
+  existingGrantedScopes?: readonly string[];
+  redirectUri?: string;
+  fallbackStrategy?: 'default_profile' | 'accounts_connect_default';
+}): Promise<{
+  config: ActivePermissionConfigDto;
+  customProfiles: CustomPermissionProfileDto[];
+  resolved: AggregateCloudflareScopesResult;
+  mode: CloudflareScopeResolutionMode;
+  source: 'request_override' | 'd1_config' | 'default_profile';
+  additiveDetails?: {
+    preservedExistingScopes: string[];
+    droppedNonCanonicalExistingScopes: string[];
+    baselineScopeCount: number;
+    newlyRequestedScopes: string[];
+    addedScopes: string[];
+  };
+}> {
+  const [customProfiles, savedConfig] = await Promise.all([
+    listCustomPermissionProfiles(params.env.DB, params.organizationId),
+    getActivePermissionConfig(params.env.DB, params.organizationId, params.userId, params.env),
+  ]);
+
+  const clientId = params.env.CLOUDFLARE_OAUTH_CLIENT_ID || process.env.CLOUDFLARE_OAUTH_CLIENT_ID;
+  const ov = params.override;
+
+  const resolveBaseline = (options?: { bypassLimits?: boolean }): {
+    resolved: AggregateCloudflareScopesResult;
+    mode: 'saved_configuration' | 'default_configuration';
+    source: 'd1_config' | 'default_profile';
+  } => {
+    const urlLimit = options?.bypassLimits
+      ? 65536
+      : (ov?.maxAuthorizeUrlLength ?? savedConfig.maxAuthorizeUrlLength);
+    const byteLimit = options?.bypassLimits ? 65536 : undefined;
+
+    if (!savedConfig.isDefault) {
+      const validCustomIds = savedConfig.customProfileIds.filter((id) =>
+        customProfiles.some((p) => p.id === id)
+      );
+      const customInputs = buildSelectedCustomProfileInputs(customProfiles, validCustomIds);
+      const resolved = aggregateCloudflareOAuthScopes({
+        profileIds: savedConfig.activeProfileIds,
+        customProfiles: customInputs,
+        groupIds: savedConfig.selectedGroups,
+        includedScopes: savedConfig.includedScopes,
+        excludedScopes: savedConfig.excludedScopes,
+        fallbackToDefaultProfile:
+          savedConfig.activeProfileIds.length === 0 &&
+          validCustomIds.length === 0 &&
+          savedConfig.selectedGroups.length === 0 &&
+          savedConfig.includedScopes.length === 0,
+        defaultProfileId: savedConfig.defaultProfileId,
+        maxScopeBytes: byteLimit,
+        maxAuthorizeUrlLength: urlLimit,
+        clientId,
+        redirectUri: params.redirectUri,
+      });
+      return { resolved, mode: 'saved_configuration', source: 'd1_config' };
+    }
+
+    const defaultIncluded =
+      params.fallbackStrategy === 'accounts_connect_default'
+        ? [...ACCOUNTS_CONNECT_DEFAULT_EXTRA_SCOPES]
+        : [];
+
+    const resolved = aggregateCloudflareOAuthScopes({
+      profileIds: [savedConfig.defaultProfileId],
+      includedScopes: defaultIncluded,
+      maxScopeBytes: byteLimit,
+      maxAuthorizeUrlLength: urlLimit,
+      clientId,
+      redirectUri: params.redirectUri,
+    });
+    return { resolved, mode: 'default_configuration', source: 'default_profile' };
+  };
+
+  const requestedMode = params.mode ?? 'auto';
+
+  if (requestedMode === 'additional_scopes') {
+    const baseline = resolveBaseline({ bypassLimits: true });
+    const hasAdditionalSelection = Boolean(
+      ov &&
+        ((ov.profileIds && ov.profileIds.length > 0) ||
+          (ov.customProfileIds && ov.customProfileIds.length > 0) ||
+          (ov.groupIds && ov.groupIds.length > 0) ||
+          (ov.featureIds && ov.featureIds.length > 0) ||
+          (ov.includedScopes && ov.includedScopes.length > 0))
+    );
+
+    let additionalProfileIds: string[] = [];
+    let additionalGroupIds: CloudflarePermissionGroupId[] = [];
+    let additionalScopes: string[] = [];
+
+    if (hasAdditionalSelection && ov) {
+      const customInputs = buildSelectedCustomProfileInputs(
+        customProfiles,
+        ov.customProfileIds ?? []
+      );
+      const additionalAggregated = aggregateCloudflareOAuthScopes({
+        profileIds: ov.profileIds,
+        customProfiles: customInputs,
+        groupIds: ov.groupIds,
+        featureIds: ov.featureIds,
+        includedScopes: ov.includedScopes,
+        fallbackToDefaultProfile: false,
+        allowEmpty: true,
+        maxScopeBytes: 65536,
+        maxAuthorizeUrlLength: 65536,
+        clientId,
+        redirectUri: params.redirectUri,
+      });
+      additionalProfileIds = additionalAggregated.profileIds;
+      additionalGroupIds = additionalAggregated.groupIds;
+      additionalScopes = additionalAggregated.scopes;
+    }
+
+    const existingPartition = partitionExistingCloudflareScopes(params.existingGrantedScopes ?? []);
+    const existingCanonicalSet = new Set(existingPartition.validCanonicalScopes);
+    const mergedScopeSet = new Set<string>([
+      ...existingPartition.validCanonicalScopes,
+      ...baseline.resolved.scopes,
+      ...additionalScopes,
+    ]);
+
+    const resolved = aggregateCloudflareOAuthScopes({
+      includedScopes: Array.from(mergedScopeSet),
+      maxAuthorizeUrlLength: ov?.maxAuthorizeUrlLength ?? savedConfig.maxAuthorizeUrlLength,
+      clientId,
+      redirectUri: params.redirectUri,
+    });
+
+    resolved.profileIds = Array.from(new Set([...baseline.resolved.profileIds, ...additionalProfileIds]));
+    resolved.groupIds = Array.from(
+      new Set([...baseline.resolved.groupIds, ...additionalGroupIds])
+    ) as CloudflarePermissionGroupId[];
+
+    return {
+      config: savedConfig,
+      customProfiles,
+      resolved,
+      mode: 'additional_scopes',
+      source: hasAdditionalSelection ? 'request_override' : baseline.source,
+      additiveDetails: {
+        preservedExistingScopes: existingPartition.validCanonicalScopes,
+        droppedNonCanonicalExistingScopes: existingPartition.droppedNonCanonicalScopes,
+        baselineScopeCount: baseline.resolved.scopeCount,
+        newlyRequestedScopes: additionalScopes,
+        addedScopes: resolved.scopes.filter((s) => !existingCanonicalSet.has(s)),
+      },
+    };
+  }
+
+  if (requestedMode === 'saved_configuration' || requestedMode === 'default_configuration') {
+    const baseline = resolveBaseline();
+    return {
+      config: savedConfig,
+      customProfiles,
+      resolved: baseline.resolved,
+      mode: baseline.mode,
+      source: baseline.source,
+    };
+  }
+
+  if (requestedMode === 'explicit_override' || (requestedMode === 'auto' && hasNonEmptySelection(ov))) {
+    const effectiveOv = ov ?? {};
     const customInputs = buildSelectedCustomProfileInputs(
       customProfiles,
-      ov.customProfileIds ?? []
+      effectiveOv.customProfileIds ?? []
     );
     const resolved = aggregateCloudflareOAuthScopes({
-      profileIds: ov.profileIds,
+      profileIds: effectiveOv.profileIds,
       customProfiles: customInputs,
-      groupIds: ov.groupIds,
-      featureIds: ov.featureIds,
-      includedScopes: ov.includedScopes,
-      excludedScopes: ov.excludedScopes,
+      groupIds: effectiveOv.groupIds,
+      featureIds: effectiveOv.featureIds,
+      includedScopes: effectiveOv.includedScopes,
+      excludedScopes: effectiveOv.excludedScopes,
       fallbackToDefaultProfile:
-        !ov.featureIds?.length &&
-        !ov.profileIds?.length &&
-        !ov.customProfileIds?.length &&
-        !ov.groupIds?.length &&
-        !ov.includedScopes?.length,
+        !effectiveOv.featureIds?.length &&
+        !effectiveOv.profileIds?.length &&
+        !effectiveOv.customProfileIds?.length &&
+        !effectiveOv.groupIds?.length &&
+        !effectiveOv.includedScopes?.length,
       defaultProfileId: savedConfig.defaultProfileId,
-      maxAuthorizeUrlLength: ov.maxAuthorizeUrlLength ?? savedConfig.maxAuthorizeUrlLength,
-      clientId: params.env.CLOUDFLARE_OAUTH_CLIENT_ID || process.env.CLOUDFLARE_OAUTH_CLIENT_ID,
+      maxAuthorizeUrlLength: effectiveOv.maxAuthorizeUrlLength ?? savedConfig.maxAuthorizeUrlLength,
+      clientId,
       redirectUri: params.redirectUri,
     });
-    return { config: savedConfig, customProfiles, resolved, source: 'request_override' };
+    return {
+      config: savedConfig,
+      customProfiles,
+      resolved,
+      mode: 'explicit_override',
+      source: 'request_override',
+    };
   }
 
-  if (!savedConfig.isDefault) {
-    const validCustomIds = savedConfig.customProfileIds.filter((id) =>
-      customProfiles.some((p) => p.id === id)
-    );
-    const customInputs = buildSelectedCustomProfileInputs(customProfiles, validCustomIds);
-    const resolved = aggregateCloudflareOAuthScopes({
-      profileIds: savedConfig.activeProfileIds,
-      customProfiles: customInputs,
-      groupIds: savedConfig.selectedGroups,
-      includedScopes: savedConfig.includedScopes,
-      excludedScopes: savedConfig.excludedScopes,
-      fallbackToDefaultProfile:
-        savedConfig.activeProfileIds.length === 0 &&
-        validCustomIds.length === 0 &&
-        savedConfig.selectedGroups.length === 0 &&
-        savedConfig.includedScopes.length === 0,
-      defaultProfileId: savedConfig.defaultProfileId,
-      maxAuthorizeUrlLength: savedConfig.maxAuthorizeUrlLength,
-      clientId: params.env.CLOUDFLARE_OAUTH_CLIENT_ID || process.env.CLOUDFLARE_OAUTH_CLIENT_ID,
-      redirectUri: params.redirectUri,
-    });
-    return { config: savedConfig, customProfiles, resolved, source: 'd1_config' };
-  }
-
-  const defaultIncluded =
-    params.fallbackStrategy === 'accounts_connect_default'
-      ? ['workers-scripts.metadata_read', 'workers-scripts.content_read', 'workers-scripts.edit']
-      : [];
-
-  const resolved = aggregateCloudflareOAuthScopes({
-    profileIds: [savedConfig.defaultProfileId],
-    includedScopes: defaultIncluded,
-    maxAuthorizeUrlLength: savedConfig.maxAuthorizeUrlLength,
-    clientId: params.env.CLOUDFLARE_OAUTH_CLIENT_ID || process.env.CLOUDFLARE_OAUTH_CLIENT_ID,
-    redirectUri: params.redirectUri,
-  });
-
-  return { config: savedConfig, customProfiles, resolved, source: 'default_profile' };
+  const baseline = resolveBaseline();
+  return {
+    config: savedConfig,
+    customProfiles,
+    resolved: baseline.resolved,
+    mode: baseline.mode,
+    source: baseline.source,
+  };
 }
 
 export function buildPermissionRegistryPayload(params: {

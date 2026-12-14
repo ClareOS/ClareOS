@@ -1,0 +1,404 @@
+import { partitionExistingCloudflareScopes } from './aggregator';
+import { CLOUDFLARE_SCOPE_SET } from './registry';
+
+export type CloudflareScopeGrantStatus =
+  | 'provider_confirmed_full'
+  | 'provider_confirmed_partial'
+  | 'omitted_identical_inferred'
+  | 'explicit_empty_unconfirmed'
+  | 'invalid_provider_scope';
+
+export type CloudflareScopeResponseProvenance =
+  | 'provider_explicit'
+  | 'omitted_inferred'
+  | 'explicit_empty'
+  | 'provider_invalid';
+
+export interface CloudflareTokenScopeResponseResolution {
+  scopeGrantStatus: CloudflareScopeGrantStatus;
+  provenance: CloudflareScopeResponseProvenance;
+  scopeConfirmedByProvider: boolean;
+  failClosed: boolean;
+  needsUserAttention: boolean;
+  requestedScopes: string[];
+  rawProviderScopes: string[];
+  effectiveGrantedScopes: string[];
+  missingRequestedScopes: string[];
+  extraGrantedScopes: string[];
+  rejectedProviderScopes: string[];
+  lostPreviouslyGrantedScopes: string[];
+  grantedScopeString: string;
+}
+
+export interface CloudflareScopeDiscrepancySummary {
+  scopeGrantStatus: CloudflareScopeGrantStatus;
+  provenance: CloudflareScopeResponseProvenance;
+  scopeConfirmedByProvider: boolean;
+  needsUserAttention: boolean;
+  requestedScopes: string[];
+  grantedScopes: string[];
+  missingRequestedScopes: string[];
+  lostPreviouslyGrantedScopes: string[];
+  extraGrantedScopes: string[];
+  rejectedProviderScopes: string[];
+}
+
+function dedupeTrimmedTokens(tokens: readonly unknown[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of tokens) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+  }
+  return result;
+}
+
+function parseRawProviderScopeTokens(raw: string): string[] {
+  return dedupeTrimmedTokens(raw.split(/[\s,]+/));
+}
+
+export function resolveCloudflareTokenScopeResponse(params: {
+  providerScope: unknown;
+  requestedScopes: readonly string[];
+  previousGrantedScopes?: readonly string[];
+  omittedFallbackScopes?: readonly string[];
+}): CloudflareTokenScopeResponseResolution {
+  const requestedPartition = partitionExistingCloudflareScopes(dedupeTrimmedTokens(params.requestedScopes));
+  const requestedCanonicalScopes =
+    requestedPartition.validCanonicalScopes.length > 0
+      ? requestedPartition.validCanonicalScopes
+      : dedupeTrimmedTokens(params.requestedScopes);
+  const requestedSet = new Set(requestedCanonicalScopes);
+
+  const previousPartition = partitionExistingCloudflareScopes(params.previousGrantedScopes ?? []);
+  const previousCanonicalScopes = previousPartition.validCanonicalScopes;
+
+  // 1. Omitted or null `scope` (RFC 6749 §5.1): inferred, NOT provider-confirmed.
+  if (params.providerScope === undefined || params.providerScope === null) {
+    const omittedCandidatePartition = partitionExistingCloudflareScopes(
+      params.omittedFallbackScopes !== undefined
+        ? dedupeTrimmedTokens(params.omittedFallbackScopes)
+        : requestedCanonicalScopes
+    );
+    const effectiveGrantedScopes = omittedCandidatePartition.validCanonicalScopes;
+
+    if (effectiveGrantedScopes.length === 0) {
+      return {
+        scopeGrantStatus: 'invalid_provider_scope',
+        provenance: 'provider_invalid',
+        scopeConfirmedByProvider: false,
+        failClosed: true,
+        needsUserAttention: true,
+        requestedScopes: requestedCanonicalScopes,
+        rawProviderScopes: [],
+        effectiveGrantedScopes: [],
+        missingRequestedScopes: requestedCanonicalScopes,
+        extraGrantedScopes: [],
+        rejectedProviderScopes: [],
+        lostPreviouslyGrantedScopes: previousCanonicalScopes,
+        grantedScopeString: '',
+      };
+    }
+
+    const effectiveSet = new Set(effectiveGrantedScopes);
+    const missingRequestedScopes = requestedCanonicalScopes.filter((s) => !effectiveSet.has(s));
+    const extraGrantedScopes = effectiveGrantedScopes.filter((s) => !requestedSet.has(s));
+    const lostPreviouslyGrantedScopes = previousCanonicalScopes.filter((s) => !effectiveSet.has(s));
+
+    return {
+      scopeGrantStatus: 'omitted_identical_inferred',
+      provenance: 'omitted_inferred',
+      scopeConfirmedByProvider: false,
+      failClosed: false,
+      needsUserAttention: true,
+      requestedScopes: requestedCanonicalScopes,
+      rawProviderScopes: [],
+      effectiveGrantedScopes,
+      missingRequestedScopes,
+      extraGrantedScopes,
+      rejectedProviderScopes: [],
+      lostPreviouslyGrantedScopes,
+      grantedScopeString: effectiveGrantedScopes.join(' '),
+    };
+  }
+
+  // 2. Non-string `scope` field is invalid -> fail closed.
+  if (typeof params.providerScope !== 'string') {
+    return {
+      scopeGrantStatus: 'invalid_provider_scope',
+      provenance: 'provider_invalid',
+      scopeConfirmedByProvider: false,
+      failClosed: true,
+      needsUserAttention: true,
+      requestedScopes: requestedCanonicalScopes,
+      rawProviderScopes: [],
+      effectiveGrantedScopes: [],
+      missingRequestedScopes: requestedCanonicalScopes,
+      extraGrantedScopes: [],
+      rejectedProviderScopes: [],
+      lostPreviouslyGrantedScopes: previousCanonicalScopes,
+      grantedScopeString: '',
+    };
+  }
+
+  // 3. Explicit empty or whitespace-only `scope` ("", "   ") -> NEVER treat as omitted; fail closed.
+  if (params.providerScope.trim().length === 0) {
+    return {
+      scopeGrantStatus: 'explicit_empty_unconfirmed',
+      provenance: 'explicit_empty',
+      scopeConfirmedByProvider: false,
+      failClosed: true,
+      needsUserAttention: true,
+      requestedScopes: requestedCanonicalScopes,
+      rawProviderScopes: [],
+      effectiveGrantedScopes: [],
+      missingRequestedScopes: requestedCanonicalScopes,
+      extraGrantedScopes: [],
+      rejectedProviderScopes: [],
+      lostPreviouslyGrantedScopes: previousCanonicalScopes,
+      grantedScopeString: '',
+    };
+  }
+
+  // 4. Explicit non-empty string -> validate strictly against canonical 384 Cloudflare scopes.
+  const rawProviderScopes = parseRawProviderScopeTokens(params.providerScope);
+  const effectiveGrantedScopes: string[] = [];
+  const rejectedProviderScopes: string[] = [];
+
+  for (const token of rawProviderScopes) {
+    if (CLOUDFLARE_SCOPE_SET.has(token)) {
+      effectiveGrantedScopes.push(token);
+    } else {
+      rejectedProviderScopes.push(token);
+    }
+  }
+
+  // 5. If zero valid canonical scopes remain, fail closed as invalid_provider_scope.
+  if (effectiveGrantedScopes.length === 0) {
+    return {
+      scopeGrantStatus: 'invalid_provider_scope',
+      provenance: 'provider_invalid',
+      scopeConfirmedByProvider: false,
+      failClosed: true,
+      needsUserAttention: true,
+      requestedScopes: requestedCanonicalScopes,
+      rawProviderScopes,
+      effectiveGrantedScopes: [],
+      missingRequestedScopes: requestedCanonicalScopes,
+      extraGrantedScopes: [],
+      rejectedProviderScopes,
+      lostPreviouslyGrantedScopes: previousCanonicalScopes,
+      grantedScopeString: '',
+    };
+  }
+
+  const effectiveSet = new Set(effectiveGrantedScopes);
+  const missingRequestedScopes = requestedCanonicalScopes.filter((s) => !effectiveSet.has(s));
+  const extraGrantedScopes = effectiveGrantedScopes.filter((s) => !requestedSet.has(s));
+  const lostPreviouslyGrantedScopes = previousCanonicalScopes.filter((s) => !effectiveSet.has(s));
+
+  const isPartial = missingRequestedScopes.length > 0 || lostPreviouslyGrantedScopes.length > 0;
+  const scopeGrantStatus: CloudflareScopeGrantStatus = isPartial
+    ? 'provider_confirmed_partial'
+    : 'provider_confirmed_full';
+
+  return {
+    scopeGrantStatus,
+    provenance: 'provider_explicit',
+    scopeConfirmedByProvider: true,
+    failClosed: false,
+    needsUserAttention:
+      isPartial || extraGrantedScopes.length > 0 || rejectedProviderScopes.length > 0,
+    requestedScopes: requestedCanonicalScopes,
+    rawProviderScopes,
+    effectiveGrantedScopes,
+    missingRequestedScopes,
+    extraGrantedScopes,
+    rejectedProviderScopes,
+    lostPreviouslyGrantedScopes,
+    grantedScopeString: effectiveGrantedScopes.join(' '),
+  };
+}
+
+export function buildScopeDiscrepancySummary(
+  resolution: CloudflareTokenScopeResponseResolution
+): CloudflareScopeDiscrepancySummary {
+  return {
+    scopeGrantStatus: resolution.scopeGrantStatus,
+    provenance: resolution.provenance,
+    scopeConfirmedByProvider: resolution.scopeConfirmedByProvider,
+    needsUserAttention: resolution.needsUserAttention,
+    requestedScopes: resolution.requestedScopes,
+    grantedScopes: resolution.effectiveGrantedScopes,
+    missingRequestedScopes: resolution.missingRequestedScopes,
+    lostPreviouslyGrantedScopes: resolution.lostPreviouslyGrantedScopes,
+    extraGrantedScopes: resolution.extraGrantedScopes,
+    rejectedProviderScopes: resolution.rejectedProviderScopes,
+  };
+}
+
+export function formatCloudflareScopeStatusMessage(
+  resolution: CloudflareTokenScopeResponseResolution,
+  accountCount: number,
+  options?: { isRefresh?: boolean }
+): string {
+  const acctLabel = `${accountCount} Cloudflare account(s)`;
+  if (resolution.scopeGrantStatus === 'explicit_empty_unconfirmed') {
+    return 'Cloudflare returned an explicit empty scope field; no permissions were confirmed and authorization could not be activated.';
+  }
+  if (resolution.scopeGrantStatus === 'invalid_provider_scope') {
+    return 'Cloudflare returned no valid canonical permission scopes; authorization could not be activated.';
+  }
+
+  const parts: string[] = [];
+  if (resolution.scopeGrantStatus === 'omitted_identical_inferred') {
+    parts.push(
+      options?.isRefresh
+        ? 'OAuth access token refreshed (Cloudflare omitted scope; existing permissions retained as inferred, not explicitly re-confirmed).'
+        : `Connected ${acctLabel} via OAuth 2.0 PKCE (Cloudflare omitted scope; permissions inferred from requested grant and unconfirmed by provider).`
+    );
+  } else if (options?.isRefresh) {
+    parts.push('OAuth access token refreshed');
+  } else {
+    parts.push(`Connected ${acctLabel} via OAuth 2.0 PKCE`);
+  }
+
+  if (resolution.lostPreviouslyGrantedScopes.length > 0) {
+    parts.push(
+      `Cloudflare did not return ${resolution.lostPreviouslyGrantedScopes.length} previously granted scope(s).`
+    );
+  } else if (resolution.missingRequestedScopes.length > 0) {
+    parts.push(
+      `${resolution.missingRequestedScopes.length} requested scope(s) were not granted by Cloudflare.`
+    );
+  }
+
+  if (resolution.extraGrantedScopes.length > 0) {
+    parts.push(
+      `${resolution.extraGrantedScopes.length} unrequested canonical scope(s) returned by Cloudflare.`
+    );
+  }
+
+  if (resolution.rejectedProviderScopes.length > 0) {
+    parts.push(
+      `${resolution.rejectedProviderScopes.length} unrecognized/non-canonical scope(s) ignored.`
+    );
+  }
+
+  return parts.join(' ');
+}
+
+export function deriveScopeGrantMetadata(input: {
+  storedScopeGrantStatus?: string | null;
+  status?: string | null;
+  statusMessage?: string | null;
+  requestedScopes: readonly string[];
+  grantedScopes: readonly string[];
+  missingScopes?: readonly string[];
+}): {
+  scopeGrantStatus: CloudflareScopeGrantStatus;
+  scopeResponseProvenance: CloudflareScopeResponseProvenance;
+  scopeConfirmedByProvider: boolean;
+  needsUserAttention: boolean;
+  missingRequestedScopes: string[];
+} {
+  const grantedSet = new Set(input.grantedScopes);
+  const computedMissing =
+    input.missingScopes && input.missingScopes.length > 0
+      ? [...input.missingScopes]
+      : input.requestedScopes.filter((s) => !grantedSet.has(s));
+
+  const explicitStored = input.storedScopeGrantStatus;
+  if (
+    explicitStored === 'provider_confirmed_full' ||
+    explicitStored === 'provider_confirmed_partial' ||
+    explicitStored === 'omitted_identical_inferred' ||
+    explicitStored === 'explicit_empty_unconfirmed' ||
+    explicitStored === 'invalid_provider_scope'
+  ) {
+    const provenance: CloudflareScopeResponseProvenance =
+      explicitStored === 'omitted_identical_inferred'
+        ? 'omitted_inferred'
+        : explicitStored === 'explicit_empty_unconfirmed'
+          ? 'explicit_empty'
+          : explicitStored === 'invalid_provider_scope'
+            ? 'provider_invalid'
+            : 'provider_explicit';
+    const scopeConfirmedByProvider = provenance === 'provider_explicit';
+    const msgLower = (input.statusMessage || '').toLowerCase();
+    const mentionsExtrasOrRejected =
+      msgLower.includes('unrequested canonical scope') ||
+      msgLower.includes('unrecognized/non-canonical scope');
+    return {
+      scopeGrantStatus: explicitStored,
+      scopeResponseProvenance: provenance,
+      scopeConfirmedByProvider,
+      needsUserAttention:
+        explicitStored !== 'provider_confirmed_full' ||
+        computedMissing.length > 0 ||
+        mentionsExtrasOrRejected,
+      missingRequestedScopes: computedMissing,
+    };
+  }
+
+  const msgLower = (input.statusMessage || '').toLowerCase();
+  if (input.status === 'error' && input.grantedScopes.length === 0) {
+    if (msgLower.includes('explicit empty scope')) {
+      return {
+        scopeGrantStatus: 'explicit_empty_unconfirmed',
+        scopeResponseProvenance: 'explicit_empty',
+        scopeConfirmedByProvider: false,
+        needsUserAttention: true,
+        missingRequestedScopes: computedMissing,
+      };
+    }
+    if (msgLower.includes('no valid canonical permission')) {
+      return {
+        scopeGrantStatus: 'invalid_provider_scope',
+        scopeResponseProvenance: 'provider_invalid',
+        scopeConfirmedByProvider: false,
+        needsUserAttention: true,
+        missingRequestedScopes: computedMissing,
+      };
+    }
+  }
+
+  if (
+    msgLower.includes('omitted scope') ||
+    msgLower.includes('inferred from requested') ||
+    explicitStored === 'unknown_omitted'
+  ) {
+    return {
+      scopeGrantStatus: 'omitted_identical_inferred',
+      scopeResponseProvenance: 'omitted_inferred',
+      scopeConfirmedByProvider: false,
+      needsUserAttention: true,
+      missingRequestedScopes: computedMissing,
+    };
+  }
+
+  if (computedMissing.length > 0 || explicitStored === 'partial') {
+    return {
+      scopeGrantStatus: 'provider_confirmed_partial',
+      scopeResponseProvenance: 'provider_explicit',
+      scopeConfirmedByProvider: true,
+      needsUserAttention: true,
+      missingRequestedScopes: computedMissing,
+    };
+  }
+
+  const mentionsExtrasOrRejected =
+    msgLower.includes('unrequested canonical scope') ||
+    msgLower.includes('unrecognized/non-canonical scope');
+
+  return {
+    scopeGrantStatus: 'provider_confirmed_full',
+    scopeResponseProvenance: 'provider_explicit',
+    scopeConfirmedByProvider: true,
+    needsUserAttention: mentionsExtrasOrRejected,
+    missingRequestedScopes: [],
+  };
+}

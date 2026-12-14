@@ -97,7 +97,8 @@ describe('Cloudflare OAuth 2.0 + PKCE Account Integration', () => {
             access_token: accessTokenPlain,
             refresh_token: refreshTokenPlain,
             expires_in: 3600,
-            scope: 'openid profile email offline_access account:read workers-platform.read',
+            scope:
+              'account-settings.read memberships.read user-details.read workers-scripts.metadata_read workers-scripts.content_read',
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
@@ -576,7 +577,7 @@ describe('Cloudflare OAuth 2.0 + PKCE Account Integration', () => {
             access_token: 'cfat_v1',
             refresh_token: 'cfrt_v1',
             expires_in: 3600,
-            scope: 'openid profile email offline_access account:read',
+            scope: 'account-settings.read memberships.read user-details.read',
           }),
           { status: 200 }
         );
@@ -614,7 +615,7 @@ describe('Cloudflare OAuth 2.0 + PKCE Account Integration', () => {
               access_token: `cfat_rotated_${tokenCalls}`,
               refresh_token: `cfrt_rotated_${tokenCalls}`,
               expires_in: 7200,
-              scope: 'openid profile email offline_access account:read',
+              scope: 'account-settings.read memberships.read user-details.read',
             }),
             { status: 200 }
           );
@@ -624,7 +625,7 @@ describe('Cloudflare OAuth 2.0 + PKCE Account Integration', () => {
             access_token: 'cfat_initial_1',
             refresh_token: 'cfrt_initial_1',
             expires_in: 3600,
-            scope: 'openid profile email offline_access account:read',
+            scope: 'account-settings.read memberships.read user-details.read',
           }),
           { status: 200 }
         );

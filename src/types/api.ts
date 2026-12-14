@@ -156,6 +156,14 @@ export interface CloudflareAccount {
   tokenExpiresAt: string | null;
   oauthScopes: string | null;
   oauthSubjectEmail: string | null;
+  requestedScopes?: string[];
+  grantedScopes?: string[];
+  missingScopes?: string[];
+  missingRequestedScopes?: string[];
+  scopeGrantStatus?: string | null;
+  scopeResponseProvenance?: 'provider_explicit' | 'omitted_inferred' | 'explicit_empty' | 'provider_invalid';
+  scopeConfirmedByProvider?: boolean;
+  needsUserAttention?: boolean;
   permissions: string[];
   lastVerifiedAt: string | null;
   lastSyncedAt: string | null;
@@ -207,6 +215,20 @@ export interface CloudflareOAuthConnection {
   subjectName: string | null;
   requestedScopes: string[];
   grantedScopes: string[];
+  missingRequestedScopes: string[];
+  scopeGrantStatus:
+    | 'provider_confirmed_full'
+    | 'provider_confirmed_partial'
+    | 'omitted_identical_inferred'
+    | 'explicit_empty_unconfirmed'
+    | 'invalid_provider_scope';
+  scopeResponseProvenance:
+    | 'provider_explicit'
+    | 'omitted_inferred'
+    | 'explicit_empty'
+    | 'provider_invalid';
+  scopeConfirmedByProvider: boolean;
+  needsUserAttention: boolean;
   requestedFeatures: string[];
   grantedFeatures: CloudflareOAuthFeatureId[];
   missingFeatures: CloudflareOAuthMissingFeature[];

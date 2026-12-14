@@ -36,7 +36,9 @@ export type CloudflareScopeAggregationErrorCode =
   | 'GROUP_NAME_NOT_SCOPE'
   | 'UNSUPPORTED_OIDC_SCOPE'
   | 'UNKNOWN_PROFILE'
+  | 'UNKNOWN_CUSTOM_PROFILE'
   | 'UNKNOWN_GROUP'
+  | 'UNKNOWN_FEATURE'
   | 'UNREGISTERED_CLIENT_SCOPE'
   | 'OAUTH_SCOPE_LIMIT_EXCEEDED'
   | 'EMPTY_SCOPE_SELECTION';
@@ -256,11 +258,24 @@ export function aggregateCloudflareOAuthScopes(
   }
 
   if (input.featureIds && input.featureIds.length > 0) {
+    const seenFeatures = new Set<string>();
     for (const rawFeatureId of input.featureIds) {
-      const feature = CLOUDFLARE_OAUTH_FEATURES.find((f) => f.id === rawFeatureId);
+      const normalizedFeatureId = rawFeatureId.trim();
+      if (!normalizedFeatureId) {
+        throw new CloudflareScopeAggregationError(
+          'UNKNOWN_FEATURE',
+          'Empty or blank Cloudflare OAuth feature identifier is not permitted.',
+          { featureId: rawFeatureId }
+        );
+      }
+      if (seenFeatures.has(normalizedFeatureId)) {
+        continue;
+      }
+      seenFeatures.add(normalizedFeatureId);
+      const feature = CLOUDFLARE_OAUTH_FEATURES.find((f) => f.id === normalizedFeatureId);
       if (!feature) {
         throw new CloudflareScopeAggregationError(
-          'UNKNOWN_PROFILE',
+          'UNKNOWN_FEATURE',
           `Unknown Cloudflare OAuth feature "${rawFeatureId}".`,
           { featureId: rawFeatureId }
         );
@@ -374,6 +389,11 @@ export function aggregateCloudflareOAuthScopes(
     );
   }
 
+  const effectiveFeatureIds = CLOUDFLARE_OAUTH_FEATURES.filter((f) =>
+    f.scopes.every((scope) => collected.has(scope))
+  ).map((f) => f.id);
+  void resolvedFeatureIds;
+
   return {
     scopes,
     scopeString,
@@ -384,9 +404,31 @@ export function aggregateCloudflareOAuthScopes(
     maxAuthorizeUrlLength,
     profileIds: Array.from(resolvedProfileIds),
     groupIds: Array.from(resolvedGroupIds),
-    featureIds: CLOUDFLARE_OAUTH_FEATURES.filter((f) => resolvedFeatureIds.has(f.id)).map((f) => f.id),
+    featureIds: effectiveFeatureIds,
     groupBreakdown,
   };
+}
+
+export function partitionExistingCloudflareScopes(existingScopes: readonly string[]): {
+  validCanonicalScopes: string[];
+  droppedNonCanonicalScopes: string[];
+} {
+  const validCanonicalScopes: string[] = [];
+  const droppedNonCanonicalScopes: string[] = [];
+  const seen = new Set<string>();
+
+  for (const raw of existingScopes) {
+    const scope = typeof raw === 'string' ? raw.trim() : '';
+    if (!scope || seen.has(scope)) continue;
+    seen.add(scope);
+    if (CLOUDFLARE_SCOPE_SET.has(scope)) {
+      validCanonicalScopes.push(scope);
+    } else {
+      droppedNonCanonicalScopes.push(scope);
+    }
+  }
+
+  return { validCanonicalScopes, droppedNonCanonicalScopes };
 }
 
 export function getScopeDefinitionsForSelection(scopes: readonly string[]) {

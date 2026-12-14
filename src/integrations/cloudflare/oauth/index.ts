@@ -31,6 +31,7 @@ export * from './groups';
 export * from './registry';
 export * from './profiles';
 export * from './aggregator';
+export * from './scope-response';
 
 export interface CloudflareOAuthFlowConfig {
   clientId: string;

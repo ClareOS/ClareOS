@@ -1056,7 +1056,8 @@ describe('ClareOS CBIV Broker Audit & Hardening Suite', () => {
             access_token: 'cfat_direct_new_token',
             refresh_token: 'cfrt_direct_new_refresh',
             expires_in: 3600,
-            scope: 'account:read workers-platform.read',
+            scope:
+              'account-settings.read memberships.read user-details.read workers-scripts.metadata_read workers-scripts.content_read',
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );

@@ -120,7 +120,8 @@ describe('Cloudflare Account Connections, OAuth State, Projects & ZIP Security',
             access_token: 'oauth_access_12345',
             refresh_token: 'oauth_refresh_67890',
             expires_in: 3600,
-            scope: 'openid workers-platform.read workers-platform.write',
+            scope:
+              'account-settings.read memberships.read user-details.read workers-scripts.metadata_read workers-scripts.content_read workers-scripts.edit',
           })
         );
       }
@@ -265,7 +266,8 @@ describe('Cloudflare Account Connections, OAuth State, Projects & ZIP Security',
             access_token: 'oauth_initial_access',
             refresh_token: 'oauth_initial_refresh',
             expires_in: 3600,
-            scope: 'openid workers-platform.read workers-platform.write',
+            scope:
+              'account-settings.read memberships.read user-details.read workers-scripts.metadata_read workers-scripts.content_read workers-scripts.edit',
           })
         );
       }
