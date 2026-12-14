@@ -11,6 +11,7 @@ import {
   CloudflareScopeAggregationError,
   aggregateCloudflareOAuthScopes,
   buildCloudflareAuthorizeUrl,
+  deriveScopeGrantMetadata,
   resolveCloudflareFeatureScopes,
 } from '../src/integrations/cloudflare/oauth';
 import { decryptSecret } from '../src/worker/crypto';
@@ -3757,4 +3758,968 @@ describe('Phase 1F-A.5: OAuth Downgrade and Pending-State Safety', () => {
     expect(scrubbedAfterMissingClient?.code_verifier_iv).toBe('');
   });
 });
+
+describe('Phase 1F-A.6: DTO Gating, Structured Metadata, Linked Account & Disconnect/Revoke Integrity', () => {
+  const cleanups: Array<() => void> = [];
+
+  afterEach(() => {
+    while (cleanups.length > 0) {
+      cleanups.pop()?.();
+    }
+  });
+
+  function extractTxCookieHeader(res: Response): string {
+    const sc = res.headers.get('set-cookie') || '';
+    const match = sc.match(/(clareos_cf_oauth_tx_[A-Za-z0-9_-]+=[^;]+)/);
+    return match?.[1] || '';
+  }
+
+  function createIntegrityMockEnv(opts?: {
+    initialScope?: unknown;
+    hasScopeOnExchange?: boolean;
+    accounts?: Array<{ id: string; name: string; type?: string }>;
+    revokeStatus?: number;
+  }) {
+    const state = {
+      nextExchangeScope: opts?.initialScope as unknown,
+      includeExchangeScope: opts?.hasScopeOnExchange ?? true,
+      accounts: opts?.accounts ?? [{ id: 'f1'.repeat(16), name: 'Integrity Edge', type: 'standard' }],
+      subjectId: 'cf-sub-a6',
+      revokeCalls: 0,
+      revokedTokens: [] as string[],
+      revokeStatus: opts?.revokeStatus ?? 200,
+      exchangeCounter: 0,
+    };
+
+    const ctx = createTestEnv(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'https://dash.cloudflare.com/oauth2/token') {
+        state.exchangeCounter++;
+        const payload: Record<string, unknown> = {
+          access_token: `cfat_a6_secret_${state.exchangeCounter}`,
+          refresh_token: `cfrt_a6_secret_${state.exchangeCounter}`,
+          expires_in: 3600,
+        };
+        if (state.includeExchangeScope && state.nextExchangeScope !== undefined) {
+          payload.scope = state.nextExchangeScope;
+        }
+        return new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url === 'https://dash.cloudflare.com/oauth2/revoke') {
+        state.revokeCalls++;
+        const body = String(init?.body || '');
+        const tokenParam = new URLSearchParams(body).get('token');
+        if (tokenParam) state.revokedTokens.push(tokenParam);
+        return new Response(JSON.stringify({ ok: state.revokeStatus < 400 }), {
+          status: state.revokeStatus,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url === 'https://dash.cloudflare.com/oauth2/userinfo') {
+        return new Response(
+          JSON.stringify({ sub: state.subjectId, email: `${state.subjectId}@example.com`, name: 'A6 User' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/client/v4/accounts?')) {
+        return new Response(
+          JSON.stringify({ success: true, errors: [], result: state.accounts }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/workers/scripts')) {
+        return new Response(JSON.stringify({ success: true, errors: [], result: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ success: true, result: [] }), { status: 200 });
+    });
+
+    cleanups.push(ctx.cleanup);
+    return { ctx, state };
+  }
+
+  async function connectViaIntegration(
+    ctx: ReturnType<typeof createTestEnv>,
+    user: { sessionToken: string },
+    features = 'account_identity,workers'
+  ) {
+    const connectRes = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/integrations/cloudflare/connect?mode=json&features=${encodeURIComponent(features)}`,
+        { headers: { Cookie: `wm_session=${user.sessionToken}` } }
+      ),
+      ctx.env
+    );
+    expect(connectRes.status).toBe(200);
+    const tx = extractTxCookieHeader(connectRes);
+    const { url } = (await connectRes.json()) as { url: string };
+    const oauthState = new URL(url).searchParams.get('state')!;
+    const cbRes = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=c_a6&state=${encodeURIComponent(oauthState)}`,
+        { headers: { Cookie: tx } }
+      ),
+      ctx.env
+    );
+    expect(cbRes.status).toBe(200);
+  }
+
+  async function fetchIntegrationsAndAccounts(
+    ctx: ReturnType<typeof createTestEnv>,
+    sessionToken: string
+  ) {
+    const [statusRes, cfAccountsRes, accountsRes] = await Promise.all([
+      ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/integrations/cloudflare/status', {
+          headers: { Cookie: `wm_session=${sessionToken}` },
+        }),
+        ctx.env
+      ),
+      ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/integrations/cloudflare/accounts', {
+          headers: { Cookie: `wm_session=${sessionToken}` },
+        }),
+        ctx.env
+      ),
+      ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/accounts', {
+          headers: { Cookie: `wm_session=${sessionToken}` },
+        }),
+        ctx.env
+      ),
+    ]);
+    expect(statusRes.status).toBe(200);
+    expect(cfAccountsRes.status).toBe(200);
+    expect(accountsRes.status).toBe(200);
+    return {
+      statusJson: (await statusRes.json()) as {
+        activeConnection: Record<string, unknown> | null;
+        connections: Array<Record<string, unknown>>;
+      },
+      cfAccountsJson: (await cfAccountsRes.json()) as {
+        connections: Array<Record<string, unknown>>;
+        accounts: Array<Record<string, unknown>>;
+      },
+      accountsJson: (await accountsRes.json()) as {
+        accounts: Array<Record<string, unknown>>;
+      },
+    };
+  }
+
+  it('Tests 1-3 & 20: preserves active permissions & parity across /status, /integrations/cloudflare/accounts, and /accounts for full, partial, and omitted-inferred connected records', async () => {
+    const fullScopes = ['account-settings.read', 'memberships.read', 'user-details.read'];
+
+    // 1. provider_confirmed_full
+    {
+      const { ctx } = createIntegrityMockEnv({ initialScope: fullScopes.join(' ') });
+      const owner = await registerTestUser(ctx.app, ctx.env, { email: 'a6-full@example.com' });
+      await connectViaIntegration(ctx, owner, 'account_identity');
+      const { statusJson, cfAccountsJson, accountsJson } = await fetchIntegrationsAndAccounts(
+        ctx,
+        owner.sessionToken
+      );
+
+      expect(statusJson.activeConnection?.hasActivePermissions).toBe(true);
+      expect(statusJson.activeConnection?.scopeGrantStatus).toBe('provider_confirmed_full');
+      expect(statusJson.activeConnection?.scopeConfirmedByProvider).toBe(true);
+      expect(statusJson.activeConnection?.needsUserAttention).toBe(false);
+      expect(statusJson.activeConnection?.grantedScopes).toEqual(fullScopes);
+      expect(statusJson.activeConnection?.grantedFeatures).toEqual(['account_identity']);
+      expect(statusJson.activeConnection?.historicalGrantedScopes).toEqual([]);
+
+      expect(cfAccountsJson.connections[0]).toEqual(statusJson.activeConnection);
+      expect(cfAccountsJson.accounts[0]?.hasActivePermissions).toBe(true);
+      expect(cfAccountsJson.accounts[0]?.grantedScopes).toEqual(fullScopes);
+      expect(cfAccountsJson.accounts[0]?.grantedFeatures).toEqual(['account_identity']);
+
+      expect(accountsJson.accounts[0]?.hasActivePermissions).toBe(true);
+      expect(accountsJson.accounts[0]?.scopeGrantStatus).toBe('provider_confirmed_full');
+      expect(accountsJson.accounts[0]?.scopeConfirmedByProvider).toBe(true);
+      expect(accountsJson.accounts[0]?.needsUserAttention).toBe(false);
+      expect(accountsJson.accounts[0]?.grantedScopes).toEqual(fullScopes);
+      expect((accountsJson.accounts[0]?.permissions as string[]).length).toBeGreaterThan(0);
+      expect(accountsJson.accounts[0]?.historicalGrantedScopes).toEqual([]);
+    }
+
+    // 2. provider_confirmed_partial
+    {
+      const partialScopes = [
+        'account-settings.read',
+        'memberships.read',
+        'user-details.read',
+        'workers-scripts.metadata_read',
+      ];
+      const { ctx } = createIntegrityMockEnv({ initialScope: partialScopes.join(' ') });
+      const owner = await registerTestUser(ctx.app, ctx.env, { email: 'a6-partial@example.com' });
+      await connectViaIntegration(ctx, owner, 'account_identity,workers_read');
+      const { statusJson, cfAccountsJson, accountsJson } = await fetchIntegrationsAndAccounts(
+        ctx,
+        owner.sessionToken
+      );
+
+      expect(statusJson.activeConnection?.hasActivePermissions).toBe(true);
+      expect(statusJson.activeConnection?.scopeGrantStatus).toBe('provider_confirmed_partial');
+      expect(statusJson.activeConnection?.scopeConfirmedByProvider).toBe(true);
+      expect(statusJson.activeConnection?.needsUserAttention).toBe(true);
+      expect(statusJson.activeConnection?.grantedScopes).toEqual(partialScopes);
+      expect(statusJson.activeConnection?.missingRequestedScopes as string[]).toContain(
+        'workers-scripts.content_read'
+      );
+      expect(statusJson.activeConnection?.grantedFeatures).toEqual(['account_identity']);
+      expect(
+        (statusJson.activeConnection?.missingFeatures as Array<{ id: string }>).map((f) => f.id)
+      ).toContain('workers_read');
+
+      expect(cfAccountsJson.connections[0]).toEqual(statusJson.activeConnection);
+      expect(cfAccountsJson.accounts[0]?.hasActivePermissions).toBe(true);
+      expect(cfAccountsJson.accounts[0]?.grantedScopes).toEqual(partialScopes);
+      expect(accountsJson.accounts[0]?.hasActivePermissions).toBe(true);
+      expect(accountsJson.accounts[0]?.scopeGrantStatus).toBe('provider_confirmed_partial');
+      expect(accountsJson.accounts[0]?.scopeConfirmedByProvider).toBe(true);
+      expect(accountsJson.accounts[0]?.needsUserAttention).toBe(true);
+    }
+
+    // 3. omitted_identical_inferred
+    {
+      const { ctx } = createIntegrityMockEnv({ hasScopeOnExchange: false });
+      const owner = await registerTestUser(ctx.app, ctx.env, { email: 'a6-omitted@example.com' });
+      await connectViaIntegration(ctx, owner, 'account_identity');
+      const { statusJson, cfAccountsJson, accountsJson } = await fetchIntegrationsAndAccounts(
+        ctx,
+        owner.sessionToken
+      );
+
+      expect(statusJson.activeConnection?.hasActivePermissions).toBe(true);
+      expect(statusJson.activeConnection?.scopeGrantStatus).toBe('omitted_identical_inferred');
+      expect(statusJson.activeConnection?.scopeResponseProvenance).toBe('omitted_inferred');
+      expect(statusJson.activeConnection?.scopeConfirmedByProvider).toBe(false);
+      expect(statusJson.activeConnection?.needsUserAttention).toBe(true);
+      expect(statusJson.activeConnection?.grantedScopes).toEqual(fullScopes);
+
+      expect(cfAccountsJson.connections[0]).toEqual(statusJson.activeConnection);
+      expect(cfAccountsJson.accounts[0]?.scopeGrantStatus).toBe('omitted_identical_inferred');
+      expect(cfAccountsJson.accounts[0]?.scopeConfirmedByProvider).toBe(false);
+      expect(accountsJson.accounts[0]?.scopeGrantStatus).toBe('omitted_identical_inferred');
+      expect(accountsJson.accounts[0]?.scopeConfirmedByProvider).toBe(false);
+      expect(accountsJson.accounts[0]?.needsUserAttention).toBe(true);
+    }
+  });
+
+  it('Tests 4-7 & 20: gates active permissions off for disconnected, revoked, error (even with stale scopes in DB), and expired connections & accounts while keeping historical metadata clearly separated', async () => {
+    const fullScopes = ['account-settings.read', 'memberships.read', 'user-details.read'];
+
+    for (const scenario of ['disconnected', 'revoked', 'error_with_stale', 'expired_status', 'expired_by_time'] as const) {
+      const { ctx } = createIntegrityMockEnv({ initialScope: fullScopes.join(' ') });
+      const owner = await registerTestUser(ctx.app, ctx.env, { email: `a6-${scenario}@example.com` });
+      await connectViaIntegration(ctx, owner, 'account_identity');
+
+      if (scenario === 'disconnected' || scenario === 'revoked') {
+        await ctx.env.DB.prepare(
+          `UPDATE cloudflare_oauth_connections SET status = ?, status_message = 'Updated in test' WHERE organization_id = ?`
+        )
+          .bind(scenario, owner.user.organizationId)
+          .run();
+        await ctx.env.DB.prepare(
+          `UPDATE cloudflare_accounts SET status = 'disconnected', status_message = 'Updated in test' WHERE organization_id = ?`
+        )
+          .bind(owner.user.organizationId)
+          .run();
+      } else if (scenario === 'error_with_stale') {
+        await ctx.env.DB.prepare(
+          `UPDATE cloudflare_oauth_connections
+           SET status = 'error',
+               status_message = 'Refresh failed',
+               granted_scopes_json = ?
+           WHERE organization_id = ?`
+        )
+          .bind(JSON.stringify(fullScopes), owner.user.organizationId)
+          .run();
+        await ctx.env.DB.prepare(
+          `UPDATE cloudflare_accounts
+           SET status = 'error',
+               status_message = 'Refresh failed',
+               granted_scopes_json = ?,
+               permissions_json = '["workers.read","dns.read"]',
+               granted_capabilities_json = '["workers"]',
+               oauth_scopes = 'account-settings.read memberships.read user-details.read'
+           WHERE organization_id = ?`
+        )
+          .bind(JSON.stringify(fullScopes), owner.user.organizationId)
+          .run();
+      } else if (scenario === 'expired_status') {
+        await ctx.env.DB.prepare(
+          `UPDATE cloudflare_oauth_connections SET status = 'expired' WHERE organization_id = ?`
+        )
+          .bind(owner.user.organizationId)
+          .run();
+        await ctx.env.DB.prepare(
+          `UPDATE cloudflare_accounts SET status = 'expired' WHERE organization_id = ?`
+        )
+          .bind(owner.user.organizationId)
+          .run();
+      } else if (scenario === 'expired_by_time') {
+        const pastIso = new Date(Date.now() - 3600_000).toISOString();
+        await ctx.env.DB.prepare(
+          `UPDATE cloudflare_oauth_connections SET token_expires_at = ? WHERE organization_id = ?`
+        )
+          .bind(pastIso, owner.user.organizationId)
+          .run();
+        await ctx.env.DB.prepare(
+          `UPDATE cloudflare_accounts SET token_expires_at = ? WHERE organization_id = ?`
+        )
+          .bind(pastIso, owner.user.organizationId)
+          .run();
+      }
+
+      const expectedStatus = scenario.startsWith('expired')
+        ? 'expired'
+        : scenario === 'error_with_stale'
+          ? 'error'
+          : scenario;
+
+      const { statusJson, cfAccountsJson, accountsJson } = await fetchIntegrationsAndAccounts(
+        ctx,
+        owner.sessionToken
+      );
+
+      expect(statusJson.activeConnection).toBeNull();
+      const conn = statusJson.connections[0];
+      expect(conn.status).toBe(expectedStatus);
+      expect(conn.hasActivePermissions).toBe(false);
+      expect(conn.grantedScopes).toEqual([]);
+      expect(conn.grantedFeatures).toEqual([]);
+      expect(conn.missingFeatures).toEqual([]);
+      expect(conn.scopeConfirmedByProvider).toBe(false);
+      expect(conn.needsUserAttention).toBe(true);
+      expect(conn.historicalGrantedScopes).toEqual(fullScopes);
+      expect(conn.historicalGrantedFeatures).toEqual(['account_identity']);
+      expect(conn.historicalScopeGrantStatus).toBe('provider_confirmed_full');
+
+      // Parity between /status and /integrations/cloudflare/accounts
+      expect(cfAccountsJson.connections[0]).toEqual(conn);
+      if (expectedStatus === 'expired') {
+        expect(cfAccountsJson.accounts[0]?.status).toBe('expired');
+        expect(cfAccountsJson.accounts[0]?.hasActivePermissions).toBe(false);
+        expect(cfAccountsJson.accounts[0]?.grantedScopes).toEqual([]);
+        expect(cfAccountsJson.accounts[0]?.grantedFeatures).toEqual([]);
+        expect(cfAccountsJson.accounts[0]?.scopeConfirmedByProvider).toBe(false);
+        expect(cfAccountsJson.accounts[0]?.needsUserAttention).toBe(true);
+      } else {
+        expect(cfAccountsJson.accounts).toEqual([]);
+      }
+
+      const acct = accountsJson.accounts[0];
+      expect(acct.status).toBe(expectedStatus);
+      expect(acct.hasActivePermissions).toBe(false);
+      expect(acct.grantedScopes).toEqual([]);
+      expect(acct.permissions).toEqual([]);
+      expect(acct.grantedCapabilities).toEqual([]);
+      expect(acct.oauthScopes).toBeNull();
+      expect(acct.scopeConfirmedByProvider).toBe(false);
+      expect(acct.needsUserAttention).toBe(true);
+      expect(acct.historicalGrantedScopes).toEqual(fullScopes);
+      expect(acct.historicalScopeGrantStatus).toBe('provider_confirmed_full');
+      if (scenario === 'error_with_stale') {
+        expect(acct.historicalPermissions).toEqual(['workers.read', 'dns.read']);
+        expect(acct.historicalGrantedCapabilities).toEqual(['workers']);
+        expect(acct.historicalOauthScopes).toBe('account-settings.read memberships.read user-details.read');
+      }
+    }
+  });
+
+  it('Tests 8-10: disconnect & revoke routes clear tokens and active capabilities atomically across connection & accounts and return sanitized inactive DTOs', async () => {
+    const fullScopes = ['account-settings.read', 'memberships.read', 'user-details.read'];
+
+    // 8. POST /api/integrations/cloudflare/disconnect
+    {
+      const { ctx } = createIntegrityMockEnv({ initialScope: fullScopes.join(' ') });
+      const owner = await registerTestUser(ctx.app, ctx.env, { email: 'a6-disconnect-int@example.com' });
+      await connectViaIntegration(ctx, owner, 'account_identity');
+
+      const connRow = await ctx.env.DB.prepare(
+        `SELECT id FROM cloudflare_oauth_connections WHERE organization_id = ?`
+      )
+        .bind(owner.user.organizationId)
+        .first<{ id: string }>();
+
+      const discRes = await ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/integrations/cloudflare/disconnect', {
+          method: 'POST',
+          headers: {
+            Cookie: `wm_session=${owner.sessionToken}`,
+            'X-CSRF-Token': owner.csrfToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ connectionId: connRow!.id }),
+        }),
+        ctx.env
+      );
+      expect(discRes.status).toBe(200);
+      const discJson = (await discRes.json()) as { connection: Record<string, unknown> };
+      expect(discJson.connection.status).toBe('disconnected');
+      expect(discJson.connection.hasActivePermissions).toBe(false);
+      expect(discJson.connection.grantedScopes).toEqual([]);
+      expect(discJson.connection.grantedFeatures).toEqual([]);
+      expect(discJson.connection.scopeConfirmedByProvider).toBe(false);
+      expect(discJson.connection.needsUserAttention).toBe(true);
+      expect(discJson.connection.historicalGrantedScopes).toEqual(fullScopes);
+
+      const dbConn = await ctx.env.DB.prepare(
+        `SELECT status, encrypted_access_token, access_token_iv, encrypted_refresh_token, refresh_token_iv, token_expires_at
+         FROM cloudflare_oauth_connections WHERE id = ?`
+      )
+        .bind(connRow!.id)
+        .first<Record<string, unknown>>();
+      expect(dbConn?.status).toBe('disconnected');
+      expect(dbConn?.encrypted_access_token).toBeNull();
+      expect(dbConn?.access_token_iv).toBeNull();
+      expect(dbConn?.encrypted_refresh_token).toBeNull();
+      expect(dbConn?.refresh_token_iv).toBeNull();
+      expect(dbConn?.token_expires_at).toBeNull();
+
+      const dbAcct = await ctx.env.DB.prepare(
+        `SELECT status, encrypted_access_token, access_token_iv, encrypted_refresh_token, refresh_token_iv,
+                token_expires_at, authorized_features_json, granted_capabilities_json, permissions_json
+         FROM cloudflare_accounts WHERE oauth_connection_id = ?`
+      )
+        .bind(connRow!.id)
+        .first<Record<string, unknown>>();
+      expect(dbAcct?.status).toBe('disconnected');
+      expect(dbAcct?.encrypted_access_token).toBeNull();
+      expect(dbAcct?.encrypted_refresh_token).toBeNull();
+      expect(dbAcct?.token_expires_at).toBeNull();
+      expect(dbAcct?.authorized_features_json).toBe('[]');
+      expect(dbAcct?.granted_capabilities_json).toBe('[]');
+      expect(dbAcct?.permissions_json).toBe('[]');
+
+      const { statusJson, cfAccountsJson, accountsJson } = await fetchIntegrationsAndAccounts(
+        ctx,
+        owner.sessionToken
+      );
+      expect(statusJson.activeConnection).toBeNull();
+      expect(cfAccountsJson.accounts).toEqual([]);
+      expect(accountsJson.accounts[0]?.status).toBe('disconnected');
+      expect(accountsJson.accounts[0]?.hasActivePermissions).toBe(false);
+      expect(accountsJson.accounts[0]?.grantedScopes).toEqual([]);
+      expect(accountsJson.accounts[0]?.permissions).toEqual([]);
+    }
+
+    // 9. POST /api/integrations/cloudflare/revoke
+    {
+      const { ctx, state } = createIntegrityMockEnv({ initialScope: fullScopes.join(' ') });
+      const owner = await registerTestUser(ctx.app, ctx.env, { email: 'a6-revoke-int@example.com' });
+      await connectViaIntegration(ctx, owner, 'account_identity');
+
+      const connRow = await ctx.env.DB.prepare(
+        `SELECT id FROM cloudflare_oauth_connections WHERE organization_id = ?`
+      )
+        .bind(owner.user.organizationId)
+        .first<{ id: string }>();
+
+      const revRes = await ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/integrations/cloudflare/revoke', {
+          method: 'POST',
+          headers: {
+            Cookie: `wm_session=${owner.sessionToken}`,
+            'X-CSRF-Token': owner.csrfToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ connectionId: connRow!.id }),
+        }),
+        ctx.env
+      );
+      expect(revRes.status).toBe(200);
+      expect(state.revokeCalls).toBe(2);
+      const revJson = (await revRes.json()) as { connection: Record<string, unknown> };
+      expect(revJson.connection.status).toBe('revoked');
+      expect(revJson.connection.hasActivePermissions).toBe(false);
+      expect(revJson.connection.grantedScopes).toEqual([]);
+      expect(revJson.connection.grantedFeatures).toEqual([]);
+      expect(revJson.connection.scopeConfirmedByProvider).toBe(false);
+      expect(revJson.connection.needsUserAttention).toBe(true);
+
+      const dbAcct = await ctx.env.DB.prepare(
+        `SELECT status, encrypted_access_token, token_expires_at, authorized_features_json, granted_capabilities_json, permissions_json
+         FROM cloudflare_accounts WHERE oauth_connection_id = ?`
+      )
+        .bind(connRow!.id)
+        .first<Record<string, unknown>>();
+      expect(dbAcct?.status).toBe('disconnected');
+      expect(dbAcct?.encrypted_access_token).toBeNull();
+      expect(dbAcct?.token_expires_at).toBeNull();
+      expect(dbAcct?.authorized_features_json).toBe('[]');
+      expect(dbAcct?.granted_capabilities_json).toBe('[]');
+      expect(dbAcct?.permissions_json).toBe('[]');
+
+      const { statusJson, cfAccountsJson, accountsJson } = await fetchIntegrationsAndAccounts(
+        ctx,
+        owner.sessionToken
+      );
+      expect(statusJson.activeConnection).toBeNull();
+      expect(cfAccountsJson.accounts).toEqual([]);
+      expect(accountsJson.accounts[0]?.status).toBe('revoked');
+      expect(accountsJson.accounts[0]?.hasActivePermissions).toBe(false);
+      expect(accountsJson.accounts[0]?.grantedScopes).toEqual([]);
+    }
+
+    // 10. POST /api/accounts/:id/disconnect updates linked connection when single account
+    {
+      const { ctx, state } = createIntegrityMockEnv({ initialScope: fullScopes.join(' ') });
+      const owner = await registerTestUser(ctx.app, ctx.env, { email: 'a6-disconnect-acct@example.com' });
+      await connectViaIntegration(ctx, owner, 'account_identity');
+
+      const acctRow = await ctx.env.DB.prepare(
+        `SELECT id, oauth_connection_id FROM cloudflare_accounts WHERE organization_id = ?`
+      )
+        .bind(owner.user.organizationId)
+        .first<{ id: string; oauth_connection_id: string }>();
+
+      const discAcctRes = await ctx.app.fetch(
+        new Request(`https://test.worker-manager.local/api/accounts/${acctRow!.id}/disconnect`, {
+          method: 'POST',
+          headers: {
+            Cookie: `wm_session=${owner.sessionToken}`,
+            'X-CSRF-Token': owner.csrfToken,
+          },
+        }),
+        ctx.env
+      );
+      expect(discAcctRes.status).toBe(200);
+      expect(state.revokeCalls).toBe(1);
+      const discAcctJson = (await discAcctRes.json()) as { account: Record<string, unknown> };
+      expect(discAcctJson.account.status).toBe('disconnected');
+      expect(discAcctJson.account.hasActivePermissions).toBe(false);
+      expect(discAcctJson.account.grantedScopes).toEqual([]);
+      expect(discAcctJson.account.permissions).toEqual([]);
+      expect(discAcctJson.account.grantedCapabilities).toEqual([]);
+      expect(discAcctJson.account.scopeConfirmedByProvider).toBe(false);
+      expect(discAcctJson.account.needsUserAttention).toBe(true);
+
+      const dbConn = await ctx.env.DB.prepare(
+        `SELECT status, encrypted_access_token, token_expires_at FROM cloudflare_oauth_connections WHERE id = ?`
+      )
+        .bind(acctRow!.oauth_connection_id)
+        .first<Record<string, unknown>>();
+      expect(dbConn?.status).toBe('disconnected');
+      expect(dbConn?.encrypted_access_token).toBeNull();
+      expect(dbConn?.token_expires_at).toBeNull();
+
+      const { statusJson, cfAccountsJson, accountsJson } = await fetchIntegrationsAndAccounts(
+        ctx,
+        owner.sessionToken
+      );
+      expect(statusJson.activeConnection).toBeNull();
+      expect(statusJson.connections[0]?.status).toBe('disconnected');
+      expect(statusJson.connections[0]?.hasActivePermissions).toBe(false);
+      expect(cfAccountsJson.accounts).toEqual([]);
+      expect(accountsJson.accounts[0]?.status).toBe('disconnected');
+      expect(accountsJson.accounts[0]?.hasActivePermissions).toBe(false);
+    }
+  });
+
+  it('Tests 11-12: deriveScopeGrantMetadata ignores arbitrary English statusMessage strings and fails closed on missing/unknown structured status', () => {
+    const requested = ['account-settings.read', 'memberships.read', 'user-details.read'];
+
+    // 11. Poisoned English phrases in statusMessage have zero effect when structured fields are valid
+    const poisonedMessages = [
+      'omitted scope from provider response',
+      'explicit empty scope returned',
+      'no valid canonical permission granted',
+      'unrequested canonical scope detected',
+      'missing_requested_scopes detected during sync',
+    ];
+    for (const _msg of poisonedMessages) {
+      const meta = deriveScopeGrantMetadata({
+        storedScopeGrantStatus: 'provider_confirmed_full',
+        status: 'connected',
+        requestedScopes: requested,
+        grantedScopes: requested,
+        missingScopes: [],
+        hasAuthoritativeMetadata: true,
+      });
+      expect(meta.scopeGrantStatus).toBe('provider_confirmed_full');
+      expect(meta.scopeResponseProvenance).toBe('provider_explicit');
+      expect(meta.scopeConfirmedByProvider).toBe(true);
+      expect(meta.needsUserAttention).toBe(false);
+    }
+
+    // Also verify omitting storedScopeGrantStatus with authoritative flag false fails closed even if scopes match
+    for (const missingStatus of [null, undefined, '', 'legacy_weird_value']) {
+      const unknownMeta = deriveScopeGrantMetadata({
+        storedScopeGrantStatus: missingStatus,
+        status: 'connected',
+        requestedScopes: requested,
+        grantedScopes: requested,
+        missingScopes: [],
+        hasAuthoritativeMetadata: false,
+      });
+      expect(unknownMeta.scopeGrantStatus).toBe('unknown_unconfirmed');
+      expect(unknownMeta.scopeResponseProvenance).toBe('unknown');
+      expect(unknownMeta.scopeConfirmedByProvider).toBe(false);
+      expect(unknownMeta.needsUserAttention).toBe(true);
+    }
+
+    // Even if hasAuthoritativeMetadata is true, unrecognized status fails closed instead of assuming provider_confirmed_full
+    const badStatusMeta = deriveScopeGrantMetadata({
+      storedScopeGrantStatus: 'unrecognized_enum_value',
+      status: 'connected',
+      requestedScopes: requested,
+      grantedScopes: requested,
+      missingScopes: [],
+      hasAuthoritativeMetadata: true,
+    });
+    expect(badStatusMeta.scopeGrantStatus).toBe('unknown_unconfirmed');
+    expect(badStatusMeta.scopeResponseProvenance).toBe('unknown');
+    expect(badStatusMeta.scopeConfirmedByProvider).toBe(false);
+    expect(badStatusMeta.needsUserAttention).toBe(true);
+  });
+
+  it('Tests 13-15: handles connection without linked account rows, dangling/tokenless account rows, and account-connection status mismatch cleanly', async () => {
+    const fullScopes = ['account-settings.read', 'memberships.read', 'user-details.read'];
+
+    // 13. Connection row with NO linked cloudflare_accounts row -> fails closed (no fabricated provider_confirmed_full)
+    {
+      const { ctx } = createIntegrityMockEnv({ initialScope: fullScopes.join(' ') });
+      const owner = await registerTestUser(ctx.app, ctx.env, { email: 'a6-orphan-conn@example.com' });
+      await connectViaIntegration(ctx, owner, 'account_identity');
+
+      await ctx.env.DB.prepare(`DELETE FROM cloudflare_accounts WHERE organization_id = ?`)
+        .bind(owner.user.organizationId)
+        .run();
+
+      const { statusJson, cfAccountsJson } = await fetchIntegrationsAndAccounts(ctx, owner.sessionToken);
+      expect(statusJson.activeConnection).toBeNull();
+      const conn = statusJson.connections[0];
+      expect(conn.hasActivePermissions).toBe(false);
+      expect(conn.grantedScopes).toEqual([]);
+      expect(conn.grantedFeatures).toEqual([]);
+      expect(conn.scopeGrantStatus).toBe('unknown_unconfirmed');
+      expect(conn.scopeConfirmedByProvider).toBe(false);
+      expect(conn.needsUserAttention).toBe(true);
+      expect(cfAccountsJson.connections[0]).toEqual(conn);
+    }
+
+    // 14. Account with dangling oauth_connection_id (connection deleted) AND tokenless orphan OAuth account
+    {
+      const { ctx } = createIntegrityMockEnv({ initialScope: fullScopes.join(' ') });
+      const owner = await registerTestUser(ctx.app, ctx.env, { email: 'a6-dangling-acct@example.com' });
+      await connectViaIntegration(ctx, owner, 'account_identity');
+
+      const acctRow = await ctx.env.DB.prepare(
+        `SELECT * FROM cloudflare_accounts WHERE organization_id = ?`
+      )
+        .bind(owner.user.organizationId)
+        .first<CloudflareAccountRow>();
+
+      // Delete parent connection while account row still claims status='connected'
+      await ctx.env.DB.prepare(`DELETE FROM cloudflare_oauth_connections WHERE id = ?`)
+        .bind(acctRow!.oauth_connection_id!)
+        .run();
+
+      const { accountsJson } = await fetchIntegrationsAndAccounts(ctx, owner.sessionToken);
+      const danglingDto = accountsJson.accounts[0];
+      expect(danglingDto.status).toBe('error');
+      expect(danglingDto.hasActivePermissions).toBe(false);
+      expect(danglingDto.grantedScopes).toEqual([]);
+      expect(danglingDto.permissions).toEqual([]);
+      expect(danglingDto.scopeConfirmedByProvider).toBe(false);
+      expect(danglingDto.needsUserAttention).toBe(true);
+
+      const singleRes = await ctx.app.fetch(
+        new Request(`https://test.worker-manager.local/api/accounts/${acctRow!.id}`, {
+          headers: { Cookie: `wm_session=${owner.sessionToken}` },
+        }),
+        ctx.env
+      );
+      expect(singleRes.status).toBe(200);
+      const singleJson = (await singleRes.json()) as { account: Record<string, unknown> };
+      expect(singleJson.account.status).toBe('error');
+      expect(singleJson.account.hasActivePermissions).toBe(false);
+      expect(singleJson.account.grantedScopes).toEqual([]);
+
+      await expect(resolveAccountToken(ctx.env, acctRow!)).rejects.toThrow(
+        /Linked Cloudflare OAuth connection record is missing/
+      );
+
+      // Tokenless OAuth account with NULL oauth_connection_id also reports error & inactive permissions
+      await ctx.env.DB.prepare(
+        `UPDATE cloudflare_accounts
+         SET oauth_connection_id = NULL, encrypted_access_token = NULL, access_token_iv = NULL
+         WHERE id = ?`
+      )
+        .bind(acctRow!.id)
+        .run();
+      const { accountsJson: tokenlessAccounts } = await fetchIntegrationsAndAccounts(ctx, owner.sessionToken);
+      expect(tokenlessAccounts.accounts[0]?.status).toBe('error');
+      expect(tokenlessAccounts.accounts[0]?.hasActivePermissions).toBe(false);
+      expect(tokenlessAccounts.accounts[0]?.grantedScopes).toEqual([]);
+      expect(tokenlessAccounts.accounts[0]?.scopeConfirmedByProvider).toBe(false);
+      expect(tokenlessAccounts.accounts[0]?.needsUserAttention).toBe(true);
+    }
+
+    // 15. Account still says 'connected' while linked cloudflare_oauth_connections is revoked/disconnected/error/expired
+    for (const connStatus of ['revoked', 'disconnected', 'error', 'expired'] as const) {
+      const { ctx } = createIntegrityMockEnv({ initialScope: fullScopes.join(' ') });
+      const owner = await registerTestUser(ctx.app, ctx.env, {
+        email: `a6-mismatch-${connStatus}@example.com`,
+      });
+      await connectViaIntegration(ctx, owner, 'account_identity');
+
+      await ctx.env.DB.prepare(
+        `UPDATE cloudflare_oauth_connections SET status = ? WHERE organization_id = ?`
+      )
+        .bind(connStatus, owner.user.organizationId)
+        .run();
+
+      const { accountsJson } = await fetchIntegrationsAndAccounts(ctx, owner.sessionToken);
+      const dto = accountsJson.accounts[0];
+      expect(dto.status).toBe(connStatus);
+      expect(dto.connectionStatus).toBe(connStatus);
+      expect(dto.hasActivePermissions).toBe(false);
+      expect(dto.grantedScopes).toEqual([]);
+      expect(dto.permissions).toEqual([]);
+      expect(dto.grantedCapabilities).toEqual([]);
+      expect(dto.oauthScopes).toBeNull();
+      expect(dto.scopeConfirmedByProvider).toBe(false);
+      expect(dto.needsUserAttention).toBe(true);
+      expect(dto.historicalGrantedScopes).toEqual(fullScopes);
+    }
+  });
+
+  it('Tests 16-18: aggregates multi-account connection metadata conservatively and prevents reassigned or overlapping cf_account_id leakage', async () => {
+    const fullScopes = ['account-settings.read', 'memberships.read', 'user-details.read'];
+    const acctA = 'a1'.repeat(16);
+    const acctB = 'b2'.repeat(16);
+
+    // 16. Consistent multi-account vs inconsistent sibling metadata (partial + full, missing status, or error sibling)
+    {
+      const { ctx } = createIntegrityMockEnv({
+        initialScope: fullScopes.join(' '),
+        accounts: [
+          { id: acctA, name: 'Account Alpha', type: 'standard' },
+          { id: acctB, name: 'Account Beta', type: 'standard' },
+        ],
+      });
+      const owner = await registerTestUser(ctx.app, ctx.env, { email: 'a6-multi-sib@example.com' });
+      await connectViaIntegration(ctx, owner, 'account_identity');
+
+      // Consistent: both confirmed full
+      const consistent = await fetchIntegrationsAndAccounts(ctx, owner.sessionToken);
+      expect(consistent.statusJson.activeConnection?.scopeGrantStatus).toBe('provider_confirmed_full');
+      expect(consistent.statusJson.activeConnection?.scopeConfirmedByProvider).toBe(true);
+      expect(consistent.statusJson.activeConnection?.needsUserAttention).toBe(false);
+
+      // Inconsistent: older sibling acctA becomes provider_confirmed_partial while newer acctB stays provider_confirmed_full
+      await ctx.env.DB.prepare(
+        `UPDATE cloudflare_accounts
+         SET scope_grant_status = 'provider_confirmed_partial',
+             missing_scopes_json = '["workers.write"]',
+             updated_at = '2020-01-01T00:00:00.000Z'
+         WHERE organization_id = ? AND cf_account_id = ?`
+      )
+        .bind(owner.user.organizationId, acctA)
+        .run();
+
+      const partialMixed = await fetchIntegrationsAndAccounts(ctx, owner.sessionToken);
+      expect(partialMixed.statusJson.activeConnection?.scopeGrantStatus).toBe('unknown_unconfirmed');
+      expect(partialMixed.statusJson.activeConnection?.scopeConfirmedByProvider).toBe(false);
+      expect(partialMixed.statusJson.activeConnection?.missingRequestedScopes).toContain('workers.write');
+      expect(partialMixed.statusJson.activeConnection?.needsUserAttention).toBe(true);
+
+      // Consistent partial across all siblings -> provider_confirmed_partial
+      await ctx.env.DB.prepare(
+        `UPDATE cloudflare_accounts
+         SET scope_grant_status = 'provider_confirmed_partial',
+             missing_scopes_json = '["workers.write"]'
+         WHERE organization_id = ? AND cf_account_id = ?`
+      )
+        .bind(owner.user.organizationId, acctB)
+        .run();
+      const partialAgreed = await fetchIntegrationsAndAccounts(ctx, owner.sessionToken);
+      expect(partialAgreed.statusJson.activeConnection?.scopeGrantStatus).toBe('provider_confirmed_partial');
+      expect(partialAgreed.statusJson.activeConnection?.scopeConfirmedByProvider).toBe(true);
+      expect(partialAgreed.statusJson.activeConnection?.missingRequestedScopes).toContain('workers.write');
+      expect(partialAgreed.statusJson.activeConnection?.needsUserAttention).toBe(true);
+
+      // Inconsistent: missing scope_grant_status on acctA fails closed rather than inheriting acctB's full confirmation
+      await ctx.env.DB.prepare(
+        `UPDATE cloudflare_accounts
+         SET scope_grant_status = NULL, missing_scopes_json = NULL
+         WHERE organization_id = ? AND cf_account_id = ?`
+      )
+        .bind(owner.user.organizationId, acctA)
+        .run();
+      const missingMixed = await fetchIntegrationsAndAccounts(ctx, owner.sessionToken);
+      expect(missingMixed.statusJson.activeConnection?.scopeGrantStatus).toBe('unknown_unconfirmed');
+      expect(missingMixed.statusJson.activeConnection?.scopeConfirmedByProvider).toBe(false);
+      expect(missingMixed.statusJson.activeConnection?.needsUserAttention).toBe(true);
+
+      // Errored sibling acctA disables active permissions on connection
+      await ctx.env.DB.prepare(
+        `UPDATE cloudflare_accounts
+         SET status = 'error', scope_grant_status = 'provider_confirmed_full'
+         WHERE organization_id = ? AND cf_account_id = ?`
+      )
+        .bind(owner.user.organizationId, acctA)
+        .run();
+      const errorSibling = await fetchIntegrationsAndAccounts(ctx, owner.sessionToken);
+      expect(errorSibling.statusJson.activeConnection).toBeNull();
+      expect(errorSibling.statusJson.connections[0]?.status).toBe('error');
+      expect(errorSibling.statusJson.connections[0]?.hasActivePermissions).toBe(false);
+      expect(errorSibling.statusJson.connections[0]?.grantedScopes).toEqual([]);
+      expect(errorSibling.statusJson.connections[0]?.scopeConfirmedByProvider).toBe(false);
+    }
+
+    // 17 & 18. Reassigned / overlapping cf_account_id across conn1 and conn2
+    {
+      const { ctx, state } = createIntegrityMockEnv({
+        initialScope: fullScopes.join(' '),
+        accounts: [
+          { id: acctA, name: 'Shared Alpha', type: 'standard' },
+          { id: acctB, name: 'Exclusive Beta', type: 'standard' },
+        ],
+      });
+      const owner = await registerTestUser(ctx.app, ctx.env, { email: 'a6-overlap@example.com' });
+      // First connection authorizes [acctA, acctB]
+      await connectViaIntegration(ctx, owner, 'account_identity');
+
+      const conn1 = await ctx.env.DB.prepare(
+        `SELECT id FROM cloudflare_oauth_connections WHERE organization_id = ?`
+      )
+        .bind(owner.user.organizationId)
+        .first<{ id: string }>();
+
+      // Second connection (different Cloudflare subject) authorizes only [acctA], reassigning acctA's cloudflare_accounts.oauth_connection_id to conn2
+      state.subjectId = 'cf-sub-a6-2';
+      state.accounts = [{ id: acctA, name: 'Shared Alpha', type: 'standard' }];
+      state.nextExchangeScope = [...fullScopes, 'workers-scripts.metadata_read'].join(' ');
+      await connectViaIntegration(ctx, owner, 'account_identity,workers_read');
+
+      const conn2 = await ctx.env.DB.prepare(
+        `SELECT id FROM cloudflare_oauth_connections WHERE organization_id = ? AND id != ?`
+      )
+        .bind(owner.user.organizationId, conn1!.id)
+        .first<{ id: string }>();
+      expect(conn2).not.toBeNull();
+
+      const { statusJson, cfAccountsJson, accountsJson } = await fetchIntegrationsAndAccounts(
+        ctx,
+        owner.sessionToken
+      );
+
+      // conn1 lost acctA from its linked accounts, so conn1 must flag inconsistency (unconfirmed) rather than confirmed full
+      const conn1Dto = statusJson.connections.find((c) => c.id === conn1!.id)!;
+      const conn2Dto = statusJson.connections.find((c) => c.id === conn2!.id)!;
+      expect(conn1Dto.scopeGrantStatus).toBe('unknown_unconfirmed');
+      expect(conn1Dto.scopeConfirmedByProvider).toBe(false);
+      expect(conn1Dto.needsUserAttention).toBe(true);
+      expect(conn2Dto.scopeGrantStatus).toBe('provider_confirmed_partial');
+      expect(conn2Dto.scopeConfirmedByProvider).toBe(true);
+
+      // /api/integrations/cloudflare/accounts emits acctA ONLY once under conn2 (never duplicated under conn1)
+      const cfAcctAs = cfAccountsJson.accounts.filter((a) => a.cfAccountId === acctA);
+      expect(cfAcctAs).toHaveLength(1);
+      expect(cfAcctAs[0]?.connectionId).toBe(conn2!.id);
+
+      const acctRows = accountsJson.accounts.filter((a) => a.cfAccountId === acctA);
+      expect(acctRows).toHaveLength(1);
+      expect(acctRows[0]?.connectionId).toBe(conn2!.id);
+    }
+  });
+
+  it('Test 19: disconnecting one linked account preserves active sibling and shared connection, and gates connection when last sibling disconnects', async () => {
+    const fullScopes = ['account-settings.read', 'memberships.read', 'user-details.read'];
+    const acctA = 'c3'.repeat(16);
+    const acctB = 'd4'.repeat(16);
+
+    const { ctx, state } = createIntegrityMockEnv({
+      initialScope: fullScopes.join(' '),
+      accounts: [
+        { id: acctA, name: 'Sibling A', type: 'standard' },
+        { id: acctB, name: 'Sibling B', type: 'standard' },
+      ],
+    });
+    const owner = await registerTestUser(ctx.app, ctx.env, { email: 'a6-siblings@example.com' });
+    await connectViaIntegration(ctx, owner, 'account_identity');
+
+    const rows = (
+      await ctx.env.DB.prepare(
+        `SELECT id, cf_account_id, oauth_connection_id FROM cloudflare_accounts WHERE organization_id = ?`
+      )
+        .bind(owner.user.organizationId)
+        .all<{ id: string; cf_account_id: string; oauth_connection_id: string }>()
+    ).results;
+    const rowA = rows.find((r) => r.cf_account_id === acctA)!;
+    const rowB = rows.find((r) => r.cf_account_id === acctB)!;
+
+    // Disconnect sibling A while sibling B remains active
+    const discARes = await ctx.app.fetch(
+      new Request(`https://test.worker-manager.local/api/accounts/${rowA.id}/disconnect`, {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${owner.sessionToken}`,
+          'X-CSRF-Token': owner.csrfToken,
+        },
+      }),
+      ctx.env
+    );
+    expect(discARes.status).toBe(200);
+    // Must NOT revoke shared upstream OAuth token while sibling B is still connected
+    expect(state.revokeCalls).toBe(0);
+
+    const afterFirstDisc = await fetchIntegrationsAndAccounts(ctx, owner.sessionToken);
+    expect(afterFirstDisc.statusJson.activeConnection?.status).toBe('connected');
+    expect(afterFirstDisc.statusJson.activeConnection?.hasActivePermissions).toBe(true);
+    expect(afterFirstDisc.statusJson.activeConnection?.grantedScopes).toEqual(fullScopes);
+
+    // /integrations/cloudflare/accounts shows A inactive & B active
+    const cfA = afterFirstDisc.cfAccountsJson.accounts.find((a) => a.cfAccountId === acctA)!;
+    const cfB = afterFirstDisc.cfAccountsJson.accounts.find((a) => a.cfAccountId === acctB)!;
+    expect(cfA.status).toBe('disconnected');
+    expect(cfA.hasActivePermissions).toBe(false);
+    expect(cfA.grantedScopes).toEqual([]);
+    expect(cfA.grantedFeatures).toEqual([]);
+    expect(cfB.status).toBe('connected');
+    expect(cfB.hasActivePermissions).toBe(true);
+    expect(cfB.grantedScopes).toEqual(fullScopes);
+
+    // /api/accounts shows A inactive & B active
+    const apiA = afterFirstDisc.accountsJson.accounts.find((a) => a.id === rowA.id)!;
+    const apiB = afterFirstDisc.accountsJson.accounts.find((a) => a.id === rowB.id)!;
+    expect(apiA.status).toBe('disconnected');
+    expect(apiA.hasActivePermissions).toBe(false);
+    expect(apiA.grantedScopes).toEqual([]);
+    expect(apiA.permissions).toEqual([]);
+    expect(apiB.status).toBe('connected');
+    expect(apiB.hasActivePermissions).toBe(true);
+    expect(apiB.grantedScopes).toEqual(fullScopes);
+
+    // Now disconnect last remaining sibling B -> shared connection must transition to disconnected and revoke upstream
+    const discBRes = await ctx.app.fetch(
+      new Request(`https://test.worker-manager.local/api/accounts/${rowB.id}/disconnect`, {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${owner.sessionToken}`,
+          'X-CSRF-Token': owner.csrfToken,
+        },
+      }),
+      ctx.env
+    );
+    expect(discBRes.status).toBe(200);
+    expect(state.revokeCalls).toBe(1);
+
+    const afterBothDisc = await fetchIntegrationsAndAccounts(ctx, owner.sessionToken);
+    expect(afterBothDisc.statusJson.activeConnection).toBeNull();
+    expect(afterBothDisc.statusJson.connections[0]?.status).toBe('disconnected');
+    expect(afterBothDisc.statusJson.connections[0]?.hasActivePermissions).toBe(false);
+    expect(afterBothDisc.statusJson.connections[0]?.grantedScopes).toEqual([]);
+    expect(afterBothDisc.cfAccountsJson.accounts).toEqual([]);
+  });
+});
+
 

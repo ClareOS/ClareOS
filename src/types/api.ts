@@ -156,15 +156,30 @@ export interface CloudflareAccount {
   tokenExpiresAt: string | null;
   oauthScopes: string | null;
   oauthSubjectEmail: string | null;
+  connectionId?: string | null;
+  connectionStatus?: string | null;
+  hasActivePermissions?: boolean;
   requestedScopes?: string[];
   grantedScopes?: string[];
+  historicalGrantedScopes?: string[];
+  historicalOauthScopes?: string | null;
   missingScopes?: string[];
   missingRequestedScopes?: string[];
   scopeGrantStatus?: string | null;
-  scopeResponseProvenance?: 'provider_explicit' | 'omitted_inferred' | 'explicit_empty' | 'provider_invalid';
+  historicalScopeGrantStatus?: string | null;
+  scopeResponseProvenance?:
+    | 'provider_explicit'
+    | 'omitted_inferred'
+    | 'explicit_empty'
+    | 'provider_invalid'
+    | 'unknown';
   scopeConfirmedByProvider?: boolean;
   needsUserAttention?: boolean;
+  requestedCapabilities?: string[];
+  grantedCapabilities?: string[];
+  historicalGrantedCapabilities?: string[];
   permissions: string[];
+  historicalPermissions?: string[];
   lastVerifiedAt: string | null;
   lastSyncedAt: string | null;
   syncStatus: string | null;
@@ -213,24 +228,30 @@ export interface CloudflareOAuthConnection {
   subjectId: string | null;
   subjectEmail: string | null;
   subjectName: string | null;
+  hasActivePermissions?: boolean;
   requestedScopes: string[];
   grantedScopes: string[];
+  historicalGrantedScopes?: string[];
   missingRequestedScopes: string[];
   scopeGrantStatus:
     | 'provider_confirmed_full'
     | 'provider_confirmed_partial'
     | 'omitted_identical_inferred'
     | 'explicit_empty_unconfirmed'
-    | 'invalid_provider_scope';
+    | 'invalid_provider_scope'
+    | 'unknown_unconfirmed';
+  historicalScopeGrantStatus?: string | null;
   scopeResponseProvenance:
     | 'provider_explicit'
     | 'omitted_inferred'
     | 'explicit_empty'
-    | 'provider_invalid';
+    | 'provider_invalid'
+    | 'unknown';
   scopeConfirmedByProvider: boolean;
   needsUserAttention: boolean;
   requestedFeatures: string[];
   grantedFeatures: CloudflareOAuthFeatureId[];
+  historicalGrantedFeatures?: CloudflareOAuthFeatureId[];
   missingFeatures: CloudflareOAuthMissingFeature[];
   authorizedAccountIds: string[];
   authorizedAccounts: Array<{ id: string; name: string; type: string | null }>;

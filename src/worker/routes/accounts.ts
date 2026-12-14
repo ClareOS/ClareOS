@@ -59,6 +59,8 @@ import {
 import {
   resolveAccountToken,
   sanitizeAccountForClient,
+  sanitizeAccountsForClient,
+  sanitizeSingleAccountForClient,
   type CloudflareAccountRow,
 } from '../services/credentials';
 import { syncAccountInventory } from '../services/inventory';
@@ -375,8 +377,10 @@ accountRoutes.get('/api/accounts', authMiddleware(), requirePermission('accounts
     .bind(...params, pageSize, offset)
     .all<CloudflareAccountRow>();
 
+  const sanitizedAccounts = await sanitizeAccountsForClient(c.env.DB, auth.organizationId, rows.results);
+
   return c.json({
-    accounts: rows.results.map(sanitizeAccountForClient),
+    accounts: sanitizedAccounts,
     pagination: {
       page,
       pageSize,
@@ -394,7 +398,7 @@ accountRoutes.get('/api/accounts/health', authMiddleware(), requirePermission('a
     .bind(auth.organizationId)
     .all<CloudflareAccountRow>();
 
-  const sanitized = rows.results.map(sanitizeAccountForClient);
+  const sanitized = await sanitizeAccountsForClient(c.env.DB, auth.organizationId, rows.results);
   const nowMs = Date.now();
   const staleThresholdMs = 24 * 60 * 60 * 1000;
 
@@ -402,7 +406,7 @@ accountRoutes.get('/api/accounts/health', authMiddleware(), requirePermission('a
     total: sanitized.length,
     connected: sanitized.filter((a) => a.status === 'connected').length,
     error: sanitized.filter((a) => a.status === 'error' || a.status === 'disconnected').length,
-    expired: sanitized.filter((a) => a.tokenHealth === 'expired').length,
+    expired: sanitized.filter((a) => a.tokenHealth === 'expired' || a.status === 'expired').length,
     expiringSoon: sanitized.filter((a) => a.tokenHealth === 'expiring_soon').length,
     staleSync: sanitized.filter((a) => !a.lastSyncedAt || nowMs - new Date(a.lastSyncedAt).getTime() > staleThresholdMs).length,
     defaultAccountId: sanitized.find((a) => a.isDefault)?.id ?? sanitized[0]?.id ?? null,
@@ -567,7 +571,7 @@ accountRoutes.post('/api/accounts/token', authMiddleware(), requireVerifiedEmail
     details: { cfAccountId, permissions: verification.permissions },
   });
 
-  return c.json({ account: updatedRow ? sanitizeAccountForClient(updatedRow) : null }, 201);
+  return c.json({ account: updatedRow ? await sanitizeSingleAccountForClient(c.env.DB, updatedRow) : null }, 201);
 });
 
 accountRoutes.post('/api/accounts/bulk-import', authMiddleware(), requireVerifiedEmail('sensitive'), requirePermission('accounts.write'), async (c) => {
@@ -2413,14 +2417,16 @@ accountRoutes.post('/api/accounts/oauth/confirm', authMiddleware(), requireVerif
     knownSecrets: [accessToken].filter(Boolean),
   });
 
+  const sanitizedUpserted = await sanitizeAccountsForClient(c.env.DB, auth.organizationId, upsertedRows);
+
   return c.json(
     {
       connectedCount: upsertedRows.length,
       scopeDiscrepancy: lastScopeResolution?.needsUserAttention
         ? buildScopeDiscrepancySummary(lastScopeResolution)
         : null,
-      accounts: upsertedRows.map((r) => ({
-        ...sanitizeAccountForClient(r),
+      accounts: upsertedRows.map((r, idx) => ({
+        ...sanitizedUpserted[idx],
         cf_account_id: r.cf_account_id,
         permission_probe_json: r.permission_probe_json ?? null,
       })),
@@ -2441,7 +2447,7 @@ accountRoutes.get('/api/accounts/:id', authMiddleware(), requirePermission('acco
   if (!row) {
     return c.json({ error: 'Cloudflare account not found' }, 404);
   }
-  return c.json({ account: sanitizeAccountForClient(row) });
+  return c.json({ account: await sanitizeSingleAccountForClient(c.env.DB, row) });
 });
 
 accountRoutes.post('/api/accounts/:id/test', authMiddleware(), requireVerifiedEmail('sensitive'), requirePermission('accounts.write'), async (c) => {
@@ -2482,7 +2488,7 @@ accountRoutes.post('/api/accounts/:id/test', authMiddleware(), requireVerifiedEm
     return c.json({
       success: true,
       permissions: verification.permissions,
-      account: updated ? sanitizeAccountForClient(updated) : null,
+      account: updated ? await sanitizeSingleAccountForClient(c.env.DB, updated) : null,
     });
   } catch (err) {
     const msg = redactSecrets(err instanceof Error ? err.message : 'Verification failed');
@@ -2578,7 +2584,7 @@ accountRoutes.post('/api/accounts/:id/quick-connect', authMiddleware(), requireV
       redirectUri: flow.redirectUri,
       scopes: flow.scopes,
       message: 'Authorize in the Cloudflare OAuth window to refresh access for this account.',
-      account: sanitizeAccountForClient(row),
+      account: await sanitizeSingleAccountForClient(c.env.DB, row),
     });
   }
 
@@ -2637,7 +2643,7 @@ accountRoutes.post('/api/accounts/:id/quick-connect', authMiddleware(), requireV
         oauthConfigured,
         permissions: verification.permissions,
         message: 'API token verified and rotated via Quick Connect.',
-        account: updated ? sanitizeAccountForClient(updated) : null,
+        account: updated ? await sanitizeSingleAccountForClient(c.env.DB, updated) : null,
       });
     } catch (err) {
       const msg = redactSecrets(err instanceof Error ? err.message : 'Token verification failed');
@@ -2858,7 +2864,7 @@ accountRoutes.post('/api/accounts/:id/quick-connect', authMiddleware(), requireV
               scopeDiscrepancy: buildScopeDiscrepancySummary(scopeResolution),
               message:
                 'Cloudflare returned an unconfirmed or invalid permission scope on refresh. Re-authorize your Cloudflare connection to restore access.',
-              account: failedAccount ? sanitizeAccountForClient(failedAccount) : null,
+              account: failedAccount ? await sanitizeSingleAccountForClient(c.env.DB, failedAccount) : null,
             },
             422
           );
@@ -3055,7 +3061,7 @@ accountRoutes.post('/api/accounts/:id/quick-connect', authMiddleware(), requireV
             scopeDiscrepancy: scopeResolution.needsUserAttention
               ? buildScopeDiscrepancySummary(scopeResolution)
               : null,
-            account: updated ? sanitizeAccountForClient(updated) : null,
+            account: updated ? await sanitizeSingleAccountForClient(c.env.DB, updated) : null,
           });
         }
       }
@@ -3082,7 +3088,9 @@ accountRoutes.post('/api/accounts/:id/quick-connect', authMiddleware(), requireV
           redirectUri: flow.redirectUri,
           scopes: flow.scopes,
           message: 'OAuth refresh unavailable or expired. Re-authorize with Cloudflare.',
-          account: updated ? sanitizeAccountForClient(updated) : sanitizeAccountForClient(row),
+          account: updated
+            ? await sanitizeSingleAccountForClient(c.env.DB, updated)
+            : await sanitizeSingleAccountForClient(c.env.DB, row),
         });
       }
     }
@@ -3095,7 +3103,9 @@ accountRoutes.post('/api/accounts/:id/quick-connect', authMiddleware(), requireV
       success: false,
       oauthConfigured: false,
       message: 'Cloudflare OAuth client credentials are not configured on the server. Paste a scoped API token to reconnect this account.',
-      account: updated ? sanitizeAccountForClient(updated) : sanitizeAccountForClient(row),
+      account: updated
+        ? await sanitizeSingleAccountForClient(c.env.DB, updated)
+        : await sanitizeSingleAccountForClient(c.env.DB, row),
     });
   }
 
@@ -3136,7 +3146,7 @@ accountRoutes.post('/api/accounts/:id/quick-connect', authMiddleware(), requireV
       oauthConfigured,
       permissions: verification.permissions,
       message: 'Existing API token verified successfully.',
-      account: updated ? sanitizeAccountForClient(updated) : null,
+      account: updated ? await sanitizeSingleAccountForClient(c.env.DB, updated) : null,
     });
   } catch (err) {
     const msg = redactSecrets(err instanceof Error ? err.message : 'Verification failed');
@@ -3167,7 +3177,9 @@ accountRoutes.post('/api/accounts/:id/quick-connect', authMiddleware(), requireV
       error: msg,
       oauthConfigured,
       message: 'Stored API token failed verification. Provide a replacement API token or switch to Cloudflare OAuth.',
-      account: updated ? sanitizeAccountForClient(updated) : sanitizeAccountForClient(row),
+      account: updated
+        ? await sanitizeSingleAccountForClient(c.env.DB, updated)
+        : await sanitizeSingleAccountForClient(c.env.DB, row),
     });
   }
 });
@@ -3308,7 +3320,7 @@ accountRoutes.patch('/api/accounts/:id', authMiddleware(), requireVerifiedEmail(
     .bind(row.id)
     .first<CloudflareAccountRow>();
 
-  return c.json({ account: updated ? sanitizeAccountForClient(updated) : null });
+  return c.json({ account: updated ? await sanitizeSingleAccountForClient(c.env.DB, updated) : null });
 });
 
 accountRoutes.post('/api/accounts/:id/permissions/recheck', authMiddleware(), requireVerifiedEmail('sensitive'), requirePermission('accounts.write'), async (c) => {
@@ -3392,7 +3404,7 @@ accountRoutes.post('/api/accounts/:id/permissions/recheck', authMiddleware(), re
 
   return c.json({
     permissionProbe: probe,
-    account: updated ? sanitizeAccountForClient(updated) : null,
+    account: updated ? await sanitizeSingleAccountForClient(c.env.DB, updated) : null,
   });
 });
 
@@ -3415,6 +3427,17 @@ accountRoutes.post('/api/accounts/:id/disconnect', authMiddleware(), requireVeri
   let upstreamConfirmed = false;
   let upstreamRevokedAt: string | null = null;
   let upstreamError: string | null = null;
+
+  let activeSiblingCount = 0;
+  if (row.oauth_connection_id) {
+    const sibRow = await c.env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM cloudflare_accounts
+       WHERE organization_id = ? AND oauth_connection_id = ? AND id != ? AND status != 'disconnected'`
+    )
+      .bind(auth.organizationId, row.oauth_connection_id, row.id)
+      .first<{ cnt: number }>();
+    activeSiblingCount = Number(sibRow?.cnt ?? 0);
+  }
 
   if (row.connection_origin === 'broker') {
     let tokenToRevoke: string | null = null;
@@ -3451,69 +3474,77 @@ accountRoutes.post('/api/accounts/:id/disconnect', authMiddleware(), requireVeri
       }
     }
   } else if (row.auth_type === 'oauth') {
-    const clientId = c.env.CLOUDFLARE_OAUTH_CLIENT_ID || process.env.CLOUDFLARE_OAUTH_CLIENT_ID;
-    const clientSecret = c.env.CLOUDFLARE_OAUTH_CLIENT_SECRET || process.env.CLOUDFLARE_OAUTH_CLIENT_SECRET || undefined;
-    if (clientId) {
-      let tokenToRevoke: string | null = null;
-      if (row.encrypted_access_token && row.access_token_iv) {
-        tokenToRevoke = await decryptSecretWithEnv(row.encrypted_access_token, row.access_token_iv, c.env).catch(() => null);
-      } else if (row.encrypted_refresh_token && row.refresh_token_iv) {
-        tokenToRevoke = await decryptSecretWithEnv(row.encrypted_refresh_token, row.refresh_token_iv, c.env).catch(() => null);
-      }
-      if (tokenToRevoke) {
-        try {
-          const cf = new CloudflareApiClient({ fetchFn: c.env.fetchImpl });
-          await cf.revokeOAuthToken({ clientId, clientSecret, token: tokenToRevoke });
-          upstreamStatus = 'upstream_confirmed';
-          upstreamConfirmed = true;
-          upstreamRevokedAt = now;
-        } catch (err) {
-          upstreamStatus = 'upstream_failed';
-          upstreamError = redactSecrets(err instanceof Error ? err.message : 'OAuth revocation failed');
+    if (activeSiblingCount > 0) {
+      upstreamStatus = 'skipped_shared_connection';
+    } else {
+      const clientId = c.env.CLOUDFLARE_OAUTH_CLIENT_ID || process.env.CLOUDFLARE_OAUTH_CLIENT_ID;
+      const clientSecret = c.env.CLOUDFLARE_OAUTH_CLIENT_SECRET || process.env.CLOUDFLARE_OAUTH_CLIENT_SECRET || undefined;
+      if (clientId) {
+        let tokenToRevoke: string | null = null;
+        if (row.encrypted_access_token && row.access_token_iv) {
+          tokenToRevoke = await decryptSecretWithEnv(row.encrypted_access_token, row.access_token_iv, c.env).catch(() => null);
+        } else if (row.encrypted_refresh_token && row.refresh_token_iv) {
+          tokenToRevoke = await decryptSecretWithEnv(row.encrypted_refresh_token, row.refresh_token_iv, c.env).catch(() => null);
+        }
+        if (tokenToRevoke) {
+          try {
+            const cf = new CloudflareApiClient({ fetchFn: c.env.fetchImpl });
+            await cf.revokeOAuthToken({ clientId, clientSecret, token: tokenToRevoke });
+            upstreamStatus = 'upstream_confirmed';
+            upstreamConfirmed = true;
+            upstreamRevokedAt = now;
+          } catch (err) {
+            upstreamStatus = 'upstream_failed';
+            upstreamError = redactSecrets(err instanceof Error ? err.message : 'OAuth revocation failed');
+          }
         }
       }
     }
   }
 
-  await c.env.DB.prepare(
-    `UPDATE cloudflare_accounts SET
-      status = 'disconnected',
-      status_message = 'Disconnected by user',
-      encrypted_api_token = NULL,
-      api_token_iv = NULL,
-      encrypted_access_token = NULL,
-      access_token_iv = NULL,
-      encrypted_refresh_token = NULL,
-      refresh_token_iv = NULL,
-      token_expires_at = NULL,
-      upstream_revocation_status = ?,
-      upstream_revoked_at = ?,
-      upstream_revocation_error = ?,
-      updated_at = ?
-    WHERE id = ? AND organization_id = ?`
-  )
-    .bind(upstreamStatus, upstreamRevokedAt, upstreamError, now, row.id, auth.organizationId)
-    .run();
-
-  if (row.oauth_connection_id) {
-    await c.env.DB.prepare(
-      `UPDATE cloudflare_oauth_connections SET
+  const disconnectBatch: D1PreparedStatementLike[] = [
+    c.env.DB.prepare(
+      `UPDATE cloudflare_accounts SET
         status = 'disconnected',
         status_message = 'Disconnected by user',
+        encrypted_api_token = NULL,
+        api_token_iv = NULL,
         encrypted_access_token = NULL,
         access_token_iv = NULL,
         encrypted_refresh_token = NULL,
         refresh_token_iv = NULL,
+        token_expires_at = NULL,
+        authorized_features_json = '[]',
+        granted_capabilities_json = '[]',
+        permissions_json = '[]',
         upstream_revocation_status = ?,
         upstream_revoked_at = ?,
         upstream_revocation_error = ?,
         updated_at = ?
       WHERE id = ? AND organization_id = ?`
-    )
-      .bind(upstreamStatus, upstreamRevokedAt, upstreamError, now, row.oauth_connection_id, auth.organizationId)
-      .run()
-      .catch(() => undefined);
+    ).bind(upstreamStatus, upstreamRevokedAt, upstreamError, now, row.id, auth.organizationId),
+  ];
+
+  if (row.oauth_connection_id && activeSiblingCount === 0) {
+    disconnectBatch.push(
+      c.env.DB.prepare(
+        `UPDATE cloudflare_oauth_connections SET
+          status = 'disconnected',
+          status_message = 'Disconnected by user',
+          encrypted_access_token = NULL,
+          access_token_iv = NULL,
+          encrypted_refresh_token = NULL,
+          refresh_token_iv = NULL,
+          token_expires_at = NULL,
+          revoked_at = COALESCE(revoked_at, ?),
+          disconnected_at = COALESCE(disconnected_at, ?),
+          updated_at = ?
+        WHERE id = ? AND organization_id = ?`
+      ).bind(upstreamRevokedAt, now, now, row.oauth_connection_id, auth.organizationId)
+    );
   }
+
+  await c.env.DB.batch(disconnectBatch);
 
   const updated = await c.env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
     .bind(row.id)
@@ -3527,11 +3558,11 @@ accountRoutes.post('/api/accounts/:id/disconnect', authMiddleware(), requireVeri
     resourceId: row.id,
     status: 'success',
     ipAddress: getClientIp(c),
-    details: { cfAccountId: row.cf_account_id, upstreamStatus, upstreamConfirmed },
+    details: { cfAccountId: row.cf_account_id, upstreamStatus, upstreamConfirmed, activeSiblingCount },
   });
 
   return c.json({
-    account: updated ? sanitizeAccountForClient(updated) : null,
+    account: updated ? await sanitizeSingleAccountForClient(c.env.DB, updated) : null,
     revocation: {
       upstreamStatus,
       upstreamConfirmed,

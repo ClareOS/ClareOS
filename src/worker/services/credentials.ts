@@ -573,12 +573,20 @@ export async function resolveAccountToken(
 
   if (account.oauth_connection_id) {
     const conn = await env.DB.prepare(
-      `SELECT status FROM cloudflare_oauth_connections WHERE id = ? AND organization_id = ?`
+      `SELECT status, authorized_account_ids_json, token_expires_at
+       FROM cloudflare_oauth_connections WHERE id = ? AND organization_id = ?`
     )
       .bind(account.oauth_connection_id, account.organization_id)
-      .first<{ status: string }>()
+      .first<{
+        status: string;
+        authorized_account_ids_json: string | null;
+        token_expires_at: string | null;
+      }>()
       .catch(() => null);
-    if (conn && (conn.status === 'revoked' || conn.status === 'disconnected' || conn.status === 'error')) {
+    if (!conn) {
+      throw new Error('Linked Cloudflare OAuth connection record is missing. Reauthorization required.');
+    }
+    if (conn.status === 'revoked' || conn.status === 'disconnected' || conn.status === 'error') {
       throw new Error(`Cloudflare OAuth connection is ${conn.status}. Reauthorization required.`);
     }
   }
@@ -609,42 +617,83 @@ export async function resolveAccountToken(
   return refreshPromise;
 }
 
+export interface LinkedOAuthConnectionMeta {
+  id: string;
+  status: string;
+  token_expires_at: string | null;
+  authorized_account_ids_json: string | null;
+  granted_scopes_json: string | null;
+  requested_scopes_json: string | null;
+}
+
+export async function fetchLinkedOAuthConnectionsMap(
+  db: WorkerEnv['DB'],
+  organizationId: string,
+  rows: readonly Pick<CloudflareAccountRow, 'oauth_connection_id'>[]
+): Promise<Map<string, LinkedOAuthConnectionMeta>> {
+  const result = new Map<string, LinkedOAuthConnectionMeta>();
+  const connIds = Array.from(
+    new Set(
+      rows
+        .map((r) => r.oauth_connection_id)
+        .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+    )
+  );
+  if (connIds.length === 0) return result;
+  const placeholders = connIds.map(() => '?').join(', ');
+  const fetched = await db
+    .prepare(
+      `SELECT id, status, token_expires_at, authorized_account_ids_json, granted_scopes_json, requested_scopes_json
+       FROM cloudflare_oauth_connections
+       WHERE organization_id = ? AND id IN (${placeholders})`
+    )
+    .bind(organizationId, ...connIds)
+    .all<LinkedOAuthConnectionMeta>();
+
+  for (const row of fetched.results) {
+    result.set(row.id, row);
+  }
+  return result;
+}
+
+export async function sanitizeAccountsForClient(
+  db: WorkerEnv['DB'],
+  organizationId: string,
+  rows: readonly CloudflareAccountRow[]
+) {
+  const connIdsPresent = rows.some(
+    (r) => typeof r.oauth_connection_id === 'string' && r.oauth_connection_id.trim().length > 0
+  );
+  if (!connIdsPresent) {
+    return rows.map((r) => sanitizeAccountForClient(r));
+  }
+  const connMap = await fetchLinkedOAuthConnectionsMap(db, organizationId, rows);
+  return rows.map((r) =>
+    sanitizeAccountForClient(r, {
+      linkedConnection: r.oauth_connection_id ? (connMap.get(r.oauth_connection_id) ?? null) : null,
+      connectionLookupPerformed: Boolean(r.oauth_connection_id),
+    })
+  );
+}
+
+export async function sanitizeSingleAccountForClient(
+  db: WorkerEnv['DB'],
+  row: CloudflareAccountRow
+) {
+  const [sanitized] = await sanitizeAccountsForClient(db, row.organization_id, [row]);
+  return sanitized;
+}
+
 /**
  * Strips any encrypted credential columns before returning account records to the browser.
  */
-export function sanitizeAccountForClient(row: CloudflareAccountRow) {
-  let labels: string[] = [];
-  try {
-    labels = row.labels_json ? (JSON.parse(row.labels_json) as string[]) : [];
-    if (!Array.isArray(labels)) labels = [];
-  } catch {
-    labels = [];
+export function sanitizeAccountForClient(
+  row: CloudflareAccountRow,
+  options?: {
+    linkedConnection?: LinkedOAuthConnectionMeta | null;
+    connectionLookupPerformed?: boolean;
   }
-
-  let permissions: string[] = [];
-  try {
-    permissions = row.permissions_json ? (JSON.parse(row.permissions_json) as string[]) : [];
-    if (!Array.isArray(permissions)) permissions = [];
-  } catch {
-    permissions = [];
-  }
-
-  let tokenHealth: 'healthy' | 'expiring_soon' | 'expired' | 'error' | 'unknown' = 'unknown';
-  if (row.status === 'expired') {
-    tokenHealth = 'expired';
-  } else if (row.status === 'error' || row.status === 'disconnected') {
-    tokenHealth = 'error';
-  } else if (row.status === 'connected') {
-    if (row.token_expires_at) {
-      const msLeft = new Date(row.token_expires_at).getTime() - Date.now();
-      if (msLeft <= 0) tokenHealth = 'expired';
-      else if (msLeft < 24 * 60 * 60 * 1000) tokenHealth = 'expiring_soon';
-      else tokenHealth = 'healthy';
-    } else {
-      tokenHealth = 'healthy';
-    }
-  }
-
+) {
   const parseStringArray = (raw?: string | null): string[] => {
     if (!raw) return [];
     try {
@@ -655,6 +704,22 @@ export function sanitizeAccountForClient(row: CloudflareAccountRow) {
     }
   };
 
+  let labels: string[] = [];
+  try {
+    labels = row.labels_json ? (JSON.parse(row.labels_json) as string[]) : [];
+    if (!Array.isArray(labels)) labels = [];
+  } catch {
+    labels = [];
+  }
+
+  let storedPermissions: string[] = [];
+  try {
+    storedPermissions = row.permissions_json ? (JSON.parse(row.permissions_json) as string[]) : [];
+    if (!Array.isArray(storedPermissions)) storedPermissions = [];
+  } catch {
+    storedPermissions = [];
+  }
+
   let permissionProbe: unknown = null;
   if (row.permission_probe_json) {
     try {
@@ -664,26 +729,149 @@ export function sanitizeAccountForClient(row: CloudflareAccountRow) {
     }
   }
 
+  const isOAuth = row.auth_type === 'oauth';
+  const isDirectOAuth = isOAuth && row.connection_origin !== 'broker';
+  const hasLinkedConnectionRef =
+    typeof row.oauth_connection_id === 'string' && row.oauth_connection_id.trim().length > 0;
+  const linkedConn = options?.linkedConnection ?? null;
+  const linkedConnectionMissing = Boolean(
+    hasLinkedConnectionRef && options?.connectionLookupPerformed && !linkedConn
+  );
+  const linkedConnExpired = Boolean(
+    linkedConn &&
+      (linkedConn.status === 'expired' ||
+        (linkedConn.status === 'connected' &&
+          linkedConn.token_expires_at &&
+          new Date(linkedConn.token_expires_at).getTime() <= Date.now()))
+  );
+  const linkedConnInactive = Boolean(
+    linkedConn &&
+      (linkedConn.status === 'disconnected' ||
+        linkedConn.status === 'revoked' ||
+        linkedConn.status === 'error' ||
+        linkedConnExpired)
+  );
+  const linkedConnAuthorizedIds = linkedConn
+    ? parseStringArray(linkedConn.authorized_account_ids_json).map((x) => x.toLowerCase())
+    : [];
+  const linkedConnDoesNotAuthorizeAccount = Boolean(
+    linkedConn &&
+      linkedConn.status === 'connected' &&
+      !linkedConnAuthorizedIds.includes(row.cf_account_id.toLowerCase())
+  );
+
+  const rowTokenExpired = Boolean(
+    row.status === 'expired' ||
+      (row.status === 'connected' &&
+        row.token_expires_at &&
+        new Date(row.token_expires_at).getTime() <= Date.now())
+  );
+  const missingOAuthAccessToken = Boolean(
+    isDirectOAuth &&
+      row.status === 'connected' &&
+      (!row.encrypted_access_token || !row.access_token_iv)
+  );
+
+  let effectiveStatus = row.status;
+  if (linkedConn?.status === 'revoked' && row.status !== 'error') {
+    effectiveStatus = 'revoked';
+  } else if (row.status === 'connected') {
+    if (linkedConnectionMissing || linkedConnDoesNotAuthorizeAccount || missingOAuthAccessToken) {
+      effectiveStatus = 'error';
+    } else if (linkedConn?.status === 'disconnected') {
+      effectiveStatus = 'disconnected';
+    } else if (linkedConn?.status === 'error') {
+      effectiveStatus = 'error';
+    } else if (linkedConnExpired || rowTokenExpired) {
+      effectiveStatus = 'expired';
+    }
+  }
+
+  let tokenHealth: 'healthy' | 'expiring_soon' | 'expired' | 'error' | 'unknown' = 'unknown';
+  if (effectiveStatus === 'expired' || rowTokenExpired || linkedConnExpired) {
+    tokenHealth = 'expired';
+  } else if (
+    effectiveStatus === 'error' ||
+    effectiveStatus === 'disconnected' ||
+    effectiveStatus === 'revoked'
+  ) {
+    tokenHealth = 'error';
+  } else if (effectiveStatus === 'connected') {
+    if (row.token_expires_at) {
+      const msLeft = new Date(row.token_expires_at).getTime() - Date.now();
+      if (msLeft <= 0) tokenHealth = 'expired';
+      else if (msLeft < 24 * 60 * 60 * 1000) tokenHealth = 'expiring_soon';
+      else tokenHealth = 'healthy';
+    } else {
+      tokenHealth = 'healthy';
+    }
+  }
+
   const requestedScopes = parseStringArray(row.requested_scopes_json);
   const hasExplicitGrantedJson =
     typeof row.granted_scopes_json === 'string' && row.granted_scopes_json.trim().length > 0;
   const parsedGrantedScopes = parseStringArray(row.granted_scopes_json);
-  const grantedScopes = hasExplicitGrantedJson
+  const storedGrantedScopes = hasExplicitGrantedJson
     ? parsedGrantedScopes
-    : row.auth_type === 'oauth'
+    : isOAuth
       ? parseScopeString(row.oauth_scopes)
       : [];
+  const storedGrantedCapabilities = parseStringArray(row.granted_capabilities_json);
   const missingScopes = parseStringArray(row.missing_scopes_json);
-  const isDirectOAuth = row.auth_type === 'oauth' && row.connection_origin !== 'broker';
+
+  const hasAuthoritativeMetadata = Boolean(
+    row.scope_grant_status &&
+      !linkedConnectionMissing &&
+      !linkedConnDoesNotAuthorizeAccount &&
+      !missingOAuthAccessToken
+  );
+
   const scopeMeta = isDirectOAuth
     ? deriveScopeGrantMetadata({
         storedScopeGrantStatus: row.scope_grant_status,
-        status: row.status,
-        statusMessage: row.status_message,
-        requestedScopes: requestedScopes.length > 0 ? requestedScopes : grantedScopes,
-        grantedScopes,
+        status: effectiveStatus,
+        requestedScopes: requestedScopes.length > 0 ? requestedScopes : storedGrantedScopes,
+        grantedScopes: storedGrantedScopes,
         missingScopes,
+        hasAuthoritativeMetadata,
       })
+    : null;
+
+  const isFailClosedScopeStatus = Boolean(
+    scopeMeta &&
+      (scopeMeta.scopeGrantStatus === 'explicit_empty_unconfirmed' ||
+        scopeMeta.scopeGrantStatus === 'invalid_provider_scope')
+  );
+
+  const hasActivePermissions = Boolean(
+    effectiveStatus === 'connected' &&
+      tokenHealth !== 'expired' &&
+      !linkedConnectionMissing &&
+      !linkedConnInactive &&
+      !linkedConnDoesNotAuthorizeAccount &&
+      !missingOAuthAccessToken &&
+      !isFailClosedScopeStatus
+  );
+
+  const activeGrantedScopes = hasActivePermissions ? storedGrantedScopes : [];
+  const activePermissions = hasActivePermissions ? storedPermissions : [];
+  const activeGrantedCapabilities = hasActivePermissions ? storedGrantedCapabilities : [];
+  const activeOauthScopes = hasActivePermissions ? row.oauth_scopes : null;
+  const activeScopeConfirmedByProvider = hasActivePermissions
+    ? (scopeMeta ? scopeMeta.scopeConfirmedByProvider : undefined)
+    : isOAuth
+      ? false
+      : undefined;
+  const activeNeedsUserAttention = hasActivePermissions
+    ? (scopeMeta ? scopeMeta.needsUserAttention : false)
+    : true;
+
+  const connectionStatus = hasLinkedConnectionRef
+    ? linkedConn
+      ? linkedConn.status
+      : options?.connectionLookupPerformed
+        ? 'missing'
+        : null
     : null;
 
   return {
@@ -700,29 +888,39 @@ export function sanitizeAccountForClient(row: CloudflareAccountRow) {
     connectionOrigin: row.connection_origin ?? (row.auth_type === 'api_token' ? 'api_token' : 'direct'),
     brokerInstallationId: row.broker_installation_id ?? null,
     cloudflareSub: row.cloudflare_sub ?? null,
-    status: row.status,
+    connectionId: row.oauth_connection_id ?? null,
+    connectionStatus,
+    status: effectiveStatus,
     statusMessage: row.status_message,
     tokenHealth,
+    hasActivePermissions,
     keyVersion: row.key_version,
     tokenExpiresAt: row.token_expires_at,
-    oauthScopes: row.oauth_scopes,
+    oauthScopes: activeOauthScopes,
+    historicalOauthScopes: hasActivePermissions ? null : row.oauth_scopes,
     oauthSubjectEmail: row.oauth_subject_email,
     requestedScopes,
-    grantedScopes,
+    grantedScopes: activeGrantedScopes,
+    historicalGrantedScopes: hasActivePermissions ? [] : storedGrantedScopes,
     missingScopes: scopeMeta ? scopeMeta.missingRequestedScopes : missingScopes,
     missingRequestedScopes: scopeMeta ? scopeMeta.missingRequestedScopes : missingScopes,
     requestedCapabilities: parseStringArray(row.requested_capabilities_json),
-    grantedCapabilities: parseStringArray(row.granted_capabilities_json),
+    grantedCapabilities: activeGrantedCapabilities,
+    historicalGrantedCapabilities: hasActivePermissions ? [] : storedGrantedCapabilities,
     scopeGrantStatus: scopeMeta ? scopeMeta.scopeGrantStatus : (row.scope_grant_status ?? null),
+    historicalScopeGrantStatus: hasActivePermissions
+      ? null
+      : (scopeMeta ? scopeMeta.historicalScopeGrantStatus : (row.scope_grant_status ?? null)),
     scopeResponseProvenance: scopeMeta ? scopeMeta.scopeResponseProvenance : undefined,
-    scopeConfirmedByProvider: scopeMeta ? scopeMeta.scopeConfirmedByProvider : undefined,
-    needsUserAttention: scopeMeta ? scopeMeta.needsUserAttention : false,
+    scopeConfirmedByProvider: activeScopeConfirmedByProvider,
+    needsUserAttention: activeNeedsUserAttention,
     upstreamRevocationStatus: row.upstream_revocation_status ?? null,
     upstreamRevokedAt: row.upstream_revoked_at ?? null,
     upstreamRevocationError: row.upstream_revocation_error ?? null,
     permissionProbe,
     lastPermissionCheckAt: row.last_permission_check_at ?? null,
-    permissions,
+    permissions: activePermissions,
+    historicalPermissions: hasActivePermissions ? [] : storedPermissions,
     lastVerifiedAt: row.last_verified_at,
     lastSyncedAt: row.last_synced_at,
     syncStatus: row.sync_status,
