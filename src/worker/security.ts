@@ -682,6 +682,224 @@ export function parseCustomPermissions(raw: string | null | undefined): Record<s
   }
 }
 
+export type SessionAuthResolution =
+  | {
+      ok: true;
+      auth: AuthContext;
+      csrfToken: string;
+    }
+  | {
+      ok: false;
+      reason: 'invalid_or_expired' | 'mfa_required' | 'delegation_denied';
+      status: 401 | 403;
+      error: string;
+      code?: string;
+      mfaRequired?: boolean;
+      clientContextDenied?: boolean;
+    };
+
+export async function resolveSessionAuthContext(
+  c: Context<{ Bindings: WorkerEnv; Variables: AppVariables }>,
+  rawToken: string,
+  options?: {
+    allowUnverifiedMfa?: boolean;
+    touchIdle?: boolean;
+    allowRevokedDelegatedRecovery?: boolean;
+  }
+): Promise<SessionAuthResolution> {
+  const tokenHash = sha256Hex(rawToken);
+  const row = await c.env.DB.prepare(
+    `SELECT
+      s.id AS session_id,
+      s.user_id,
+      s.organization_id,
+      s.csrf_token,
+      s.expires_at,
+      s.idle_expires_at,
+      s.last_active_at,
+      s.mfa_verified,
+      s.revoked_at,
+      s.active_client_relationship_id,
+      s.active_client_organization_id,
+      u.email,
+      u.full_name,
+      u.mfa_enabled,
+      u.email_verified,
+      o.name AS org_name,
+      o.slug AS org_slug,
+      m.role,
+      m.custom_permissions_json
+    FROM sessions s
+    JOIN users u ON u.id = s.user_id
+    JOIN organizations o ON o.id = s.organization_id
+    JOIN organization_members m ON m.organization_id = s.organization_id AND m.user_id = s.user_id
+    WHERE s.token_hash = ?`
+  )
+    .bind(tokenHash)
+    .first<{
+      session_id: string;
+      user_id: string;
+      organization_id: string;
+      csrf_token: string;
+      expires_at: string;
+      idle_expires_at: string | null;
+      last_active_at: string | null;
+      mfa_verified: number;
+      revoked_at: string | null;
+      active_client_relationship_id: string | null;
+      active_client_organization_id: string | null;
+      email: string;
+      full_name: string;
+      mfa_enabled: number;
+      email_verified: number;
+      org_name: string;
+      org_slug: string;
+      role: Role;
+      custom_permissions_json: string | null;
+    }>();
+
+  const nowMs = Date.now();
+  const absoluteExpired = !row || new Date(row.expires_at).getTime() <= nowMs;
+  const idleExpired = Boolean(row?.idle_expires_at && new Date(row.idle_expires_at).getTime() <= nowMs);
+
+  if (!row || row.revoked_at || absoluteExpired || idleExpired) {
+    return {
+      ok: false,
+      reason: 'invalid_or_expired',
+      status: 401,
+      error: 'Session expired or invalid',
+    };
+  }
+
+  if (row.mfa_enabled === 1 && row.mfa_verified === 0 && !options?.allowUnverifiedMfa) {
+    return {
+      ok: false,
+      reason: 'mfa_required',
+      status: 403,
+      error: 'Multi-factor verification required for this session',
+      mfaRequired: true,
+    };
+  }
+
+  if (options?.touchIdle) {
+    const lastActiveMs = row.last_active_at ? new Date(row.last_active_at).getTime() : 0;
+    if (nowMs - lastActiveMs > 60_000) {
+      const nowIso = new Date(nowMs).toISOString();
+      const nextIdleIso = new Date(nowMs + SESSION_IDLE_TTL_MS).toISOString();
+      const updatePromise = c.env.DB.prepare(
+        `UPDATE sessions SET last_active_at = ?, idle_expires_at = ? WHERE id = ?`
+      )
+        .bind(nowIso, nextIdleIso, row.session_id)
+        .run()
+        .catch(() => undefined);
+      if (c.env.waitUntil) {
+        c.env.waitUntil(updatePromise);
+      } else {
+        await updatePromise;
+      }
+    }
+  }
+
+  const customPermissions = parseCustomPermissions(row.custom_permissions_json);
+  const homePermissions = computeEffectivePermissions(row.role, customPermissions);
+
+  let effectiveOrgId = row.organization_id;
+  let effectiveOrgName = row.org_name;
+  let effectiveOrgSlug = row.org_slug;
+  let effectiveRole: Role = row.role;
+  let effectiveCustomPermissions = customPermissions;
+  let effectivePermissions = homePermissions;
+  let agencyContext: AgencyContextMetadata | null = null;
+
+  const headerClientOrgId = c.req.header('X-ClareOS-Client-Org')?.trim() || null;
+  const requestedClientOrgId = headerClientOrgId || row.active_client_organization_id || null;
+
+  if (requestedClientOrgId && !(row.mfa_enabled === 1 && row.mfa_verified === 0)) {
+    const delegated = await resolveDelegatedClientContext(c.env, {
+      userId: row.user_id,
+      homeOrganizationId: row.organization_id,
+      homeOrganizationName: row.org_name,
+      homeOrganizationSlug: row.org_slug,
+      homeRole: row.role,
+      homePermissions,
+      targetClientOrganizationId: requestedClientOrgId,
+    });
+
+    if (!delegated.ok) {
+      if (row.active_client_organization_id) {
+        await c.env.DB.prepare(
+          `UPDATE sessions
+           SET active_client_relationship_id = NULL, active_client_organization_id = NULL
+           WHERE id = ?`
+        )
+          .bind(row.session_id)
+          .run()
+          .catch(() => undefined);
+      }
+
+      const isSelfRecoveryPath =
+        Boolean(options?.allowRevokedDelegatedRecovery) &&
+        !headerClientOrgId &&
+        (c.req.path === '/api/auth/me' ||
+          c.req.path === '/api/auth/logout' ||
+          c.req.path === '/api/auth/switch-organization' ||
+          c.req.path === '/api/agency/context/clear');
+
+      if (!isSelfRecoveryPath) {
+        await recordAuditLog(c.env, {
+          organizationId: row.organization_id,
+          actorUserId: row.user_id,
+          action: 'authorization.delegated_context_denied',
+          resourceType: 'organization',
+          resourceId: requestedClientOrgId,
+          status: 'denied',
+          ipAddress: getClientIp(c),
+          details: { code: delegated.code, reason: delegated.error, viaHeader: Boolean(headerClientOrgId) },
+        });
+        return {
+          ok: false,
+          reason: 'delegation_denied',
+          status: 403,
+          error: delegated.error,
+          code: delegated.code,
+          clientContextDenied: true,
+        };
+      }
+      c.set('revokedClientContextNotice' as never, delegated.error as never);
+    } else {
+      effectiveOrgId = delegated.agencyContext.clientOrganizationId;
+      effectiveOrgName = delegated.agencyContext.clientOrganizationName;
+      effectiveOrgSlug = delegated.agencyContext.clientOrganizationSlug;
+      effectiveRole = delegated.delegatedRole;
+      effectiveCustomPermissions = {};
+      effectivePermissions = delegated.effectivePermissions;
+      agencyContext = delegated.agencyContext;
+    }
+  }
+
+  return {
+    ok: true,
+    csrfToken: row.csrf_token,
+    auth: {
+      userId: row.user_id,
+      email: row.email,
+      fullName: row.full_name,
+      organizationId: effectiveOrgId,
+      organizationName: effectiveOrgName,
+      organizationSlug: effectiveOrgSlug,
+      role: effectiveRole,
+      customPermissions: effectiveCustomPermissions,
+      permissions: effectivePermissions,
+      mfaEnabled: row.mfa_enabled === 1,
+      mfaVerified: row.mfa_verified !== 0,
+      emailVerified: row.email_verified === 1,
+      sessionId: row.session_id,
+      csrfToken: row.csrf_token,
+      agencyContext,
+    },
+  };
+}
+
 export function authMiddleware(options?: { allowUnverifiedMfa?: boolean }) {
   return async (c: Context<{ Bindings: WorkerEnv; Variables: AppVariables }>, next: Next) => {
     const authHeader = c.req.header('Authorization');
@@ -699,67 +917,22 @@ export function authMiddleware(options?: { allowUnverifiedMfa?: boolean }) {
       return c.json({ error: 'Authentication required' }, 401);
     }
 
-    const tokenHash = sha256Hex(rawToken);
-    const row = await c.env.DB.prepare(
-      `SELECT
-        s.id AS session_id,
-        s.user_id,
-        s.organization_id,
-        s.csrf_token,
-        s.expires_at,
-        s.idle_expires_at,
-        s.last_active_at,
-        s.mfa_verified,
-        s.revoked_at,
-        s.active_client_relationship_id,
-        s.active_client_organization_id,
-        u.email,
-        u.full_name,
-        u.mfa_enabled,
-        u.email_verified,
-        o.name AS org_name,
-        o.slug AS org_slug,
-        m.role,
-        m.custom_permissions_json
-      FROM sessions s
-      JOIN users u ON u.id = s.user_id
-      JOIN organizations o ON o.id = s.organization_id
-      JOIN organization_members m ON m.organization_id = s.organization_id AND m.user_id = s.user_id
-      WHERE s.token_hash = ?`
-    )
-      .bind(tokenHash)
-      .first<{
-        session_id: string;
-        user_id: string;
-        organization_id: string;
-        csrf_token: string;
-        expires_at: string;
-        idle_expires_at: string | null;
-        last_active_at: string | null;
-        mfa_verified: number;
-        revoked_at: string | null;
-        active_client_relationship_id: string | null;
-        active_client_organization_id: string | null;
-        email: string;
-        full_name: string;
-        mfa_enabled: number;
-        email_verified: number;
-        org_name: string;
-        org_slug: string;
-        role: Role;
-        custom_permissions_json: string | null;
-      }>();
+    const resolved = await resolveSessionAuthContext(c, rawToken, {
+      allowUnverifiedMfa: options?.allowUnverifiedMfa,
+      touchIdle: true,
+      allowRevokedDelegatedRecovery: true,
+    });
 
-    const nowMs = Date.now();
-    const absoluteExpired = !row || new Date(row.expires_at).getTime() <= nowMs;
-    const idleExpired = Boolean(row?.idle_expires_at && new Date(row.idle_expires_at).getTime() <= nowMs);
-
-    if (!row || row.revoked_at || absoluteExpired || idleExpired) {
-      return c.json({ error: 'Session expired or invalid' }, 401);
-    }
-
-    if (row.mfa_enabled === 1 && row.mfa_verified === 0 && !options?.allowUnverifiedMfa) {
-      return c.json({ error: 'Multi-factor verification required for this session', mfaRequired: true }, 403);
+    if (!resolved.ok) {
+      return c.json(
+        {
+          error: resolved.error,
+          ...(resolved.code ? { code: resolved.code } : {}),
+          ...(resolved.mfaRequired ? { mfaRequired: true } : {}),
+          ...(resolved.clientContextDenied ? { clientContextDenied: true } : {}),
+        },
+        resolved.status
+      );
     }
 
     // CSRF protection for cookie-authenticated mutating requests
@@ -774,7 +947,7 @@ export function authMiddleware(options?: { allowUnverifiedMfa?: boolean }) {
         env: c.env,
       });
       const hostHeader = transport.host;
-      const hasValidCsrf = Boolean(csrfHeader && csrfHeader === row.csrf_token);
+      const hasValidCsrf = Boolean(csrfHeader && csrfHeader === resolved.csrfToken);
       let hasValidOrigin = false;
 
       if (originHeader && hostHeader && /^[a-z0-9.-]+(:\d{1,5})?$/.test(hostHeader)) {
@@ -792,119 +965,7 @@ export function authMiddleware(options?: { allowUnverifiedMfa?: boolean }) {
       }
     }
 
-    // Extend sliding idle timeout if stale by > 60 seconds
-    const lastActiveMs = row.last_active_at ? new Date(row.last_active_at).getTime() : 0;
-    if (nowMs - lastActiveMs > 60_000) {
-      const nowIso = new Date(nowMs).toISOString();
-      const nextIdleIso = new Date(nowMs + SESSION_IDLE_TTL_MS).toISOString();
-      const updatePromise = c.env.DB.prepare(
-        `UPDATE sessions SET last_active_at = ?, idle_expires_at = ? WHERE id = ?`
-      )
-        .bind(nowIso, nextIdleIso, row.session_id)
-        .run()
-        .catch(() => undefined);
-      if (c.env.waitUntil) {
-        c.env.waitUntil(updatePromise);
-      } else {
-        await updatePromise;
-      }
-    }
-
-    const customPermissions = parseCustomPermissions(row.custom_permissions_json);
-    const homePermissions = computeEffectivePermissions(row.role, customPermissions);
-
-    let effectiveOrgId = row.organization_id;
-    let effectiveOrgName = row.org_name;
-    let effectiveOrgSlug = row.org_slug;
-    let effectiveRole: Role = row.role;
-    let effectiveCustomPermissions = customPermissions;
-    let effectivePermissions = homePermissions;
-    let agencyContext: AgencyContextMetadata | null = null;
-
-    const headerClientOrgId = c.req.header('X-ClareOS-Client-Org')?.trim() || null;
-    const requestedClientOrgId = headerClientOrgId || row.active_client_organization_id || null;
-
-    if (requestedClientOrgId && !(row.mfa_enabled === 1 && row.mfa_verified === 0)) {
-      const delegated = await resolveDelegatedClientContext(c.env, {
-        userId: row.user_id,
-        homeOrganizationId: row.organization_id,
-        homeOrganizationName: row.org_name,
-        homeOrganizationSlug: row.org_slug,
-        homeRole: row.role,
-        homePermissions,
-        targetClientOrganizationId: requestedClientOrgId,
-      });
-
-      if (!delegated.ok) {
-        if (row.active_client_organization_id) {
-          await c.env.DB.prepare(
-            `UPDATE sessions
-             SET active_client_relationship_id = NULL, active_client_organization_id = NULL
-             WHERE id = ?`
-          )
-            .bind(row.session_id)
-            .run()
-            .catch(() => undefined);
-        }
-
-        const isSelfRecoveryPath =
-          !headerClientOrgId &&
-          (c.req.path === '/api/auth/me' ||
-            c.req.path === '/api/auth/logout' ||
-            c.req.path === '/api/auth/switch-organization' ||
-            c.req.path === '/api/agency/context/clear');
-
-        if (!isSelfRecoveryPath) {
-          await recordAuditLog(c.env, {
-            organizationId: row.organization_id,
-            actorUserId: row.user_id,
-            action: 'authorization.delegated_context_denied',
-            resourceType: 'organization',
-            resourceId: requestedClientOrgId,
-            status: 'denied',
-            ipAddress: getClientIp(c),
-            details: { code: delegated.code, reason: delegated.error, viaHeader: Boolean(headerClientOrgId) },
-          });
-          return c.json(
-            {
-              error: delegated.error,
-              code: delegated.code,
-              clientContextDenied: true,
-            },
-            403
-          );
-        }
-        c.set('revokedClientContextNotice' as never, delegated.error as never);
-      } else {
-        effectiveOrgId = delegated.agencyContext.clientOrganizationId;
-        effectiveOrgName = delegated.agencyContext.clientOrganizationName;
-        effectiveOrgSlug = delegated.agencyContext.clientOrganizationSlug;
-        effectiveRole = delegated.delegatedRole;
-        effectiveCustomPermissions = {};
-        effectivePermissions = delegated.effectivePermissions;
-        agencyContext = delegated.agencyContext;
-      }
-    }
-
-    const auth: AuthContext = {
-      userId: row.user_id,
-      email: row.email,
-      fullName: row.full_name,
-      organizationId: effectiveOrgId,
-      organizationName: effectiveOrgName,
-      organizationSlug: effectiveOrgSlug,
-      role: effectiveRole,
-      customPermissions: effectiveCustomPermissions,
-      permissions: effectivePermissions,
-      mfaEnabled: row.mfa_enabled === 1,
-      mfaVerified: row.mfa_verified !== 0,
-      emailVerified: row.email_verified === 1,
-      sessionId: row.session_id,
-      csrfToken: row.csrf_token,
-      agencyContext,
-    };
-
-    c.set('auth', auth);
+    c.set('auth', resolved.auth);
     await next();
   };
 }

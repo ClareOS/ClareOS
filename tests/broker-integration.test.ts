@@ -6,6 +6,17 @@ import {
   normalizeBrokerBaseUrl,
   signClareOsBrokerRequest,
 } from '../src/integrations/clareos-auth/broker-client';
+import {
+  BROKER_SCOPE_PRESETS,
+  CLAREOS_WORKSPACE_BROKER_SCOPES,
+  DEFAULT_BROKER_MINIMAL_SCOPES,
+  isCanonicalBrokerScope,
+  resolveRequestedBrokerScopes,
+} from '../src/integrations/clareos-auth/scopes';
+import {
+  CLOUDFLARE_SCOPE_SET,
+  CloudflareScopeAggregationError,
+} from '../src/integrations/cloudflare/oauth';
 import { LocalD1Database } from '../src/runtime/d1-sqlite';
 import { generateUuid, redactSecrets, sha256Hex, toBase64Url } from '../src/worker/crypto';
 import { ensureD1SchemaBootstrapped } from '../src/worker/d1-bootstrap';
@@ -870,5 +881,87 @@ describe('ClareOS Central Broker Integration', () => {
       .prepare(`SELECT name FROM _wm_migrations WHERE name = '0014_central_broker_integration.sql'`)
       .first<{ name: string }>();
     expect(mig?.name).toBe('0014_central_broker_integration.sql');
+  });
+
+  it('F-03: aligns all ClareOS Broker OAuth scopes and presets strictly with the canonical Cloudflare catalog', async () => {
+    const legacyColonAndOidc = [
+      'offline_access',
+      'openid',
+      'profile',
+      'email',
+      'offline',
+      'account:read',
+      'workers:read',
+      'workers:write',
+      'zone:read',
+      'dns_records:read',
+      'dns_records:edit',
+    ];
+
+    const allDefinedScopeLists = [
+      DEFAULT_BROKER_MINIMAL_SCOPES,
+      CLAREOS_WORKSPACE_BROKER_SCOPES,
+      ...BROKER_SCOPE_PRESETS.map((p) => p.scopes),
+    ];
+
+    for (const list of allDefinedScopeLists) {
+      expect(list.length).toBeGreaterThan(0);
+      for (const bad of legacyColonAndOidc) {
+        expect(list).not.toContain(bad);
+      }
+      for (const scope of list) {
+        expect(CLOUDFLARE_SCOPE_SET.has(scope)).toBe(true);
+        expect(isCanonicalBrokerScope(scope)).toBe(true);
+      }
+    }
+
+    const minimalResolved = resolveRequestedBrokerScopes({ preset: 'minimal' });
+    expect(minimalResolved.confirmHighRisk).toBe(false);
+    expect(minimalResolved.scopes).toEqual([
+      'account-settings.read',
+      'memberships.read',
+      'user-details.read',
+    ]);
+
+    const workersCoreResolved = resolveRequestedBrokerScopes({ preset: 'workers_core' });
+    expect(workersCoreResolved.confirmHighRisk).toBe(true);
+    expect(workersCoreResolved.scopes).toContain('workers-scripts.metadata_read');
+    expect(workersCoreResolved.scopes).toContain('workers-scripts.edit');
+
+    const readOnlyCustom = resolveRequestedBrokerScopes({ scopes: ['zone.read', 'dns.read'] });
+    expect(readOnlyCustom.confirmHighRisk).toBe(false);
+    expect(readOnlyCustom.scopes).toEqual(['dns.read', 'zone.read']);
+
+    const writeCustom = resolveRequestedBrokerScopes({ scopes: ['zone.read', 'dns.write'] });
+    expect(writeCustom.confirmHighRisk).toBe(true);
+
+    for (const rejectedScope of ['offline_access', 'account:read', 'workers:write', 'dns_records:edit']) {
+      expect(() => resolveRequestedBrokerScopes({ scopes: [rejectedScope] })).toThrowError(
+        CloudflareScopeAggregationError
+      );
+    }
+
+    const ctx = createTestEnv(async () => new Response('{}', { status: 200 }));
+    cleanups.push(ctx.cleanup);
+    ctx.env.CLAREOS_BROKER_BASE_URL = 'https://auth.clareos.workers.dev';
+    ctx.env.CLAREOS_ALLOW_ENV_INSTALLATION_FALLBACK = 'true';
+    ctx.env.CLAREOS_INSTALLATION_ID = 'inst_scope_test';
+    ctx.env.CLAREOS_INSTALLATION_SECRET = 'clsec_scope_secret_0123456789abcdef';
+    ctx.env.CLAREOS_BROKER_ENABLED = 'true';
+
+    const admin = await registerTestUser(ctx.app, ctx.env, { email: 'broker-scopes@example.com' });
+    const badStart = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/accounts/broker/oauth/start', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${admin.sessionToken}`,
+          'X-CSRF-Token': admin.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ purpose: 'connect_account', scopes: ['account:read', 'offline_access'] }),
+      }),
+      ctx.env
+    );
+    expect(badStart.status).toBe(400);
   });
 });

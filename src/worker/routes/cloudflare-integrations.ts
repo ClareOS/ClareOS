@@ -31,6 +31,7 @@ import {
 import { sha256Hex, redactSecrets, generateUuid, generateSecureToken, generatePkcePair, encryptSecret } from '../crypto';
 import { ensureD1SchemaBootstrapped } from '../d1-bootstrap';
 import {
+  SESSION_COOKIE_NAME,
   authMiddleware,
   checkRateLimit,
   decryptSecretWithEnv,
@@ -40,10 +41,11 @@ import {
   recordAuditLog,
   requirePermission,
   requireVerifiedEmail,
+  resolveSessionAuthContext,
 } from '../security';
 import { setNoncedHtmlSecurityHeaders } from '../security-headers';
 import { getAllowedHosts, isHostAllowed, resolveCanonicalAppBaseUrl } from '../trusted-proxy';
-import type { AppVariables, WorkerEnv } from '../types';
+import { hasPermission, type AppVariables, type WorkerEnv } from '../types';
 
 const cloudflareIntegrationsRoutes = new Hono<{ Bindings: WorkerEnv; Variables: AppVariables }>();
 
@@ -648,22 +650,34 @@ cloudflareIntegrationsRoutes.post(
   handleConnectRequest
 );
 
+type OptionalSessionIdentityResult =
+  | { present: false }
+  | { present: true; valid: true; userId: string; organizationId: string; canWriteAccounts: boolean }
+  | { present: true; valid: false; status: 401 | 403; error: string };
+
 async function resolveOptionalSessionIdentity(
   c: Context<{ Bindings: WorkerEnv; Variables: AppVariables }>
-): Promise<{ userId: string; organizationId: string } | null> {
-  const rawToken = getCookie(c, 'wm_session');
-  if (!rawToken) return null;
-  const tokenHash = sha256Hex(rawToken);
-  const nowIso = new Date().toISOString();
-  const sessionRow = await c.env.DB.prepare(
-    `SELECT user_id, organization_id
-     FROM sessions
-     WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?`
-  )
-    .bind(tokenHash, nowIso)
-    .first<{ user_id: string; organization_id: string }>();
-  if (!sessionRow) return null;
-  return { userId: sessionRow.user_id, organizationId: sessionRow.organization_id };
+): Promise<OptionalSessionIdentityResult> {
+  const rawToken = getCookie(c, SESSION_COOKIE_NAME);
+  if (!rawToken) return { present: false };
+
+  const resolved = await resolveSessionAuthContext(c, rawToken, { touchIdle: false });
+  if (!resolved.ok) {
+    return {
+      present: true,
+      valid: false,
+      status: resolved.status,
+      error: resolved.error,
+    };
+  }
+
+  return {
+    present: true,
+    valid: true,
+    userId: resolved.auth.userId,
+    organizationId: resolved.auth.organizationId,
+    canWriteAccounts: hasPermission(resolved.auth, 'accounts.write'),
+  };
 }
 
 async function handleIntegrationCallback(c: Context<{ Bindings: WorkerEnv; Variables: AppVariables }>) {
@@ -714,7 +728,7 @@ async function handleIntegrationCallback(c: Context<{ Bindings: WorkerEnv; Varia
 
     const nonce = generateSecureToken(16);
     setNoncedHtmlSecurityHeaders(c, nonce);
-    c.status((options.status ?? (options.success ? 200 : 400)) as 200 | 400 | 403);
+    c.status((options.status ?? (options.success ? 200 : 400)) as 200 | 400 | 401 | 403);
     return c.html(`<!doctype html>
 <html>
   <head>
@@ -797,18 +811,51 @@ async function handleIntegrationCallback(c: Context<{ Bindings: WorkerEnv; Varia
     });
   }
 
-  // If browser sent an active ClareOS session cookie, verify it matches the state owner before consuming state
+  // If browser sent a ClareOS session cookie, validate session + effective delegated organization context before consuming state
   const activeSession = await resolveOptionalSessionIdentity(c);
-  if (
-    activeSession &&
-    (activeSession.userId !== existingState.user_id || activeSession.organizationId !== existingState.organization_id)
-  ) {
-    return renderCallbackResult({
-      success: false,
-      message: 'OAuth callback session mismatch. Please restart the connection flow from your active ClareOS session.',
-      status: 403,
-      responseMode: existingState.response_mode || 'popup',
-    });
+  if (activeSession.present) {
+    if (!activeSession.valid) {
+      await recordAuditLog(c.env, {
+        organizationId: existingState.organization_id,
+        actorUserId: existingState.user_id,
+        action: 'cloudflare_integration.oauth_denied',
+        resourceType: 'cloudflare_oauth_connection',
+        status: 'denied',
+        ipAddress: getClientIp(c),
+        details: { reason: activeSession.error, status: activeSession.status },
+      });
+      return renderCallbackResult({
+        success: false,
+        message: 'OAuth callback session mismatch or expired. Please restart the connection flow from your active ClareOS session.',
+        status: activeSession.status === 401 ? 403 : activeSession.status,
+        responseMode: existingState.response_mode || 'popup',
+      });
+    }
+    if (
+      activeSession.userId !== existingState.user_id ||
+      activeSession.organizationId !== existingState.organization_id ||
+      !activeSession.canWriteAccounts
+    ) {
+      await recordAuditLog(c.env, {
+        organizationId: activeSession.organizationId,
+        actorUserId: activeSession.userId,
+        action: 'cloudflare_integration.oauth_denied',
+        resourceType: 'cloudflare_oauth_connection',
+        status: 'denied',
+        ipAddress: getClientIp(c),
+        details: {
+          reason: !activeSession.canWriteAccounts
+            ? 'missing_accounts_write_permission'
+            : 'session_user_or_effective_org_mismatch',
+        },
+      });
+      return renderCallbackResult({
+        success: false,
+        message: 'OAuth callback session mismatch. Please restart the connection flow from your active ClareOS session.',
+        status: 403,
+        responseMode: existingState.response_mode || 'popup',
+      });
+    }
   }
 
   // Single-use atomic state consumption

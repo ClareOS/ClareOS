@@ -1279,7 +1279,8 @@ describe('ClareOS CBIV Broker Audit & Hardening Suite', () => {
     const directState = new URL(directQcJson.url).searchParams.get('state')!;
     const directCb = await ctx.app.fetch(
       new Request(
-        `https://test.worker-manager.local/api/accounts/oauth/callback?code=dc_1&state=${encodeURIComponent(directState)}`
+        `https://test.worker-manager.local/api/accounts/oauth/callback?code=dc_1&state=${encodeURIComponent(directState)}`,
+        { headers: { Cookie: `wm_session=${admin.sessionToken}` } }
       ),
       ctx.env
     );
@@ -1302,7 +1303,8 @@ describe('ClareOS CBIV Broker Audit & Hardening Suite', () => {
     const directSelectState = new URL(((await directSelectStart.json()) as { url: string }).url).searchParams.get('state')!;
     const directSelectCb = await ctx.app.fetch(
       new Request(
-        `https://test.worker-manager.local/api/accounts/oauth/callback?code=dc_2&state=${encodeURIComponent(directSelectState)}`
+        `https://test.worker-manager.local/api/accounts/oauth/callback?code=dc_2&state=${encodeURIComponent(directSelectState)}`,
+        { headers: { Cookie: `wm_session=${admin.sessionToken}` } }
       ),
       ctx.env
     );

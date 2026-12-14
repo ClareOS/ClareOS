@@ -1,4 +1,5 @@
 import { Hono, type Context } from 'hono';
+import { getCookie } from 'hono/cookie';
 import { z } from 'zod';
 import {
   CLOUDFLARE_OAUTH_AUTH_URL,
@@ -14,6 +15,7 @@ import {
   sha256Hex,
 } from '../crypto';
 import {
+  SESSION_COOKIE_NAME,
   authMiddleware,
   checkRateLimit,
   decryptSecretWithEnv,
@@ -23,9 +25,15 @@ import {
   recordAuditLog,
   requirePermission,
   requireVerifiedEmail,
+  resolveSessionAuthContext,
 } from '../security';
 import { setNoncedHtmlSecurityHeaders } from '../security-headers';
-import { getAllowedHosts, isHostAllowed, resolveCanonicalAppBaseUrl } from '../trusted-proxy';
+import {
+  getAllowedHosts,
+  isHostAllowed,
+  resolveCanonicalAppBaseUrl,
+  resolveOAuthAppDestination,
+} from '../trusted-proxy';
 import {
   CloudflareScopeAggregationError,
   probeAccountPermissions,
@@ -42,7 +50,7 @@ import {
   type CloudflareAccountRow,
 } from '../services/credentials';
 import { syncAccountInventory } from '../services/inventory';
-import type { AppVariables, WorkerEnv } from '../types';
+import { hasPermission, type AppVariables, type WorkerEnv } from '../types';
 
 const accountRoutes = new Hono<{ Bindings: WorkerEnv; Variables: AppVariables }>();
 
@@ -164,8 +172,9 @@ async function createOAuthAuthorizationFlow(
   await c.env.DB.prepare(
     `INSERT INTO oauth_states (
       id, organization_id, user_id, state_hash, code_verifier_encrypted,
-      code_verifier_iv, redirect_uri, scopes, select_accounts, target_connection_id, expires_at, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      code_verifier_iv, redirect_uri, scopes, flow_source, select_accounts,
+      target_connection_id, expires_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'accounts', ?, ?, ?, ?)`
   )
     .bind(
       generateUuid(),
@@ -895,35 +904,73 @@ async function handleOAuthCallback(c: Context<{ Bindings: WorkerEnv; Variables: 
   const errorParam = c.req.query('error');
   const errorDesc = c.req.query('error_description');
 
-  const renderPopupPayload = (payloadObj: Record<string, unknown>, title: string, heading: string, message: string) => {
-    const safeMsg = message.replace(/[<>&"']/g, (ch) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&#39;' }[ch] || ch));
+  const escapeText = (val: string) =>
+    val.replace(/[<>&"']/g, (ch) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&#39;' }[ch] || ch));
+
+  const renderPopupPayload = (
+    payloadObj: Record<string, unknown>,
+    title: string,
+    heading: string,
+    message: string,
+    status: 200 | 400 | 401 | 403 = 200
+  ) => {
+    const safeMsg = escapeText(message);
+    const safeTitle = escapeText(title);
+    const safeHeading = escapeText(heading);
     const payload = JSON.stringify(payloadObj)
       .replace(/</g, '\\u003c')
       .replace(/>/g, '\\u003e')
       .replace(/&/g, '\\u0026');
+
+    const destination = resolveOAuthAppDestination(c);
+    const targetOriginJson = JSON.stringify(destination.appOrigin)
+      .replace(/</g, '\\u003c')
+      .replace(/>/g, '\\u003e')
+      .replace(/&/g, '\\u0026');
+    const fallbackUrl = destination.buildAppUrl('/?tab=accounts');
+    const safeFallbackUrlJson = JSON.stringify(fallbackUrl)
+      .replace(/</g, '\\u003c')
+      .replace(/>/g, '\\u003e')
+      .replace(/&/g, '\\u0026');
+    const safeFallbackUrlAttr = escapeText(fallbackUrl);
+
     const nonce = generateSecureToken(16);
     setNoncedHtmlSecurityHeaders(c, nonce);
+    c.status(status);
     return c.html(`<!doctype html>
 <html>
   <head>
-    <title>${title}</title>
-    <style nonce="${nonce}">body{font-family:system-ui,sans-serif;padding:32px;background:#0f172a;color:#f8fafc}h2{margin-top:0}</style>
+    <title>${safeTitle}</title>
+    <style nonce="${nonce}">body{font-family:system-ui,sans-serif;padding:32px;background:#0f172a;color:#f8fafc}h2{margin-top:0}a{color:#fb923c}</style>
   </head>
   <body>
-    <h2>${heading}</h2>
+    <h2>${safeHeading}</h2>
     <p>${safeMsg}</p>
+    <p><a href="${safeFallbackUrlAttr}">Return to ClareOS</a></p>
     <script nonce="${nonce}">
-      if (window.opener) {
-        window.opener.postMessage(${payload}, window.location.origin);
-        setTimeout(() => window.close(), 700);
-      }
+      (function () {
+        var targetOrigin = ${targetOriginJson} || window.location.origin;
+        if (window.opener) {
+          try {
+            window.opener.postMessage(${payload}, targetOrigin);
+          } catch (e) {}
+          setTimeout(function () { window.close(); }, 700);
+        } else {
+          window.location.replace(${safeFallbackUrlJson});
+        }
+      })();
     </script>
   </body>
 </html>`);
   };
 
-  const renderPopupResult = (success: boolean, message: string, count = 0) => {
-    const safeMsg = message.replace(/[<>&"']/g, (ch) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&#39;' }[ch] || ch));
+  const renderPopupResult = (
+    success: boolean,
+    message: string,
+    count = 0,
+    status: 200 | 400 | 401 | 403 = success ? 200 : 400
+  ) => {
+    const safeMsg = escapeText(message);
     return renderPopupPayload(
       {
         type: success ? 'OAUTH_AUTH_SUCCESS' : 'OAUTH_AUTH_ERROR',
@@ -932,23 +979,133 @@ async function handleOAuthCallback(c: Context<{ Bindings: WorkerEnv; Variables: 
       },
       'Cloudflare OAuth',
       success ? 'Cloudflare Connected' : 'Authorization Failed',
-      message
+      message,
+      status
     );
   };
 
   if (errorParam) {
-    return renderPopupResult(false, errorDesc || errorParam);
+    return renderPopupResult(false, errorDesc || errorParam, 0, 400);
   }
 
   if (!code || !state) {
-    return renderPopupResult(false, 'Missing OAuth code or state parameter.');
+    return renderPopupResult(false, 'Missing OAuth code or state parameter.', 0, 400);
+  }
+
+  const rawSessionToken = getCookie(c, SESSION_COOKIE_NAME);
+  if (!rawSessionToken) {
+    return renderPopupResult(
+      false,
+      'Active ClareOS session is required to complete Cloudflare account OAuth.',
+      0,
+      401
+    );
+  }
+
+  const sessionResolution = await resolveSessionAuthContext(c, rawSessionToken, { touchIdle: false });
+  if (!sessionResolution.ok) {
+    return renderPopupResult(
+      false,
+      sessionResolution.reason === 'delegation_denied'
+        ? 'Delegated client organization access is no longer active or authorized.'
+        : sessionResolution.reason === 'mfa_required'
+          ? 'Multi-factor verification is required for your active ClareOS session.'
+          : 'Your ClareOS session is invalid or expired. Sign in again before connecting Cloudflare.',
+      0,
+      sessionResolution.status
+    );
+  }
+
+  const sessionAuth = sessionResolution.auth;
+  if (!hasPermission(sessionAuth, 'accounts.write')) {
+    await recordAuditLog(c.env, {
+      organizationId: sessionAuth.organizationId,
+      actorUserId: sessionAuth.userId,
+      action: 'account.connect_oauth',
+      resourceType: 'cloudflare_account',
+      status: 'denied',
+      ipAddress: getClientIp(c),
+      details: { reason: 'missing_accounts_write_permission' },
+    });
+    return renderPopupResult(
+      false,
+      'Your active workspace role lacks permission to connect Cloudflare accounts.',
+      0,
+      403
+    );
   }
 
   const stateHash = sha256Hex(state);
-  const oauthState = await c.env.DB.prepare(
-    `SELECT * FROM oauth_states WHERE state_hash = ?`
+
+  // Inspect candidate state before mutating so unowned/cross-session callers cannot burn another user's state
+  const candidateState = await c.env.DB.prepare(
+    `SELECT id, organization_id, user_id, flow_source, expires_at, consumed_at
+     FROM oauth_states
+     WHERE state_hash = ?`
   )
     .bind(stateHash)
+    .first<{
+      id: string;
+      organization_id: string;
+      user_id: string;
+      flow_source: string;
+      expires_at: string;
+      consumed_at: string | null;
+    }>();
+
+  if (
+    !candidateState ||
+    candidateState.flow_source !== 'accounts' ||
+    candidateState.consumed_at !== null ||
+    new Date(candidateState.expires_at).getTime() <= Date.now()
+  ) {
+    await recordAuditLog(c.env, {
+      organizationId: sessionAuth.organizationId,
+      actorUserId: sessionAuth.userId,
+      action: 'account.connect_oauth',
+      resourceType: 'cloudflare_account',
+      status: 'denied',
+      ipAddress: getClientIp(c),
+      details: { reason: 'invalid_expired_consumed_or_cross_flow_state' },
+    });
+    return renderPopupResult(false, 'OAuth state is invalid, expired, or already used.', 0, 400);
+  }
+
+  if (
+    candidateState.user_id !== sessionAuth.userId ||
+    candidateState.organization_id !== sessionAuth.organizationId
+  ) {
+    await recordAuditLog(c.env, {
+      organizationId: sessionAuth.organizationId,
+      actorUserId: sessionAuth.userId,
+      action: 'account.connect_oauth',
+      resourceType: 'cloudflare_account',
+      status: 'denied',
+      ipAddress: getClientIp(c),
+      details: { reason: 'session_user_or_organization_mismatch' },
+    });
+    return renderPopupResult(
+      false,
+      'OAuth callback session or organization mismatch. Restart the connection from your active ClareOS workspace.',
+      0,
+      403
+    );
+  }
+
+  // Atomic single-use state consumption bound to flow_source, user_id, and effective organization_id
+  const nowIso = new Date().toISOString();
+  const oauthState = await c.env.DB.prepare(
+    `UPDATE oauth_states
+     SET consumed_at = ?
+     WHERE id = ?
+       AND flow_source = 'accounts'
+       AND user_id = ?
+       AND organization_id = ?
+       AND consumed_at IS NULL
+       AND expires_at > ?
+     RETURNING *`
+  )
+    .bind(nowIso, candidateState.id, sessionAuth.userId, sessionAuth.organizationId, nowIso)
     .first<{
       id: string;
       organization_id: string;
@@ -963,19 +1120,14 @@ async function handleOAuthCallback(c: Context<{ Bindings: WorkerEnv; Variables: 
       consumed_at: string | null;
     }>();
 
-  if (!oauthState || oauthState.consumed_at || new Date(oauthState.expires_at).getTime() <= Date.now()) {
-    return renderPopupResult(false, 'OAuth state is invalid, expired, or already used.');
+  if (!oauthState) {
+    return renderPopupResult(false, 'OAuth state is invalid, expired, or already consumed.', 0, 400);
   }
-
-  // Mark state consumed immediately to prevent replay
-  await c.env.DB.prepare(`UPDATE oauth_states SET consumed_at = ? WHERE id = ?`)
-    .bind(new Date().toISOString(), oauthState.id)
-    .run();
 
   const clientId = c.env.CLOUDFLARE_OAUTH_CLIENT_ID || process.env.CLOUDFLARE_OAUTH_CLIENT_ID;
   const clientSecret = c.env.CLOUDFLARE_OAUTH_CLIENT_SECRET || process.env.CLOUDFLARE_OAUTH_CLIENT_SECRET || undefined;
   if (!clientId) {
-    return renderPopupResult(false, 'OAuth client ID is missing on the server.');
+    return renderPopupResult(false, 'OAuth client ID is missing on the server.', 0, 400);
   }
 
   const encKey = getEncryptionKey(c.env);
@@ -984,6 +1136,11 @@ async function handleOAuthCallback(c: Context<{ Bindings: WorkerEnv; Variables: 
     oauthState.code_verifier_iv,
     c.env
   );
+  await c.env.DB.prepare(
+    `UPDATE oauth_states SET code_verifier_encrypted = '[CONSUMED]', code_verifier_iv = '' WHERE id = ?`
+  )
+    .bind(oauthState.id)
+    .run();
 
   const cf = new CloudflareApiClient({ fetchFn: c.env.fetchImpl });
 

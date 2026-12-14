@@ -149,7 +149,8 @@ describe('Cloudflare OAuth, Pending Selection, 12-Service Probes & SDK Client', 
 
     const callbackRes = await ctx.app.fetch(
       new Request(
-        `https://test.worker-manager.local/api/accounts/oauth/callback?code=auth_code_123&state=${encodeURIComponent(state)}`
+        `https://test.worker-manager.local/api/accounts/oauth/callback?code=auth_code_123&state=${encodeURIComponent(state)}`,
+        { headers: { Cookie: `wm_session=${reg.sessionToken}` } }
       ),
       ctx.env
     );
@@ -346,5 +347,228 @@ describe('Cloudflare OAuth, Pending Selection, 12-Service Probes & SDK Client', 
     expect(probeReport.capabilities.analytics.state).toBe('granted');
     expect(probeReport.capabilities.queues.state).toBe('unknown');
     expect(probeReport.capabilities.d1.state).toBe('granted');
+  });
+
+  it('F-02: enforces session, user, effective org, cross-flow isolation, atomic single-use concurrency, verifier scrubbing, and APP_URL destination on /api/accounts/oauth/callback', async () => {
+    const acctId = 'c'.repeat(32);
+    let tokenExchangeCount = 0;
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'https://dash.cloudflare.com/oauth2/token') {
+        tokenExchangeCount++;
+        return new Response(
+          JSON.stringify({
+            access_token: 'cfat_f02_access_token_123456',
+            refresh_token: 'cfrt_f02_refresh_token_123456',
+            expires_in: 3600,
+            scope: 'account-settings.read memberships.read user-details.read workers-scripts.metadata_read',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url === 'https://dash.cloudflare.com/oauth2/userinfo') {
+        return new Response(JSON.stringify({ email: 'f02-op@cloudflare.example' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/client/v4/accounts?')) {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            errors: [],
+            result: [{ id: acctId, name: 'F02 Account', type: 'standard' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ success: true, errors: [], result: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    const ctx = createTestEnv(mockFetch);
+    cleanups.push(ctx.cleanup);
+    ctx.env.APP_URL = 'https://app.clareos.example';
+
+    const owner = await registerTestUser(ctx.app, ctx.env, { email: 'f02-owner@example.com' });
+    const otherUser = await registerTestUser(ctx.app, ctx.env, { email: 'f02-other@example.com' });
+
+    // Create a second organization for owner to test organization mismatch
+    const secondOrgId = crypto.randomUUID();
+    const nowIso = new Date().toISOString();
+    await ctx.env.DB.prepare(
+      `INSERT INTO organizations (id, name, slug, owner_user_id, created_at, updated_at) VALUES (?, 'Second Org', ?, ?, ?, ?)`
+    )
+      .bind(secondOrgId, `second-org-${secondOrgId.slice(0, 6)}`, owner.user.id, nowIso, nowIso)
+      .run();
+    await ctx.env.DB.prepare(
+      `INSERT INTO organization_members (id, organization_id, user_id, role, custom_permissions_json, created_at, updated_at)
+       VALUES (?, ?, ?, 'org_admin', '{}', ?, ?)`
+    )
+      .bind(crypto.randomUUID(), secondOrgId, owner.user.id, nowIso, nowIso)
+      .run();
+
+    // Start legacy accounts OAuth flow
+    const startRes = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/accounts/oauth/start', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${owner.sessionToken}`,
+          'X-CSRF-Token': owner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({}),
+      }),
+      ctx.env
+    );
+    expect(startRes.status).toBe(200);
+    const state = new URL(((await startRes.json()) as { url: string }).url).searchParams.get('state')!;
+
+    const readStateRow = async (s: string) =>
+      ctx.env.DB.prepare(
+        `SELECT flow_source, consumed_at, code_verifier_encrypted FROM oauth_states WHERE state_hash = ?`
+      )
+        .bind(
+          Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s))))
+            .map((b) => b.toString(16).padStart(2, '0'))
+            .join('')
+        )
+        .first<{ flow_source: string; consumed_at: string | null; code_verifier_encrypted: string }>();
+
+    expect((await readStateRow(state))?.flow_source).toBe('accounts');
+
+    // 1. Missing session is rejected (401) and does NOT consume state
+    const noSessionRes = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/accounts/oauth/callback?code=c1&state=${encodeURIComponent(state)}`
+      ),
+      ctx.env
+    );
+    expect(noSessionRes.status).toBe(401);
+    expect(await noSessionRes.text()).toContain('OAUTH_AUTH_ERROR');
+    expect((await readStateRow(state))?.consumed_at).toBeNull();
+
+    // 2. User mismatch is rejected (403) and does NOT burn owner's state
+    const wrongUserRes = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/accounts/oauth/callback?code=c1&state=${encodeURIComponent(state)}`,
+        { headers: { Cookie: `wm_session=${otherUser.sessionToken}` } }
+      ),
+      ctx.env
+    );
+    expect(wrongUserRes.status).toBe(403);
+    expect(await wrongUserRes.text()).toContain('OAUTH_AUTH_ERROR');
+    expect((await readStateRow(state))?.consumed_at).toBeNull();
+
+    // 3. Cross-flow state (flow_source = 'integrations') is rejected on /api/accounts/oauth/callback
+    const integConnect = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/integrations/cloudflare/connect?mode=json', {
+        headers: { Cookie: `wm_session=${owner.sessionToken}` },
+      }),
+      ctx.env
+    );
+    const integState = new URL(((await integConnect.json()) as { url: string }).url).searchParams.get('state')!;
+    const crossFlowRes = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/accounts/oauth/callback?code=c_cross&state=${encodeURIComponent(integState)}`,
+        { headers: { Cookie: `wm_session=${owner.sessionToken}` } }
+      ),
+      ctx.env
+    );
+    expect(crossFlowRes.status).toBe(400);
+    expect(await crossFlowRes.text()).toContain('OAUTH_AUTH_ERROR');
+    expect((await readStateRow(integState))?.consumed_at).toBeNull();
+
+    // 4. Organization mismatch is rejected (403) without burning state
+    const switchToSecond = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/auth/switch-organization', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${owner.sessionToken}`,
+          'X-CSRF-Token': owner.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ organizationId: secondOrgId }),
+      }),
+      ctx.env
+    );
+    expect(switchToSecond.status).toBe(200);
+    const secondSetCookie = switchToSecond.headers.get('set-cookie') || '';
+    const secondSessionMatch = secondSetCookie.match(/wm_session=([^;]+)/);
+    const secondSessionToken = secondSessionMatch ? decodeURIComponent(secondSessionMatch[1]) : owner.sessionToken;
+    const secondCsrf = ((await switchToSecond.json()) as { csrfToken: string }).csrfToken;
+
+    const wrongOrgRes = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/accounts/oauth/callback?code=c1&state=${encodeURIComponent(state)}`,
+        { headers: { Cookie: `wm_session=${secondSessionToken}` } }
+      ),
+      ctx.env
+    );
+    expect(wrongOrgRes.status).toBe(403);
+    expect((await readStateRow(state))?.consumed_at).toBeNull();
+
+    // Switch back to first org so owner matches state again
+    const switchBack = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/auth/switch-organization', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${secondSessionToken}`,
+          'X-CSRF-Token': secondCsrf,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ organizationId: owner.user.organizationId }),
+      }),
+      ctx.env
+    );
+    expect(switchBack.status).toBe(200);
+    const restoredSetCookie = switchBack.headers.get('set-cookie') || '';
+    const restoredMatch = restoredSetCookie.match(/wm_session=([^;]+)/);
+    const restoredToken = restoredMatch ? decodeURIComponent(restoredMatch[1]) : secondSessionToken;
+
+    // 5. Concurrent callbacks with same valid state: strictly 1 succeeds, 1 fails closed, verifier scrubbed, APP_URL used
+    const [raceA, raceB] = await Promise.all([
+      ctx.app.fetch(
+        new Request(
+          `https://test.worker-manager.local/api/accounts/oauth/callback?code=c_win&state=${encodeURIComponent(state)}`,
+          { headers: { Cookie: `wm_session=${restoredToken}` } }
+        ),
+        ctx.env
+      ),
+      ctx.app.fetch(
+        new Request(
+          `https://test.worker-manager.local/api/accounts/oauth/callback?code=c_win&state=${encodeURIComponent(state)}`,
+          { headers: { Cookie: `wm_session=${restoredToken}` } }
+        ),
+        ctx.env
+      ),
+    ]);
+
+    const statuses = [raceA.status, raceB.status].sort();
+    expect(statuses).toEqual([200, 400]);
+    expect(tokenExchangeCount).toBe(1);
+
+    const winnerHtml = raceA.status === 200 ? await raceA.text() : await raceB.text();
+    const loserHtml = raceA.status === 400 ? await raceA.text() : await raceB.text();
+    expect(winnerHtml).toContain('OAUTH_AUTH_SUCCESS');
+    expect(winnerHtml).toContain('https://app.clareos.example');
+    expect(loserHtml).toContain('OAUTH_AUTH_ERROR');
+
+    // Replay after consumption fails and verifier is scrubbed
+    const finalRow = await readStateRow(state);
+    expect(finalRow?.consumed_at).toBeTruthy();
+    expect(finalRow?.code_verifier_encrypted).toBe('[CONSUMED]');
+
+    const replayRes = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/accounts/oauth/callback?code=c_win&state=${encodeURIComponent(state)}`,
+        { headers: { Cookie: `wm_session=${restoredToken}` } }
+      ),
+      ctx.env
+    );
+    expect(replayRes.status).toBe(400);
   });
 });

@@ -1,20 +1,34 @@
+import {
+  CLOUDFLARE_OAUTH_FEATURES,
+  CLOUDFLARE_SCOPE_MAP,
+  CLOUDFLARE_SCOPE_SET,
+  aggregateCloudflareOAuthScopes,
+} from '../cloudflare/oauth';
+
 /**
  * Canonical Cloudflare OAuth scopes and capability presets supported by the
  * optional external ClareOS Auth broker (`CLAREOS_BROKER_BASE_URL`).
+ *
+ * Every scope identifier MUST exist verbatim in Cloudflare's canonical 384-scope catalog
+ * (`CLOUDFLARE_CANONICAL_SCOPES` / `CLOUDFLARE_SCOPE_SET`). Unsupported OIDC/offline
+ * scopes (e.g. `offline_access`) and legacy colon scopes (e.g. `account:read`,
+ * `workers:read`, `workers:write`, `zone:read`, `dns_records:*`) are disallowed.
  */
 
-export const DEFAULT_BROKER_MINIMAL_SCOPES = [
-  'user-details.read',
-  'account:read',
-  'offline_access',
-] as const;
+const ACCOUNT_IDENTITY_FEATURE = CLOUDFLARE_OAUTH_FEATURES.find((f) => f.id === 'account_identity');
+
+export const DEFAULT_BROKER_MINIMAL_SCOPES = (
+  ACCOUNT_IDENTITY_FEATURE?.scopes ?? [
+    'account-settings.read',
+    'memberships.read',
+    'user-details.read',
+  ]
+) as readonly string[];
 
 export const CLAREOS_WORKSPACE_BROKER_SCOPES = [
+  'account-settings.read',
+  'memberships.read',
   'user-details.read',
-  'offline_access',
-  'account:read',
-  'workers:read',
-  'workers:write',
   'workers-scripts.metadata_read',
   'workers-scripts.content_read',
   'workers-scripts.edit',
@@ -31,12 +45,9 @@ export const CLAREOS_WORKSPACE_BROKER_SCOPES = [
   'workers-r2-bucket-item.write',
   'queues.read',
   'queues.write',
-  'zone:read',
   'zone.read',
   'dns.read',
   'dns.write',
-  'dns_records:read',
-  'dns_records:edit',
   'cache.purge',
   'ai.read',
   'ai.write',
@@ -54,6 +65,28 @@ export const CLAREOS_WORKSPACE_BROKER_SCOPES = [
   'account-analytics.read',
 ] as const;
 
+export const WORKERS_CORE_BROKER_SCOPES = [
+  'account-settings.read',
+  'memberships.read',
+  'user-details.read',
+  'workers-scripts.metadata_read',
+  'workers-scripts.content_read',
+  'workers-scripts.edit',
+  'workers-routes.write',
+  'workers-tail.read',
+  'workers-observability.read',
+  'd1.read',
+  'd1.write',
+  'workers-kv-storage.read',
+  'workers-kv-storage.write',
+  'workers-r2.read',
+  'workers-r2.write',
+  'queues.read',
+  'queues.write',
+  'analytics.read',
+  'account-analytics.read',
+] as const;
+
 export interface BrokerScopePreset {
   id: 'minimal' | 'workers_core' | 'full_workspace';
   label: string;
@@ -66,7 +99,7 @@ export const BROKER_SCOPE_PRESETS: readonly BrokerScopePreset[] = [
   {
     id: 'minimal',
     label: 'Read-Only Account Discovery',
-    description: 'Inspect Cloudflare profile, permitted accounts, and offline refresh token.',
+    description: 'Inspect Cloudflare user profile, account memberships, and settings.',
     scopes: DEFAULT_BROKER_MINIMAL_SCOPES,
     highRisk: false,
   },
@@ -74,29 +107,7 @@ export const BROKER_SCOPE_PRESETS: readonly BrokerScopePreset[] = [
     id: 'workers_core',
     label: 'Workers, KV, D1, R2 & Queues',
     description: 'Deploy Workers, manage KV/D1/R2/Queues bindings, routes, tailing, and analytics.',
-    scopes: [
-      'user-details.read',
-      'offline_access',
-      'account:read',
-      'workers:read',
-      'workers:write',
-      'workers-scripts.metadata_read',
-      'workers-scripts.content_read',
-      'workers-scripts.edit',
-      'workers-routes.write',
-      'workers-tail.read',
-      'workers-observability.read',
-      'd1.read',
-      'd1.write',
-      'workers-kv-storage.read',
-      'workers-kv-storage.write',
-      'workers-r2.read',
-      'workers-r2.write',
-      'queues.read',
-      'queues.write',
-      'analytics.read',
-      'account-analytics.read',
-    ],
+    scopes: WORKERS_CORE_BROKER_SCOPES,
     highRisk: true,
   },
   {
@@ -108,21 +119,35 @@ export const BROKER_SCOPE_PRESETS: readonly BrokerScopePreset[] = [
   },
 ] as const;
 
+export function isCanonicalBrokerScope(scope: string): boolean {
+  return CLOUDFLARE_SCOPE_SET.has(scope);
+}
+
 export function resolveRequestedBrokerScopes(input?: {
   scopes?: string[];
   preset?: BrokerScopePreset['id'];
   minimal?: boolean;
 }): { scopes: string[]; confirmHighRisk: boolean } {
   if (input?.scopes && input.scopes.length > 0) {
-    const deduped = Array.from(new Set(input.scopes.map((s) => s.trim()).filter(Boolean)));
-    const needsConfirm = deduped.some(
-      (s) => s.includes(':write') || s.includes('.write') || s.includes(':edit') || s.includes('purge')
-    );
-    return { scopes: deduped, confirmHighRisk: needsConfirm };
+    const resolved = aggregateCloudflareOAuthScopes({
+      includedScopes: input.scopes,
+    });
+    const needsConfirm = resolved.scopes.some((s) => {
+      const def = CLOUDFLARE_SCOPE_MAP.get(s);
+      return def ? def.accessCategory !== 'read' : true;
+    });
+    return { scopes: resolved.scopes, confirmHighRisk: needsConfirm };
   }
   if (input?.minimal || input?.preset === 'minimal') {
-    return { scopes: [...DEFAULT_BROKER_MINIMAL_SCOPES], confirmHighRisk: false };
+    const resolved = aggregateCloudflareOAuthScopes({
+      includedScopes: [...DEFAULT_BROKER_MINIMAL_SCOPES],
+    });
+    return { scopes: resolved.scopes, confirmHighRisk: false };
   }
   const preset = BROKER_SCOPE_PRESETS.find((p) => p.id === (input?.preset || 'full_workspace')) ?? BROKER_SCOPE_PRESETS[2];
-  return { scopes: [...preset.scopes], confirmHighRisk: preset.highRisk };
+  const resolved = aggregateCloudflareOAuthScopes({
+    includedScopes: [...preset.scopes],
+  });
+  return { scopes: resolved.scopes, confirmHighRisk: preset.highRisk };
 }
+

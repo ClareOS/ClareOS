@@ -46,8 +46,9 @@ export function CloudflareOAuthPanel({
   const [connecting, setConnecting] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [userModifiedFeatures, setUserModifiedFeatures] = useState(false);
+  const userModifiedFeaturesRef = useRef(false);
   const [selectedFeatures, setSelectedFeatures] = useState<Set<CloudflareOAuthFeatureId>>(
-    new Set(['account_identity', 'workers_read'])
+    () => new Set()
   );
   const [feedback, setFeedback] = useState<{
     type: 'success' | 'error' | 'info';
@@ -64,11 +65,8 @@ export function CloudflareOAuthPanel({
     try {
       const data = await apiFetch<CloudflareIntegrationStatus>('/api/integrations/cloudflare/status');
       setStatus(data);
-      if (data.defaultFeatures && data.defaultFeatures.length > 0) {
-        setSelectedFeatures((prev) => {
-          if (prev.size > 0) return prev;
-          return new Set(data.defaultFeatures);
-        });
+      if (!userModifiedFeaturesRef.current) {
+        setSelectedFeatures(new Set(data.defaultFeatures ?? []));
       }
     } catch (err) {
       setFeedback({
@@ -140,8 +138,15 @@ export function CloudflareOAuthPanel({
     return () => window.removeEventListener('message', onMessage);
   }, [loadStatus, onConnectionChanged, onSuccessClose, toast]);
 
+  const useSavedD1PermissionConfig = Boolean(
+    !userModifiedFeatures && status?.activePermissionSummary && !status.activePermissionSummary.isDefault
+  );
+
   const requestedScopesPreview = useMemo(() => {
     if (!status) return [];
+    if (useSavedD1PermissionConfig) {
+      return status.defaultScopes ?? [];
+    }
     const scopeSet = new Set<string>();
     for (const feature of status.featureCatalog) {
       if (feature.required || selectedFeatures.has(feature.id)) {
@@ -149,10 +154,11 @@ export function CloudflareOAuthPanel({
       }
     }
     return Array.from(scopeSet);
-  }, [selectedFeatures, status]);
+  }, [selectedFeatures, status, useSavedD1PermissionConfig]);
 
   const toggleFeature = (id: CloudflareOAuthFeatureId, required: boolean) => {
     if (required) return;
+    userModifiedFeaturesRef.current = true;
     setUserModifiedFeatures(true);
     setSelectedFeatures((prev) => {
       const next = new Set(prev);
@@ -178,12 +184,10 @@ export function CloudflareOAuthPanel({
     const params = new URLSearchParams({
       mode: 'json',
     });
-    const useSavedD1PermissionConfig =
-      !options?.featuresOverride &&
-      !userModifiedFeatures &&
-      Boolean(status?.activePermissionSummary && !status.activePermissionSummary.isDefault);
+    const shouldUseSavedD1Config =
+      !options?.featuresOverride && useSavedD1PermissionConfig;
 
-    if (!useSavedD1PermissionConfig) {
+    if (!shouldUseSavedD1Config) {
       const featuresList = options?.featuresOverride ?? Array.from(selectedFeatures);
       params.set('features', featuresList.join(','));
     }

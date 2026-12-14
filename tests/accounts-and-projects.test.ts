@@ -158,14 +158,18 @@ describe('Cloudflare Account Connections, OAuth State, Projects & ZIP Security',
 
     // Invalid state rejected
     const badCb = await ctx.app.fetch(
-      new Request(`https://test.worker-manager.local/api/accounts/oauth/callback?code=abc&state=tampered`),
+      new Request(`https://test.worker-manager.local/api/accounts/oauth/callback?code=abc&state=tampered`, {
+        headers: { Cookie: `wm_session=${user.sessionToken}` },
+      }),
       ctx.env
     );
     expect(await badCb.text()).toContain('invalid, expired');
 
     // Valid callback connects account
     const okCb = await ctx.app.fetch(
-      new Request(`https://test.worker-manager.local/api/accounts/oauth/callback?code=validcode&state=${encodeURIComponent(state)}`),
+      new Request(`https://test.worker-manager.local/api/accounts/oauth/callback?code=validcode&state=${encodeURIComponent(state)}`, {
+        headers: { Cookie: `wm_session=${user.sessionToken}` },
+      }),
       ctx.env
     );
     const okHtml = await okCb.text();
@@ -173,7 +177,9 @@ describe('Cloudflare Account Connections, OAuth State, Projects & ZIP Security',
 
     // Replay of same state rejected
     const replayCb = await ctx.app.fetch(
-      new Request(`https://test.worker-manager.local/api/accounts/oauth/callback?code=validcode&state=${encodeURIComponent(state)}`),
+      new Request(`https://test.worker-manager.local/api/accounts/oauth/callback?code=validcode&state=${encodeURIComponent(state)}`, {
+        headers: { Cookie: `wm_session=${user.sessionToken}` },
+      }),
       ctx.env
     );
     expect(await replayCb.text()).toContain('invalid, expired, or already used');
@@ -309,7 +315,9 @@ describe('Cloudflare Account Connections, OAuth State, Projects & ZIP Security',
     const startJson = (await startRes.json()) as { url: string };
     const state = new URL(startJson.url).searchParams.get('state')!;
     await ctx.app.fetch(
-      new Request(`https://test.worker-manager.local/api/accounts/oauth/callback?code=code1&state=${encodeURIComponent(state)}`),
+      new Request(`https://test.worker-manager.local/api/accounts/oauth/callback?code=code1&state=${encodeURIComponent(state)}`, {
+        headers: { Cookie: `wm_session=${user.sessionToken}` },
+      }),
       ctx.env
     );
 

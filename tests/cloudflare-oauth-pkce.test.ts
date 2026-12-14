@@ -782,4 +782,226 @@ describe('Cloudflare OAuth 2.0 + PKCE Account Integration', () => {
     expect(revokedDb?.encrypted_access_token).toBeNull();
     expect(revokedDb?.encrypted_refresh_token).toBeNull();
   });
+
+  it('F-01: validates delegated client organization context in Cloudflare OAuth callbacks and fails closed when switched or revoked', async () => {
+    const clientCfAcct = 'f'.repeat(32);
+    const ctx = createTestEnv(async (input) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (u === 'https://dash.cloudflare.com/oauth2/token') {
+        return new Response(
+          JSON.stringify({
+            access_token: 'cfat_delegated_access_123',
+            refresh_token: 'cfrt_delegated_refresh_123',
+            expires_in: 3600,
+            scope: 'account-settings.read memberships.read user-details.read',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (u === 'https://dash.cloudflare.com/oauth2/userinfo') {
+        return new Response(JSON.stringify({ sub: 'cf-sub-delegated', email: 'client-cf@example.com' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (u.includes('/client/v4/accounts')) {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            result: [{ id: clientCfAcct, name: 'Client Delegated Edge', type: 'standard' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 200 });
+    });
+    cleanups.push(ctx.cleanup);
+    delete ctx.env.CLOUDFLARE_OAUTH_CLIENT_SECRET;
+
+    const agencyAdmin = await registerTestUser(ctx.app, ctx.env, {
+      email: 'agency-oauth@example.com',
+      organizationName: 'Agency Home Org',
+    });
+    const clientAdmin = await registerTestUser(ctx.app, ctx.env, {
+      email: 'client-oauth@example.com',
+      organizationName: 'Client Target Org',
+    });
+
+    // Establish active agency -> client relationship granting 'admin' (includes accounts.write)
+    const nowIso = new Date().toISOString();
+    await ctx.env.DB.prepare(
+      `UPDATE users SET email_verified = 1, email_verified_at = ? WHERE id IN (?, ?)`
+    )
+      .bind(nowIso, agencyAdmin.user.id, clientAdmin.user.id)
+      .run();
+
+    const profileRes = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/agency/profile', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${agencyAdmin.sessionToken}`,
+          'X-CSRF-Token': agencyAdmin.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ agencyName: 'Agency OAuth Ops' }),
+      }),
+      ctx.env
+    );
+    expect(profileRes.status).toBe(201);
+
+    const relId = crypto.randomUUID();
+    await ctx.env.DB.prepare(
+      `INSERT INTO agency_client_relationships (
+        id, agency_organization_id, client_organization_id,
+        status, granted_levels_json, access_preset, created_by, created_at, updated_at
+      ) VALUES (?, ?, ?, 'active', ?, 'full_admin', ?, ?, ?)`
+    )
+      .bind(
+        relId,
+        agencyAdmin.user.organizationId,
+        clientAdmin.user.organizationId,
+        JSON.stringify(['overview', 'monitoring', 'deployments', 'domains', 'infrastructure', 'admin']),
+        clientAdmin.user.id,
+        nowIso,
+        nowIso
+      )
+      .run();
+
+    await ctx.env.DB.prepare(
+      `INSERT INTO agency_client_assignments (
+        id, relationship_id, agency_organization_id, client_organization_id, agency_user_id, max_levels_json, assigned_by, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+      .bind(
+        crypto.randomUUID(),
+        relId,
+        agencyAdmin.user.organizationId,
+        clientAdmin.user.organizationId,
+        agencyAdmin.user.id,
+        JSON.stringify(['overview', 'monitoring', 'deployments', 'domains', 'infrastructure', 'admin']),
+        agencyAdmin.user.id,
+        nowIso,
+        nowIso
+      )
+      .run();
+
+    // Select delegated client org context on agencyAdmin session
+    const selectRes = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/agency/context/switch', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${agencyAdmin.sessionToken}`,
+          'X-CSRF-Token': agencyAdmin.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ clientOrganizationId: clientAdmin.user.organizationId }),
+      }),
+      ctx.env
+    );
+    expect(selectRes.status).toBe(200);
+
+    // 1. Start OAuth in delegated client org and complete callback WITH active session cookie
+    const connectDelegated = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/integrations/cloudflare/connect?mode=json', {
+        headers: { Cookie: `wm_session=${agencyAdmin.sessionToken}` },
+      }),
+      ctx.env
+    );
+    expect(connectDelegated.status).toBe(200);
+    const stateDelegated = new URL(((await connectDelegated.json()) as { url: string }).url).searchParams.get('state')!;
+
+    const cbDelegated = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=cf_del_ok&state=${encodeURIComponent(stateDelegated)}`,
+        { headers: { Cookie: `wm_session=${agencyAdmin.sessionToken}` } }
+      ),
+      ctx.env
+    );
+    expect(cbDelegated.status).toBe(200);
+    expect(await cbDelegated.text()).toContain('CLOUDFLARE_OAUTH_RESULT');
+
+    // Stored strictly in client org, NOT in agency home org
+    const clientConn = await ctx.env.DB.prepare(
+      `SELECT organization_id, user_id FROM cloudflare_oauth_connections WHERE user_id = ?`
+    )
+      .bind(agencyAdmin.user.id)
+      .all<{ organization_id: string; user_id: string }>();
+    expect(clientConn.results).toHaveLength(1);
+    expect(clientConn.results[0].organization_id).toBe(clientAdmin.user.organizationId);
+
+    // 2. Start OAuth in delegated client org, then switch back to home org before callback -> 403 mismatch
+    const connectForSwitch = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/integrations/cloudflare/connect?mode=json', {
+        headers: { Cookie: `wm_session=${agencyAdmin.sessionToken}` },
+      }),
+      ctx.env
+    );
+    const stateSwitch = new URL(((await connectForSwitch.json()) as { url: string }).url).searchParams.get('state')!;
+
+    await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/agency/context/clear', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${agencyAdmin.sessionToken}`,
+          'X-CSRF-Token': agencyAdmin.csrfToken,
+        },
+      }),
+      ctx.env
+    );
+
+    const cbAfterClear = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=cf_del_mismatch&state=${encodeURIComponent(stateSwitch)}`,
+        { headers: { Cookie: `wm_session=${agencyAdmin.sessionToken}` } }
+      ),
+      ctx.env
+    );
+    expect(cbAfterClear.status).toBe(403);
+    const stateAfterClear = await ctx.env.DB.prepare(
+      `SELECT consumed_at FROM oauth_states WHERE state_hash = ?`
+    )
+      .bind(sha256Hex(stateSwitch))
+      .first<{ consumed_at: string | null }>();
+    expect(stateAfterClear?.consumed_at).toBeNull();
+
+    // 3. Re-select delegated org, start OAuth, then revoke relationship -> fails closed (403) without home-org fallback
+    await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/agency/context/switch', {
+        method: 'POST',
+        headers: {
+          Cookie: `wm_session=${agencyAdmin.sessionToken}`,
+          'X-CSRF-Token': agencyAdmin.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ clientOrganizationId: clientAdmin.user.organizationId }),
+      }),
+      ctx.env
+    );
+    const connectBeforeRevoke = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/integrations/cloudflare/connect?mode=json', {
+        headers: { Cookie: `wm_session=${agencyAdmin.sessionToken}` },
+      }),
+      ctx.env
+    );
+    const stateRevoke = new URL(((await connectBeforeRevoke.json()) as { url: string }).url).searchParams.get('state')!;
+
+    await ctx.env.DB.prepare(`UPDATE agency_client_relationships SET status = 'revoked' WHERE id = ?`)
+      .bind(relId)
+      .run();
+
+    const cbAfterRevoke = await ctx.app.fetch(
+      new Request(
+        `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=cf_del_revoked&state=${encodeURIComponent(stateRevoke)}`,
+        { headers: { Cookie: `wm_session=${agencyAdmin.sessionToken}` } }
+      ),
+      ctx.env
+    );
+    expect(cbAfterRevoke.status).toBe(403);
+    const stateAfterRevoke = await ctx.env.DB.prepare(
+      `SELECT consumed_at FROM oauth_states WHERE state_hash = ?`
+    )
+      .bind(sha256Hex(stateRevoke))
+      .first<{ consumed_at: string | null }>();
+    expect(stateAfterRevoke?.consumed_at).toBeNull();
+  });
 });
