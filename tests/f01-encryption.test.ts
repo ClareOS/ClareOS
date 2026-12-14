@@ -390,4 +390,119 @@ describe('F-01 Encryption Key Management & Rotation Adversarial Suite', () => {
     const rotateCorrupt = await rotateAllEncryptedSecrets(cutoverEnv, { targetVersion: 'v2' });
     expect(rotateCorrupt.failed.some((r) => r.table === 'oauth_states' && r.id === 'os-unconsumed-corrupted')).toBe(true);
   });
+
+  it('Phase 1E.2: fails verification and rotation on unconsumed oauth_states rows with missing IV or missing ciphertext while preserving consumed and valid rows', async () => {
+    const ctx = createTestEnv();
+    cleanups.push(ctx.cleanup);
+
+    const now = new Date().toISOString();
+    const future = new Date(Date.now() + 600_000).toISOString();
+    const orgId = generateUuid();
+    const userId = generateUuid();
+
+    await ctx.db
+      .prepare(`INSERT INTO users (id, email, full_name, password_hash, created_at, updated_at) VALUES (?, 'enc-empty-iv@example.com', 'Enc Empty IV', 'hash', ?, ?)`)
+      .bind(userId, now, now)
+      .run();
+    await ctx.db
+      .prepare(`INSERT INTO organizations (id, name, slug, owner_user_id, created_at, updated_at) VALUES (?, 'Enc Empty Org', 'enc-empty-org', ?, ?, ?)`)
+      .bind(orgId, userId, now, now)
+      .run();
+
+    // Legitimate consumed rows (empty IV and legacy non-empty IV)
+    await ctx.db
+      .prepare(
+        `INSERT INTO oauth_states (id, organization_id, user_id, state_hash, code_verifier_encrypted, code_verifier_iv, redirect_uri, scopes, expires_at, consumed_at, created_at, flow_source)
+         VALUES ('os-1e2-consumed-empty', ?, ?, 'h-1', '[CONSUMED]', '', 'https://app.local/cb', 'account-settings.read', ?, ?, ?, 'integrations')`
+      )
+      .bind(orgId, userId, future, now, now)
+      .run();
+    await ctx.db
+      .prepare(
+        `INSERT INTO oauth_states (id, organization_id, user_id, state_hash, code_verifier_encrypted, code_verifier_iv, redirect_uri, scopes, expires_at, consumed_at, created_at, flow_source)
+         VALUES ('os-1e2-consumed-legacy', ?, ?, 'h-2', '[CONSUMED]', 'legacyIvValue1234', 'https://app.local/cb', 'account-settings.read', ?, ?, ?, 'integrations')`
+      )
+      .bind(orgId, userId, future, now, now)
+      .run();
+
+    // Valid unconsumed encrypted row
+    const oldKey = ctx.env.ENCRYPTION_KEY!;
+    const encValid = await encryptSecret('valid-pkce-verifier-1e2', oldKey, 'v1');
+    await ctx.db
+      .prepare(
+        `INSERT INTO oauth_states (id, organization_id, user_id, state_hash, code_verifier_encrypted, code_verifier_iv, redirect_uri, scopes, expires_at, consumed_at, created_at, flow_source)
+         VALUES ('os-1e2-valid', ?, ?, 'h-3', ?, ?, 'https://app.local/cb', 'account-settings.read', ?, NULL, ?, 'integrations')`
+      )
+      .bind(orgId, userId, encValid.ciphertext, encValid.iv, future, now)
+      .run();
+
+    // Unconsumed row with missing IV (must NOT be silently skipped)
+    await ctx.db
+      .prepare(
+        `INSERT INTO oauth_states (id, organization_id, user_id, state_hash, code_verifier_encrypted, code_verifier_iv, redirect_uri, scopes, expires_at, consumed_at, created_at, flow_source)
+         VALUES ('os-1e2-missing-iv', ?, ?, 'h-4', ?, '', 'https://app.local/cb', 'account-settings.read', ?, NULL, ?, 'integrations')`
+      )
+      .bind(orgId, userId, encValid.ciphertext, future, now)
+      .run();
+
+    // Unconsumed row with missing ciphertext (must NOT be silently skipped)
+    await ctx.db
+      .prepare(
+        `INSERT INTO oauth_states (id, organization_id, user_id, state_hash, code_verifier_encrypted, code_verifier_iv, redirect_uri, scopes, expires_at, consumed_at, created_at, flow_source)
+         VALUES ('os-1e2-missing-cipher', ?, ?, 'h-5', '', ?, 'https://app.local/cb', 'account-settings.read', ?, NULL, ?, 'integrations')`
+      )
+      .bind(orgId, userId, encValid.iv, future, now)
+      .run();
+
+    const verifyReport = await verifyAllEncryptedSecrets(ctx.env);
+    expect(verifyReport.ok).toBe(false);
+    expect(
+      verifyReport.failedRecords.some(
+        (r) => r.table === 'oauth_states' && r.id === 'os-1e2-missing-iv' && r.column === 'code_verifier_iv'
+      )
+    ).toBe(true);
+    expect(
+      verifyReport.failedRecords.some(
+        (r) => r.table === 'oauth_states' && r.id === 'os-1e2-missing-cipher' && r.column === 'code_verifier_encrypted'
+      )
+    ).toBe(true);
+
+    const nextKey = Buffer.from(randomBytes(32)).toString('base64');
+    const rotationEnv = {
+      ...ctx.env,
+      ENCRYPTION_KEY: nextKey,
+      ENCRYPTION_KEY_VERSION: 'v2',
+      ENCRYPTION_KEY_PREVIOUS: `v1:${oldKey}`,
+    };
+    const rotateReport = await rotateAllEncryptedSecrets(rotationEnv, { targetVersion: 'v2' });
+    expect(rotateReport.rotated).toBe(1);
+    expect(
+      rotateReport.failed.some(
+        (r) => r.table === 'oauth_states' && r.id === 'os-1e2-missing-iv' && r.column === 'code_verifier_iv'
+      )
+    ).toBe(true);
+    expect(
+      rotateReport.failed.some(
+        (r) => r.table === 'oauth_states' && r.id === 'os-1e2-missing-cipher' && r.column === 'code_verifier_encrypted'
+      )
+    ).toBe(true);
+
+    // Valid row rotated & legacy consumed row normalized even alongside failing malformed rows
+    const validAfter = await ctx.db
+      .prepare(`SELECT code_verifier_encrypted, code_verifier_iv FROM oauth_states WHERE id = 'os-1e2-valid'`)
+      .first<{ code_verifier_encrypted: string; code_verifier_iv: string }>();
+    expect(validAfter?.code_verifier_encrypted.startsWith('v2:v2:')).toBe(true);
+    expect(
+      await decryptSecretWithEnv(validAfter!.code_verifier_encrypted, validAfter!.code_verifier_iv, {
+        ...rotationEnv,
+        ENCRYPTION_KEY_PREVIOUS: undefined,
+      })
+    ).toBe('valid-pkce-verifier-1e2');
+
+    const legacyConsumedAfter = await ctx.db
+      .prepare(`SELECT code_verifier_encrypted, code_verifier_iv FROM oauth_states WHERE id = 'os-1e2-consumed-legacy'`)
+      .first<{ code_verifier_encrypted: string; code_verifier_iv: string }>();
+    expect(legacyConsumedAfter?.code_verifier_encrypted).toBe('[CONSUMED]');
+    expect(legacyConsumedAfter?.code_verifier_iv).toBe('');
+  });
 });

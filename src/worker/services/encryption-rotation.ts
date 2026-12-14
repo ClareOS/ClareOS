@@ -221,6 +221,18 @@ export async function verifyAllEncryptedSecrets(env: WorkerEnv): Promise<SecretV
     if (row.code_verifier_encrypted === '[CONSUMED]' && row.consumed_at) {
       continue;
     }
+    if (!row.code_verifier_encrypted || !row.code_verifier_iv) {
+      checkedCount += 1;
+      failedRecords.push({
+        table: 'oauth_states',
+        id: row.id,
+        column: !row.code_verifier_encrypted ? 'code_verifier_encrypted' : 'code_verifier_iv',
+        reason: !row.code_verifier_encrypted
+          ? 'Unconsumed oauth_states record is missing code_verifier_encrypted'
+          : 'Unconsumed oauth_states record is missing code_verifier_iv',
+      });
+      continue;
+    }
     await checkCell('oauth_states', row.id, 'code_verifier_encrypted', row.code_verifier_encrypted, row.code_verifier_iv);
   }
 
@@ -442,6 +454,18 @@ export async function rotateAllEncryptedSecrets(
       if (row.code_verifier_iv) {
         await env.DB.prepare(`UPDATE oauth_states SET code_verifier_iv = '' WHERE id = ?`).bind(row.id).run();
       }
+      continue;
+    }
+    if (!row.code_verifier_encrypted || !row.code_verifier_iv) {
+      scanned += 1;
+      failed.push({
+        table: 'oauth_states',
+        id: row.id,
+        column: !row.code_verifier_encrypted ? 'code_verifier_encrypted' : 'code_verifier_iv',
+        reason: !row.code_verifier_encrypted
+          ? 'Unconsumed oauth_states record is missing code_verifier_encrypted'
+          : 'Unconsumed oauth_states record is missing code_verifier_iv',
+      });
       continue;
     }
     const next = await reencryptCell('oauth_states', row.id, 'code_verifier_encrypted', row.code_verifier_encrypted, row.code_verifier_iv, null);

@@ -631,7 +631,7 @@ describe('Cloudflare OAuth 384-Scope Permission Management System', () => {
     expect(accountsStartJson.scopes.split(' ')).not.toContain('openid');
 
     const txSetCookie = connectFull.headers.get('set-cookie') || '';
-    const txMatch = txSetCookie.match(/clareos_cf_oauth_tx=([^;]+)/);
+    const txMatch = txSetCookie.match(/(clareos_cf_oauth_tx_[A-Za-z0-9_-]+=[^;]+)/);
     expect(txMatch?.[1]).toBeTruthy();
 
     // Complete callback for all 384 scopes using browser-bound transaction cookie and confirm encrypted token storage in D1
@@ -640,7 +640,7 @@ describe('Cloudflare OAuth 384-Scope Permission Management System', () => {
     const cbRes = await ctx.app.fetch(
       new Request(
         `https://test.worker-manager.local/api/integrations/cloudflare/callback?code=cf_full_384_code&state=${encodeURIComponent(stateParam)}`,
-        { headers: { Cookie: `clareos_cf_oauth_tx=${txMatch![1]}` } }
+        { headers: { Cookie: txMatch![1] } }
       ),
       ctx.env
     );
